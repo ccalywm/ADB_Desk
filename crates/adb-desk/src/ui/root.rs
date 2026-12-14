@@ -201,6 +201,24 @@ impl Root {
         } else {
             tracing::warn!("未检测到可用的 ADB，设备功能不可用");
         }
+        if let Some((v1, v2)) = &self.adb_info.conflict {
+            tracing::warn!("检测到 ADB 版本冲突：{v1} 与 {v2}（仅提示，不做处理）");
+        }
+        tracing::info!(
+            "ADB 候选共 {} 个：{}",
+            self.adb_info.candidates.len(),
+            self.adb_info
+                .candidates
+                .iter()
+                .map(|c| format!(
+                    "{}（{}，版本 {}）",
+                    c.path,
+                    c.source,
+                    c.version.as_deref().unwrap_or("未知")
+                ))
+                .collect::<Vec<_>>()
+                .join("；")
+        );
         cx.notify();
     }
 
