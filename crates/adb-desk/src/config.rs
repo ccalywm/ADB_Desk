@@ -1,5 +1,7 @@
-// 应用配置：TOML 文件持久化（主题、窗口布局等）。
-// 位置：Windows %APPDATA%\adb-desk\config.toml；macOS ~/Library/Application Support/adb-desk/config.toml。
+// 应用配置：TOML 文件持久化（主题、窗口布局、ADB 路径、设备别名等）。
+// 位置：Windows %APPDATA%\adb-desk\config\config.toml；
+// macOS ~/Library/Application Support/adb-desk/config/config.toml。
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -24,7 +26,17 @@ pub struct WindowBoundsConfig {
     pub height: f32,
 }
 
-/// 应用配置根结构。后续阶段在此追加字段（ADB 路径、收藏设备、Logcat 缓存容量等），
+/// 设备本地信息：自定义别名与收藏状态（模块 A 设备收藏功能）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceEntry {
+    /// 用户自定义名称（优先于型号显示）
+    pub alias: Option<String>,
+    /// 是否收藏
+    pub favorite: bool,
+}
+
+/// 应用配置根结构。后续阶段在此追加字段（Logcat 缓存容量等），
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +49,10 @@ pub struct AppConfig {
     pub sidebar_collapsed: bool,
     /// 底部面板是否展开
     pub bottom_panel_open: bool,
+    /// 用户手动指定的 adb 可执行文件路径（None = 自动检测）
+    pub adb_path: Option<String>,
+    /// 设备本地信息：序列号 → 别名/收藏
+    pub devices: HashMap<String, DeviceEntry>,
 }
 
 impl AppConfig {

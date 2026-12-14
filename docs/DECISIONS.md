@@ -78,18 +78,29 @@
 - **影响：** 新增 `config.rs`；写盘采用防抖，避免频繁 IO。
   日志历史等大数据不落配置，按需导出为文件；确需数据库时另立决策。
 
-## D-006 设备状态感知方式：待定（阶段二决策）
+## D-006 设备状态感知方式：track-devices 事件驱动（阶段二已定论）
 
-- **日期：** 2026-12-14
+- **日期：** 2026-12-14（阶段一定方案，阶段二实测定论）
 - **问题：** 如何感知设备插拔。可选：
   1) `adb track-devices` 长驻连接（事件驱动，符合"不得无意义高频轮询"）；
   2) 手动刷新 + 操作前按需查询；
   3) 定时轮询 `adb devices`（**违反约束 3.4-6，已排除**）。
-- **决定：** 阶段二先实现方案 2（手动刷新 + 按需查询）作为基线，
-  同时验证方案 1（`adb track-devices` 输出为长度前缀的十六进制编码行）在本项目进程模型下的可行性；
-  验证通过则改为事件驱动，并把结论追加到本文件。
-- **原因：** 保证第一阶段骨架不被未验证的长驻协议解析阻塞；方案 3 明确违规。
-- **影响：** 阶段二的 `DeviceService` 需要预留事件订阅接口，避免日后改造 UI。
+- **决定（阶段二实测后定论）：** 采用方案 1 为主 + 方案 2 兜底：
+  - `DeviceService` 启动时拉起长驻 `adb track-devices` 子进程，按长度前缀分帧
+    （Windows 换行兼容见 KI-009），解析后更新设备表，数据到达即 notify UI；
+  - track 进程意外退出（Server 重启/adb 崩溃）时指数退避自动重连（500ms 起，上限 8s）；
+  - 设备页保留手动「刷新」按钮（一次性 `adb devices -l`，可补全 model/product 字段）；
+  - 无任何定时器轮询。
+- **实测验证（2026-12-14，双设备真机）：**
+  - 启动即检测到 USB 设备 GEY6R20521019554 与无线设备 172.16.14.7:5555，
+    详情（Android 版本/API 级别）异步拉取成功；
+  - `adb disconnect` 后立即收到"离线→移除"两条事件；重连后立即恢复；
+  - 外部执行 `adb kill-server` 后：track 进程退出 → 500ms 退避重连 →
+    daemon 自动重启 → 设备列表恢复，全程无需人工干预。
+- **原因：** 事件驱动零轮询，满足约束 3.4-6；断线自愈保证 ADB Server 被
+    其他工具重启后本应用能自动恢复。
+- **影响：** DeviceService 通过 EventEmitter 发布事件，Root observe 后刷新 UI；
+  后续模块（Logcat 等）复用同一设备表，不得自行监听。
 
 ## D-007 中文注释与英文标识符规范
 
@@ -150,3 +161,28 @@
 - **原因：** 满足"软件自身日志简体中文"要求；GUI 应用 Release 不应有控制台。
 - **影响：** Debug 构建控制台可见日志便于开发；Release 阶段如需文件日志，
   后续加 tracing-appender（届时记录决策）。
+
+## D-012 外部进程管理：async-process + gpui 后台执行器（阶段二落地）
+
+- **日期：** 2026-12-14
+- **问题：** ADB 命令既有"一次性执行"（version/devices/getprop/connect），
+  又有"长驻流式"（track-devices，后续 logcat）。需要在 gpui 执行器模型下
+  统一管理子进程生命周期、超时、取消与输出流。
+- **备选方案：**
+  1) std::process::Command + 专用 OS 线程读管道 + channel 桥接；
+  2) async-process（smol 生态）+ gpui background executor；
+  3) tokio::process（已排除，见 D-003）。
+- **决定：** 采用方案 2。`infra/process.rs` 封装两类原语：
+  - `run()` 一次性命令：返回 `(ProcessHandle, Future<CommandOutput>)`，
+    调用方用 `select_biased!` 与 executor.timer 竞速实现超时，超时/取消调 `handle.kill()`；
+  - `spawn_streaming()` 长驻进程：stdout/stderr 各一个后台任务读字节块，
+    经 `futures::channel::mpsc` 推 `StreamChunk`（Stdout/Stderr/Exit），上层按协议分帧。
+  - `ProcessHandle` 持 `Arc<Mutex<Option<Child>>>`，Drop 时自动 kill，杜绝孤儿进程。
+- **原因：** async-process 是 smol 系（与 gpui 后台执行器同栈，见 D-003），
+  自带全局回收线程；避免方案 1 的手写线程与 channel 样板；符合"依赖精简"。
+  Windows 下统一加 `creation_flags(CREATE_NO_WINDOW)` 防止弹控制台。
+- **实测验证：** track-devices 长驻进程稳定运行；kill-server 后进程退出触发重连；
+  超时竞速逻辑经 getprop 大输出验证未阻塞 UI。
+- **影响：** 所有 ADB 调用走 `AdbService`（组装 argv → process 原语）；
+  第三阶段文件传输、第四阶段 logcat 复用 `spawn_streaming`。
+  新增依赖 `async-process`、`futures`、`futures-lite`（均与 gpui 传递依赖同版本线）。

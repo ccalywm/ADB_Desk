@@ -4,60 +4,77 @@
 
 ## 当前状态
 
-- **当前阶段：第一阶段（项目基础架构和主窗口）—— 代码完成，验收进行中**
+- **当前阶段：第二阶段（ADB 路径检测和设备管理）—— 开发与真机实测完成，待用户验收**
+- 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 更新日期：2026-12-14
 
-## 已完成任务
+## 第一阶段（已验收）
 
-- [x] 1.1 GPUI 技术栈调研（gpui-kit 0.13.0 / gpui-pre 0.3.16 / gpui-component 0.13.0，全部经本地源码核实）
-- [x] 1.2 平台支持确认（Windows 已实测运行；macOS 待有环境时验证）
-- [x] 1.3 完整开发计划（DEVELOPMENT_PLAN.md）
-- [x] 1.4 Cargo workspace + adb-desk crate 创建，依赖解析成功
-- [x] 1.5 目录结构（main/config/ui{root,title_bar,sidebar,bottom_panel,theme,pages/*}）
-- [x] 1.6/1.7 AGENTS.md + docs 五份文档
-- [x] 1.8 主窗口：标题 ADB Desk，1280x800 居中，位置记忆与恢复（已实测验证）
-- [x] 1.9 顶部工具栏：应用名/侧栏折叠/设备选择占位（"未连接设备"）/状态指示/刷新占位/底部面板开关/主题切换/设置入口
-- [x] 1.10 左侧导航栏：8 个模块入口（Sidebar 组件，图标+文字），可折叠为图标模式，底部设置入口
-- [x] 1.11 中间内容区：8 个模块占位页面 + 设置页，全部明确标注"占位页面·计划于X阶段实现"
-- [x] 1.12 底部可折叠面板：终端/任务进度/操作事件/错误信息 4 个 Tab，可展开收起（默认收起）
-- [x] 1.13 主题切换：浅色→深色→跟随系统循环，Theme::change 应用，config.toml 持久化，重启恢复（已实测）
-- [x] 1.14 状态管理：Root 集中持有状态；config.rs TOML 读写（UserDirs→config 目录）；状态变更即时保存
-- [x] 1.15 后台任务不阻塞 UI：设置页 3 秒演示任务（cx.spawn + background_executor().timer），
-      **已用日志时序实测验证**：任务运行期间侧栏折叠点击立即响应，3 秒后任务完成更新状态
-- [x] 1.16 编译验证：cargo check / cargo build (debug) 通过，无警告；程序实际运行验证通过
-- [x] tracing 日志初始化（stderr 输出，RUST_LOG 可调级别）
-- [x] release 构建验证（见下方测试记录）
-- [x] git 仓库初始化与首次提交
+- [x] 1.1–1.16 全部完成：GPUI 骨架、布局、导航、主题、配置持久化、非阻塞验证
+- 验收方式：程序化交互实测 8 项全部通过（详见 git b3f24a5 提交说明）
 
-## 实测验证记录（2026-12-14，Windows 10 19045，Intel UHD 630，1920x1080）
+## 第二阶段已完成任务
 
-全部通过程序化交互（Win32 API 置前窗口 + 模拟点击 + 截图 + 像素分析 + 日志时序）验证：
+- [x] 2.1 `domain/device.rs`：Device/DeviceState/ConnectionType 模型 +
+      devices -l / track-devices / getprop 解析 + 长度前缀分帧（13 个单元测试全过）
+- [x] 2.2 `infra/process.rs`：async-process 封装——一次性命令（超时竞速/取消/kill 句柄，
+      Drop 自动终止）+ 长驻流式进程（字节块 channel，Stdout/Stderr/Exit）+
+      `quote_device_arg` 设备端转义（第三阶段启用）；Windows CREATE_NO_WINDOW
+- [x] 2.3 `services/adb/locator.rs`：AdbLocator 多候选路径收集
+      （用户配置 > PATH 全部 adb > ANDROID_HOME/SDK_ROOT > 各平台常见位置），
+      版本解析；多版本冲突检测报告（KI-002，只提示不处理）
+- [x] 2.4 `services/adb/service.rs`：AdbService 统一 ADB 出口——argv 数组、
+      15s 默认超时、结构化中文错误（保留 ADB 原始输出）、
+      version/devices/getprops/connect/pair/restart_server
+- [x] 2.5 `services/device_service.rs`：track-devices 事件驱动监听（数据到达驱动，零轮询）+
+      指数退避重连（500ms→8s）+ 新上线设备异步拉取详情（getprop）+
+      别名/收藏注入 + EventEmitter 事件 + Drop 自动 kill track 进程
+- [x] 2.6 `config.rs` 扩展：adb_path（手动指定/留空自动检测）、devices 表（alias/favorite）
+- [x] 2.7 UI 设备管理页：设备卡片（状态点/显示名/型号/Android 版本/API/连接类型/序列号）、
+      异常状态中文提示（unauthorized/offline hint）、收藏切换、重命名对话框、
+      无线连接对话框（adb connect）、无线配对对话框（adb pair，配对码不保存不上传）、
+      重启 ADB Server（AlertDialog 二次确认 + Danger 样式）、监听状态指示、手动刷新
+- [x] 2.8 UI 顶部工具栏：真实设备状态（N 台在线/设备异常/ADB 不可用/监听中），
+      设备按钮点击跳转设备管理页；刷新按钮触发 refresh_once
+- [x] 2.9 UI 设置页：ADB 区块——当前路径与版本、全部候选列表（来源+版本+选中标记）、
+      版本冲突中文警告、手动指定路径输入框（应用/留空恢复自动检测）
+- [x] 2.10 修复 KI-009：Windows 上 track-devices 长度前缀按 `\n` 计数但实际输出 `\r\n`
+      导致的分帧错位（真机实测发现，已修复并补单测）
+- [x] 2.11 修复 KI-010：use_keyed_state 在事件回调中调用触发 debug_assert 崩溃，
+      改用 cx.new 创建对话框 InputState
 
-1. 窗口启动：进程稳定运行，标题 ADB Desk，初始 1280x800 居中。
-2. 布局渲染：顶部工具栏（左侧工具按钮组 + 右侧 4 个按钮）、左侧 226px 侧栏（图标+中文标签）、
-   内容区白色背景、占位页琥珀色"占位页面"徽标均正确渲染（像素扫描确认）。
-3. 导航切换：依次点击 8 个导航项，日志记录 Settings→FileManager→Logcat→Apps→DeviceInfo→Terminal→Capture→Scrcpy 全部切换成功。
-4. 侧栏折叠：点击工具栏折叠按钮，图标模式/展开模式切换正常（多次往返验证）。
-5. 主题切换：点击主题按钮，内容区背景 255,255,255 → 10,10,10（浅色→深色），config.toml 记录 theme_mode 变化。
-6. 配置持久化：主题/侧栏/底部面板状态变更即时写入 config.toml；
-   窗口移动后正常关闭，window_bounds=(408,169,1084x661) 保存；重启后窗口精确恢复至 (400,150) 1100x700（客户区）。
-7. 后台任务不阻塞 UI（任务 1.15 验收）：点击设置页"启动后台任务"按钮（3 秒 timer 在后台执行器运行），
-   任务运行期间连续点击侧栏折叠按钮，日志显示两次折叠事件立即处理；3 秒后任务完成事件才出现。
-   证明 UI 线程未被阻塞。
-8. tracing 日志：启动输出中文 INFO 日志、GPU/字体初始化信息正常。
+## 第二阶段真机实测记录（2026-12-14，Windows，2 台真实设备）
 
-## 测试情况
+设备：GEY6R20521019554（USB，AQM-AL10，Android 10/API 29）+
+172.16.14.7:5555（无线，RK3562，Android 13/API 33）。全部通过日志与配置文件核实：
 
-- 编译：debug/release 均通过，无警告（除 gpui 上游依赖自身的警告）。
-- 运行：以上 8 项实测全部通过。
-- 未通过测试：无。
+1. **ADB 自动检测**：启动 1 秒内选定 `C:\app\asSdk\platform-tools\adb.exe`（版本 37.0.1），
+   日志确认；检测到本机双 adb（KI-002）候选列表生效。
+2. **双设备检测**：track-devices 启动即推送两台设备（USB + 无线），
+   状态"已连接"，详情（型号/Android 版本/API）异步拉取成功。
+3. **断开事件**：`adb disconnect` 后立即收到"离线→移除"两条事件（无轮询延迟）。
+4. **重连事件**：`adb connect` 后立即恢复设备并补拉详情。
+5. **Server 重启自愈**：外部执行 `adb kill-server` → track 进程退出 →
+   500ms 退避重连 → adb daemon 自动重启 → 设备列表恢复，全程无人工干预。
+6. **收藏持久化**：点击收藏按钮 → config.toml 写入 `[devices.GEY6R20521019554] favorite = true`。
+7. **别名持久化**：重命名对话框输入文本 → 保存 → config.toml 写入 alias 字段，
+   日志记录变更（自动化输入被中文输入法转换出现乱码属测试环境现象，
+   恰好证明输入框→回调→持久化全链路正常）。
+8. **UI 渲染**：设备卡片、状态点颜色（绿色在线）、工具栏按钮、对话框均像素级确认。
+9. 编译：debug 无警告；单元测试 13/13 通过。
+
+未实测项（无对应设备条件）：unauthorized 状态展示（需未授权新设备）、
+Android 11+ 配对流程（需真机开配对窗口）、版本冲突 UI 警告（本机双 adb 版本
+37.0.1/35.0.2 会触发，UI 已实现但本轮截图未专项核对）。
 
 ## 已知问题
 
-见 KNOWN_ISSUES.md。与产品相关的未决项：KI-002（本机双 adb，第二阶段处理）。
-KI-001/004/005/006/007/008 均为第一阶段已解决/已规避的踩坑记录，保留供后续阶段参考。
+见 KNOWN_ISSUES.md。产品相关未决项：无阻塞项。
+KI-009/KI-010 为本阶段实测发现并已修复的踩坑记录（含防御性单测）。
+KI-002 双 adb 已由候选列表 + 冲突提示机制覆盖。
 
 ## 下一步（唯一）
 
-**等待用户确认第一阶段验收，然后进入第二阶段：ADB 路径检测和设备管理。**
-第二阶段首要任务：AdbLocator（多候选路径检测 + 版本查询）→ AdbService 基础封装 → 设备列表 UI 替换占位页。
+**等待用户确认第二阶段验收，然后进入第三阶段：文件管理器（双栏布局）。**
+第三阶段首要任务：infra 扩展设备端 ls 解析（含权限列）→ FileManagerService
+（push/pull 进度解析）→ 双栏 UI（本地列 + 设备列 + 快捷路径）→ 权限错误中文分类提示。

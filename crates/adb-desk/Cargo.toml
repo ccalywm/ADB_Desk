@@ -12,3 +12,9 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
+# futures 版本与 gpui-pre 传递依赖一致（0.3.34，见 Cargo.lock），用于进程线程与异步世界的 channel 桥接
+futures = "0.3"
+# 异步子进程管理（smol 生态，与 gpui 后台执行器同栈）：kill_by_id 跨平台终止、异步 status/stdout 流
+async-process = "2"
+futures-lite = "2"
+thiserror = "2"

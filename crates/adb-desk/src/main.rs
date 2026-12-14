@@ -5,6 +5,9 @@
 extern crate gpui_kit as gpui;
 
 mod config;
+mod domain;
+mod infra;
+mod services;
 mod ui;
 
 use config::{AppConfig, ThemeModeChoice};
@@ -59,9 +62,9 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
-                let root = cx.new(|_| Root::new(config));
+                let root = cx.new(|cx| Root::new(config, cx));
                 // 窗口关闭前同步保存位置与布局（返回 true 允许关闭）。
-                // 不能用 on_app_quit：窗口关闭先释放 Root，回调永远不触发（实测）。
+                // 不能用 on_app_quit：窗口关闭先释放 Root，回调永远不触发（实测，KI-006）。
                 let weak_root = root.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     let _ = weak_root.update(cx, |root, _| root.save_on_close(window));

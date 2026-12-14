@@ -1,0 +1,3 @@
+// Application 层：业务服务。UI 不直接执行外部命令，一律经服务接口。
+pub mod adb;
+pub mod device_service;

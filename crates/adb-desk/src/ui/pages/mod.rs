@@ -1,8 +1,9 @@
 // 模块页面定义与分发。
-// 第一阶段全部为明确标注的占位页面；各阶段实现真实功能时替换对应文件内容。
-use gpui::{AnyElement, App, WeakEntity};
+// 占位页面明确标注"未实现"；已实现页面（第二阶段起：设备管理、设置）渲染真实功能。
+use gpui::{AnyElement, App, Entity, WeakEntity, Window};
 use gpui_kit::assets::IconName;
 
+use crate::services::device_service::DeviceService;
 use crate::ui::root::Root;
 
 pub mod apps;
@@ -15,6 +16,14 @@ pub mod placeholder;
 pub mod scrcpy;
 pub mod settings;
 pub mod terminal;
+
+/// 页面渲染上下文：Root 弱引用 + 共享服务句柄。
+/// 页面是无状态渲染函数，状态修改一律经 WeakEntity<Root> / Entity<DeviceService>。
+#[derive(Clone)]
+pub struct PageContext {
+    pub root: WeakEntity<Root>,
+    pub device_service: Entity<DeviceService>,
+}
 
 /// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,7 +45,7 @@ pub enum ModulePage {
     Capture,
     /// 模块 I：scrcpy 投屏（第八阶段实现）
     Scrcpy,
-    /// 设置页（第一阶段提供主题切换与后台任务演示）
+    /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
 }
 
@@ -90,12 +99,12 @@ impl ModulePage {
 /// 只渲染当前页面：未激活模块不创建视图、不启动任何后台任务（约束 3.4-9）。
 pub fn render(
     active: ModulePage,
-    root: &WeakEntity<Root>,
-    demo_state: &str,
-    cx: &App,
+    ctx: &PageContext,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     match active {
-        ModulePage::Devices => devices::render(),
+        ModulePage::Devices => devices::render(ctx, window, cx),
         ModulePage::FileManager => file_manager::render(),
         ModulePage::Logcat => logcat::render(),
         ModulePage::Apps => apps::render(),
@@ -103,6 +112,6 @@ pub fn render(
         ModulePage::Terminal => terminal::render(),
         ModulePage::Capture => capture::render(),
         ModulePage::Scrcpy => scrcpy::render(),
-        ModulePage::Settings => settings::render(root.clone(), demo_state, cx),
+        ModulePage::Settings => settings::render(ctx, window, cx),
     }
 }

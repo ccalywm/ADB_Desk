@@ -1,17 +1,44 @@
 // 根视图：持有全局应用状态，组合顶部工具栏、左侧导航、中间内容区与底部面板。
+// 第二阶段起持有 DeviceService（设备发现与状态管理的唯一来源）。
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, div,
+    AnyWindowHandle, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Subscription, Styled as _, Window, div,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::config::{AppConfig, ThemeModeChoice, WindowBoundsConfig};
-use crate::ui::pages::{self, ModulePage};
+use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig};
+use crate::services::adb::locator::parse_adb_version;
+use crate::services::adb::{AdbLocator, AdbService};
+use crate::services::device_service::{DeviceService, DeviceServiceEvent};
+use crate::ui::pages::{self, ModulePage, PageContext};
 use crate::ui::{bottom_panel, sidebar, theme, title_bar};
+
+/// 单个 ADB 候选的展示信息（设置页用）。
+#[derive(Debug, Clone)]
+pub struct AdbCandidateInfo {
+    pub path: String,
+    pub version: Option<String>,
+    pub source: String,
+}
+
+/// ADB 检测结果的展示快照（设置页/设备页用）。
+#[derive(Debug, Clone, Default)]
+pub struct AdbInfo {
+    /// 当前选定的 adb 路径
+    pub path: Option<String>,
+    /// 选定 adb 的版本
+    pub version: Option<String>,
+    /// 全部候选（含版本探测结果）
+    pub candidates: Vec<AdbCandidateInfo>,
+    /// 检测到的版本冲突（KI-002：本机可能存在多个 adb）
+    pub conflict: Option<(String, String)>,
+}
 
 /// 应用根状态。UI 状态集中于此，避免各页面互相持有。
 pub struct Root {
@@ -29,12 +56,30 @@ pub struct Root {
     demo_state: SharedString,
     /// 持有窗口句柄，用于退出时保存窗口位置。
     window_handle: Option<AnyWindowHandle>,
+    /// 设备服务：设备发现与状态管理唯一来源。
+    device_service: Entity<DeviceService>,
+    /// ADB 检测结果快照（UI 展示用）。
+    adb_info: AdbInfo,
+    /// 事件订阅（持有防止提前释放，字段本身不读取）。
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Root {
-    /// 创建根视图。config 由 main 在打开窗口前加载。
-    pub fn new(config: AppConfig) -> Self {
-        Self {
+    /// 创建根视图：初始化设备服务并启动 ADB 检测（异步，不阻塞窗口显示）。
+    pub fn new(config: AppConfig, cx: &mut Context<Self>) -> Self {
+        let adb = AdbService::new(cx.background_executor().clone());
+        let device_service = cx.new(|_| DeviceService::new(adb));
+
+        // 设备服务 notify → 刷新界面（数据到达驱动，无轮询）。
+        // observe 覆盖所有 notify（含 last_error/last_message 更新）；
+        // subscribe 保留事件通道供后续阶段做定向响应。
+        let observe_sub = cx.observe(&device_service, |_, _, cx| cx.notify());
+        let event_sub =
+            cx.subscribe(&device_service, |_, _, _event: &DeviceServiceEvent, cx| {
+                cx.notify();
+            });
+
+        let mut root = Self {
             sidebar_collapsed: config.sidebar_collapsed,
             bottom_panel_open: config.bottom_panel_open,
             config,
@@ -42,12 +87,184 @@ impl Root {
             bottom_panel_tab: 0,
             demo_state: "空闲".into(),
             window_handle: None,
-        }
+            device_service,
+            adb_info: AdbInfo::default(),
+            _subscriptions: vec![observe_sub, event_sub],
+        };
+        root.start_adb_detection(cx);
+        root
     }
+
+    /// ADB 检测快照。
+    pub fn adb_info(&self) -> &AdbInfo {
+        &self.adb_info
+    }
+
+    /// 配置中手动指定的 adb 路径（设置页输入框回显用）。
+    pub fn config_adb_path(&self) -> Option<String> {
+        self.config.adb_path.clone()
+    }
+
+    /// 后台任务演示状态（设置页展示）。
+    pub fn demo_state(&self) -> &str {
+        &self.demo_state
+    }
+
+    // ---- ADB 检测与路径管理 ----
+
+    /// 启动 ADB 检测：收集候选路径 → 后台逐个探测版本 → 选定并启动设备监听。
+    /// 全程异步；探测失败的候选保留在列表中（版本为 None）。
+    fn start_adb_detection(&mut self, cx: &mut Context<Self>) {
+        let configured = self.config.adb_path.clone();
+        let aliases = Self::aliases_from_config(&self.config);
+        let svc = self.device_service.clone();
+
+        cx.spawn(async move |this, cx| {
+            // 文件系统扫描（快速，放后台避免任何主线程 IO）
+            let locator = AdbLocator::collect(configured.as_deref());
+            let candidates: Vec<_> = locator.candidates().to_vec();
+
+            // 逐个探测版本（最多前 5 个候选，避免坏路径拖慢启动）
+            let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
+            for candidate in candidates.iter().take(5) {
+                let mut probe = AdbService::new(cx.background_executor().clone());
+                probe.set_adb_path(Some(candidate.path.clone()));
+                let version = match probe.version().await {
+                    Ok(output) => parse_adb_version(&output.stdout),
+                    Err(_) => None,
+                };
+                probed.push((candidate.path.clone(), version));
+            }
+
+            let _ = this.update(cx, |root, cx| {
+                root.apply_detection(candidates, probed, aliases, svc, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 应用检测结果：选定 adb、更新快照、注入别名、启动设备监听。
+    fn apply_detection(
+        &mut self,
+        candidates: Vec<crate::services::adb::AdbCandidate>,
+        probed: Vec<(PathBuf, Option<String>)>,
+        aliases: HashMap<String, (Option<String>, bool)>,
+        svc: Entity<DeviceService>,
+        cx: &mut Context<Self>,
+    ) {
+        let version_of = |path: &PathBuf| -> Option<String> {
+            probed
+                .iter()
+                .find(|(p, _)| p == path)
+                .and_then(|(_, v)| v.clone())
+        };
+
+        // 选定：优先用户配置且探测成功的；否则第一个探测成功的
+        let chosen = probed
+            .iter()
+            .find(|(_, v)| v.is_some())
+            .map(|(p, v)| (p.clone(), v.clone()));
+
+        // 版本冲突检测（只提示，不处理，约束 3.1-10 / KI-002）
+        let versions: Vec<String> = probed.iter().filter_map(|(_, v)| v.clone()).collect();
+        let conflict = versions
+            .iter()
+            .find(|v| versions.first().map(|f| f != *v).unwrap_or(false))
+            .map(|other| (versions[0].clone(), other.clone()));
+
+        self.adb_info = AdbInfo {
+            path: chosen.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
+            version: chosen.as_ref().and_then(|(_, v)| v.clone()),
+            candidates: candidates
+                .into_iter()
+                .map(|c| AdbCandidateInfo {
+                    path: c.path.to_string_lossy().to_string(),
+                    version: version_of(&c.path),
+                    source: c.source.to_string(),
+                })
+                .collect(),
+            conflict,
+        };
+
+        let chosen_path = chosen.map(|(p, _)| p);
+        svc.update(cx, |service, cx| {
+            service.set_aliases(aliases);
+            // update_adb_path 内部会停止旧监听并按新路径重启（None 时给出中文提示事件）
+            service.update_adb_path(chosen_path, cx);
+        });
+
+        if let Some(path) = &self.adb_info.path {
+            match &self.adb_info.version {
+                Some(version) => tracing::info!("已选定 ADB：{path}（版本 {version}）"),
+                None => tracing::info!("已选定 ADB：{path}（版本未知）"),
+            }
+        } else {
+            tracing::warn!("未检测到可用的 ADB，设备功能不可用");
+        }
+        cx.notify();
+    }
+
+    /// 手动指定 adb 路径（设置页）。空字符串表示恢复自动检测。
+    pub fn apply_manual_adb_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        self.config.adb_path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.config.save();
+        self.start_adb_detection(cx);
+        cx.notify();
+    }
+
+    /// 从配置构造别名表（注入 DeviceService）。
+    fn aliases_from_config(config: &AppConfig) -> HashMap<String, (Option<String>, bool)> {
+        config
+            .devices
+            .iter()
+            .map(|(serial, entry)| (serial.clone(), (entry.alias.clone(), entry.favorite)))
+            .collect()
+    }
+
+    // ---- 设备别名与收藏 ----
+
+    /// 设置设备别名（空串清除）。持久化并同步到 DeviceService。
+    pub fn set_device_alias(&mut self, serial: String, alias: String, cx: &mut Context<Self>) {
+        let trimmed = alias.trim().to_string();
+        tracing::info!("设备 {serial} 别名已更新为：{trimmed:?}");
+        let entry = self.config.devices.entry(serial).or_insert_with(DeviceEntry::default);
+        entry.alias = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self.config.save();
+        self.push_aliases(cx);
+    }
+
+    /// 切换设备收藏状态。
+    pub fn toggle_device_favorite(&mut self, serial: String, cx: &mut Context<Self>) {
+        let entry = self.config.devices.entry(serial).or_insert_with(DeviceEntry::default);
+        entry.favorite = !entry.favorite;
+        self.config.save();
+        self.push_aliases(cx);
+    }
+
+    /// 把配置中的别名/收藏推送给 DeviceService 并刷新 UI。
+    fn push_aliases(&mut self, cx: &mut Context<Self>) {
+        let aliases = Self::aliases_from_config(&self.config);
+        self.device_service.update(cx, |service, cx| {
+            service.set_aliases(aliases);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    // ---- 窗口与布局状态 ----
 
     /// 窗口即将关闭时同步保存窗口位置与布局状态。
     /// 说明：不能用 on_app_quit——窗口关闭会先释放 Root 实体，
-    /// 届时 WeakEntity 更新静默失败，回调永远不会执行（已实测验证）。
+    /// 届时 WeakEntity 更新静默失败，回调永远不会执行（已实测验证，KI-006）。
     pub fn save_on_close(&mut self, window: &Window) {
         if let gpui::WindowBounds::Windowed(bounds) = window.window_bounds() {
             self.config.window_bounds = Some(WindowBoundsConfig {
@@ -121,8 +338,6 @@ impl Root {
         self.demo_state = "后台任务运行中……".into();
         cx.notify();
 
-        // cx.spawn 提供 (WeakEntity<Self>, AsyncApp)：等待放在后台执行器，
-        // 完成后回到主线程更新状态。整个过程 UI 保持响应。
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |root, cx| {
@@ -143,13 +358,15 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_window_handle(window);
 
-        let weak_root = cx.weak_entity();
+        let ctx = PageContext {
+            root: cx.weak_entity(),
+            device_service: self.device_service.clone(),
+        };
         let theme_mode = self.config.theme_mode;
-        let demo_state = self.demo_state.clone();
 
-        // 顶部工具栏。
+        // 顶部工具栏（含真实设备状态）。
         let title_bar = title_bar::render(
-            weak_root.clone(),
+            &ctx,
             theme_mode,
             self.sidebar_collapsed,
             self.bottom_panel_open,
@@ -157,18 +374,22 @@ impl Render for Root {
         );
 
         // 左侧导航栏。
-        let nav = sidebar::render(self.sidebar_collapsed, self.active_module, weak_root.clone());
+        let nav = sidebar::render(
+            self.sidebar_collapsed,
+            self.active_module,
+            ctx.root.clone(),
+        );
 
         // 中间内容区：仅渲染当前模块页面（未激活模块不创建视图、不启动后台任务）。
         // 注意：必须用 v_flex/h_flex（= display:flex + 方向）；
-        // gpui 的 flex_col()/flex_row() 只设方向不设 display，单独使用无效。
+        // gpui 的 flex_col()/flex_row() 只设方向不设 display，单独使用无效（KI-005）。
         let content = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(pages::render(self.active_module, &weak_root, &demo_state, cx));
+            .child(pages::render(self.active_module, &ctx, window, cx));
 
         // 内容列：内容区 + 可选的底部面板。
         let main_area = v_flex()
@@ -177,7 +398,11 @@ impl Render for Root {
             .min_h_0()
             .child(content)
             .when(self.bottom_panel_open, |this| {
-                this.child(bottom_panel::render(self.bottom_panel_tab, weak_root.clone(), cx))
+                this.child(bottom_panel::render(
+                    self.bottom_panel_tab,
+                    ctx.root.clone(),
+                    cx,
+                ))
             });
 
         v_flex()
@@ -189,6 +414,7 @@ impl Render for Root {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .items_start()
                     .child(nav)
                     .child(main_area),
             )

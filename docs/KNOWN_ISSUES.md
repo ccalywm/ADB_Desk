@@ -117,3 +117,33 @@
   屏幕坐标（客户区 ≈ 窗口矩形内缩 8px，原生标题栏高约 32px）。
 - **影响范围：** 仅开发期自动化验证脚本，不影响产品代码。
 - **当前状态：** 已解决（验证脚本模式已固化，后续阶段可复用 /tmp 下脚本思路）。
+
+## KI-009 Windows 上 adb track-devices 长度前缀与实际字节不符（已踩坑）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** adb track-devices 每条消息为 `4位十六进制长度 + payload`。
+  Windows 上 adb 把 payload 的 `\n` 输出为 `\r\n`，但长度前缀仍按 `\n` 计数：
+  实测两台设备时前缀 `0030`（=48），实际字节 50。若按前缀字节数硬切帧，
+  每帧多出的 `\r` 会累积错位，下一条消息把 `\r\n00` 当成非法长度前缀，
+  导致断开/状态变化事件丢失（日志：`track-devices 消息长度前缀非法："\r\n00"`）。
+  单设备时恰好不暴露，多设备或断开事件立即触发。
+- **复现条件：** Windows + 多台设备（或断开设备）时运行 track-devices 流。
+- **影响范围：** 设备自动监听的正确性——这是模块 A 的核心数据通路。
+- **当前状态：** 已解决。
+- **解决方案：** `split_track_frames` 按"逻辑长度"扫描帧边界：`\r` 不计入长度，
+  payload 取出后统一去除 `\r`。已补充单元测试 `消息帧切分_Windows换行展开`
+  复现真实字节场景。实测断开/重连/kill-server 恢复均正确。
+
+## KI-010 window.use_keyed_state 不能在事件回调中调用（已踩坑）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** `window.use_keyed_state` 内部调用 `current_view()`，
+  带 `debug_assert_paint_or_prepaint` 断言，只能在 render/paint 阶段调用。
+  在按钮 on_click 回调里调用会触发断言，debug 构建下 main 线程 panic
+  （"panic in a function that cannot unwind"）导致应用崩溃。
+- **复现条件：** 点击"重命名"等设备卡片按钮打开对话框时崩溃（debug 构建）。
+- **影响范围：** 所有在对话框中嵌入 Input 的场景（无线连接/配对/重命名）。
+- **当前状态：** 已解决。
+- **解决方案：** 对话框内的 InputState 改用 `cx.new(|cx| InputState::new(window, cx))`
+  创建（组件库 window_ext.rs 官方示例即此写法）。`use_keyed_state` 仅用于
+  render 函数内（如设置页 ADB 路径输入框）。
