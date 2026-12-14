@@ -1,0 +1,90 @@
+// 应用配置：TOML 文件持久化（主题、窗口布局等）。
+// 位置：Windows %APPDATA%\adb-desk\config.toml；macOS ~/Library/Application Support/adb-desk/config.toml。
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// 主题模式选择。System 表示跟随系统外观（当前实现回退到浅色，见 KNOWN_ISSUES）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeModeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// 窗口位置与尺寸（序列化友好的纯数据类型）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WindowBoundsConfig {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// 应用配置根结构。后续阶段在此追加字段（ADB 路径、收藏设备、Logcat 缓存容量等），
+/// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 主题模式
+    pub theme_mode: ThemeModeChoice,
+    /// 上次退出时的窗口位置尺寸
+    pub window_bounds: Option<WindowBoundsConfig>,
+    /// 左侧导航栏是否折叠
+    pub sidebar_collapsed: bool,
+    /// 底部面板是否展开
+    pub bottom_panel_open: bool,
+}
+
+impl AppConfig {
+    /// 配置文件完整路径；无法确定用户目录时返回 None（此时仅内存态运行）。
+    pub fn config_path() -> Option<PathBuf> {
+        directories::ProjectDirs::from("", "", "adb-desk")
+            .map(|dirs| dirs.config_dir().join("config.toml"))
+    }
+
+    /// 加载配置。文件不存在或解析失败时返回默认值，解析失败会输出中文警告，
+    /// 但不会阻止应用启动。
+    pub fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            tracing::warn!("无法确定用户配置目录，本次以默认配置运行（不会持久化）");
+            return Self::default();
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|err| {
+                tracing::warn!(
+                    "配置文件解析失败，已回退默认配置：{}（文件：{}）",
+                    err,
+                    path.display()
+                );
+                Self::default()
+            }),
+            Err(_) => {
+                tracing::info!("未找到配置文件，使用默认配置：{}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// 保存配置。失败时记录中文错误日志，不影响界面运行。
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else { return };
+        if let Some(parent) = path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                tracing::error!("创建配置目录失败：{err}");
+                return;
+            }
+        }
+        match toml::to_string_pretty(self) {
+            Ok(text) => {
+                if let Err(err) = fs::write(&path, text) {
+                    tracing::error!("写入配置文件失败：{err}（文件：{}）", path.display());
+                }
+            }
+            Err(err) => tracing::error!("序列化配置失败：{err}"),
+        }
+    }
+}

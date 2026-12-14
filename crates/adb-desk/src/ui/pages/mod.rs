@@ -1,0 +1,108 @@
+// 模块页面定义与分发。
+// 第一阶段全部为明确标注的占位页面；各阶段实现真实功能时替换对应文件内容。
+use gpui::{AnyElement, App, WeakEntity};
+use gpui_kit::assets::IconName;
+
+use crate::ui::root::Root;
+
+pub mod apps;
+pub mod capture;
+pub mod device_info;
+pub mod devices;
+pub mod file_manager;
+pub mod logcat;
+pub mod placeholder;
+pub mod scrcpy;
+pub mod settings;
+pub mod terminal;
+
+/// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModulePage {
+    /// 模块 A：ADB 设备管理（第二阶段实现）
+    #[default]
+    Devices,
+    /// 模块 B：文件管理（第三阶段实现）
+    FileManager,
+    /// 模块 C：Logcat（第四阶段实现）
+    Logcat,
+    /// 模块 D：应用管理（第五阶段实现）
+    Apps,
+    /// 模块 E：设备信息（第六阶段实现）
+    DeviceInfo,
+    /// 模块 F：ADB 终端（第六阶段实现）
+    Terminal,
+    /// 模块 G：截图与录屏（第七阶段实现）
+    Capture,
+    /// 模块 I：scrcpy 投屏（第八阶段实现）
+    Scrcpy,
+    /// 设置页（第一阶段提供主题切换与后台任务演示）
+    Settings,
+}
+
+impl ModulePage {
+    /// 页面标题（同时用于导航项文字）。
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Devices => "设备管理",
+            Self::FileManager => "文件管理",
+            Self::Logcat => "Logcat",
+            Self::Apps => "应用管理",
+            Self::DeviceInfo => "设备信息",
+            Self::Terminal => "ADB 终端",
+            Self::Capture => "截图与录屏",
+            Self::Scrcpy => "scrcpy 投屏",
+            Self::Settings => "设置",
+        }
+    }
+
+    /// 页面图标。
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::Devices => IconName::Smartphone,
+            Self::FileManager => IconName::Folder,
+            Self::Logcat => IconName::ScrollText,
+            Self::Apps => IconName::AppWindow,
+            Self::DeviceInfo => IconName::Cpu,
+            Self::Terminal => IconName::Terminal,
+            Self::Capture => IconName::Camera,
+            Self::Scrcpy => IconName::Cast,
+            Self::Settings => IconName::Settings,
+        }
+    }
+
+    /// 左侧导航展示的模块（不含设置页）。
+    pub fn nav_items() -> [ModulePage; 8] {
+        [
+            Self::Devices,
+            Self::FileManager,
+            Self::Logcat,
+            Self::Apps,
+            Self::DeviceInfo,
+            Self::Terminal,
+            Self::Capture,
+            Self::Scrcpy,
+        ]
+    }
+}
+
+/// 渲染当前激活的模块页面。
+/// 只渲染当前页面：未激活模块不创建视图、不启动任何后台任务（约束 3.4-9）。
+pub fn render(
+    active: ModulePage,
+    root: &WeakEntity<Root>,
+    demo_state: &str,
+    cx: &App,
+) -> AnyElement {
+    match active {
+        ModulePage::Devices => devices::render(),
+        ModulePage::FileManager => file_manager::render(),
+        ModulePage::Logcat => logcat::render(),
+        ModulePage::Apps => apps::render(),
+        ModulePage::DeviceInfo => device_info::render(),
+        ModulePage::Terminal => terminal::render(),
+        ModulePage::Capture => capture::render(),
+        ModulePage::Scrcpy => scrcpy::render(),
+        ModulePage::Settings => settings::render(root.clone(), demo_state, cx),
+    }
+}

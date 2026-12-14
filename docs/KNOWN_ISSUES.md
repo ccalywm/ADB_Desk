@@ -1,0 +1,119 @@
+# ADB Desk 已知问题记录
+
+> 记录问题描述、复现条件、影响范围、当前状态、解决方案或后续计划。
+> 状态取值：待处理 / 处理中 / 已解决 / 已规避。
+
+## KI-001 Rust 工具链尚未安装完成
+
+- **记录日期：** 2026-12-14
+- **问题描述：** 本机 `cargo`、`rustc` 命令均不可用（`where cargo` 无输出），用户正在安装。
+- **复现条件：** 在项目目录执行 `cargo --version` 报命令不存在。
+- **影响范围：** 阻塞第一阶段任务 1.4 及之后的所有编码与编译验证工作。
+  当前只能完成调研、计划与文档。
+- **当前状态：** 已解决（2026-12-14：Rust 1.100.1 stable-x86_64-pc-windows-msvc 安装完成，
+  VS2022 Community C++ 工具链可用，编译与运行验证全部通过）。
+  注意：Git Bash 会话中 PATH 不含 `%USERPROFILE%\.cargo\bin`，需用完整路径调用 cargo。
+
+## KI-002 本机存在多个 adb 可执行文件
+
+- **记录日期：** 2026-12-14
+- **问题描述：** `where adb` 返回两个结果：
+  - `C:\app\asSdk\platform-tools\adb.exe`（Android SDK Platform Tools）
+  - `D:\app\scrcpy-win64-v3.2\adb.exe`（scrcpy 发行包自带）
+  两者版本可能不同，若混用会出现 ADB Server 版本冲突（server 被反复重启的风险）。
+- **复现条件：** 在 PATH 中同时存在多个 adb 时执行 `adb version`，取决于 PATH 顺序。
+- **影响范围：** 阶段二 ADB 定位与版本检测逻辑；阶段八 scrcpy 集成
+  （scrcpy 默认调用 PATH 中的 adb，可通过 `--adb-path` 指定为项目所选 adb）。
+- **当前状态：** 待处理（尚未编写代码）。
+- **解决方案/后续计划：**
+  1. `AdbLocator` 收集全部候选路径，展示版本号供用户选择，默认优先 SDK Platform Tools；
+  2. 检测到多版本不一致时在 UI 中给出中文警告（只提示，不擅自替换或 kill-server，遵守约束 3.1-9/10）；
+  3. 用户选定的路径写入配置文件持久化；
+  4. 启动 scrcpy 时显式传入 `--adb-path`，保证与项目使用同一 adb。
+
+## KI-003 gpui-kit API 文档与旧教程不一致的风险
+
+- **记录日期：** 2026-12-14
+- **问题描述：** 网络上大量 gpui-component 教程基于 git 依赖 + 旧 API（例如
+  `Application::new().run(...)`、`Root::new()` 手写包装、`theme::all_theme()` 等），
+  与 0.13.0 的 `gpui_kit::application()` / `gpui_kit::init(cx)` / `gpui_kit::open_window(...)`
+  写法不同，直接照抄会编译失败。
+- **复现条件：** 按旧教程编写入口代码后执行 `cargo check`。
+- **影响范围：** 全部 UI 代码；每个阶段新增组件时都可能遇到。
+- **当前状态：** 已规避（入口与侧栏 API 已通过官方 examples/hello_world、examples/sidebar 核实）。
+- **解决方案/后续计划：**
+  1. 编码前以本机 `Cargo.lock` 锁定版本对应的 docs.rs 与仓库 `examples/` 为准（见 D-001）；
+  2. 首次编译后，把实际可用的关键 API 片段摘录进本文件或 ARCHITECTURE.md，作为后续阶段的参照；
+  3. 不确定 API 时先查源码（`~/.cargo/registry/src/` 下的 gpui-component 源码）而不是猜测。
+
+## KI-004 首次编译耗时与 Windows 构建环境未验证
+
+- **记录日期：** 2026-12-14
+- **问题描述：** gpui 依赖树庞大（含 windows crate、objc2 系、resvg、tree-sitter 可选等），
+  Windows 首次 debug 编译可能需要十几分钟以上，且依赖 MSVC C++ 工具链；尚未实测。
+- **复现条件：** 首次执行 `cargo build`。
+- **影响范围：** 开发迭代效率；第一阶段验收进度。
+- **当前状态：** 已解决（2026-12-14 实测：首次 debug 全量编译约 4 分 15 秒；
+  增量编译 15-50 秒；MSVC 工具链（VS2022 Community）直接可用，无需额外安装）。
+- **解决方案/后续计划：** 未启用 tree-sitter/syntect/speech 等非必要 feature，依赖保持精简。
+
+## KI-005 gpui 的 flex_col()/flex_row() 不设置 display:flex（已踩坑）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** gpui-pre 0.3.16 中 `Styled::flex_col()` / `flex_row()` 只设置
+  `flex_direction`，不设置 `display: flex`（与 Tailwind 语义不同）。
+  而 `Style::default()` 的 display 是 `Block`。对普通 `div()` 直接链
+  `.flex_col()` 不会产生 flex 布局，子元素按块级流式排列，导致布局完全错乱
+  （第一阶段实测出现过：工具栏被挤到内容区、右侧按钮被裁剪）。
+- **复现条件：** `div().flex_col().child(a).child(b)` —— a、b 不会垂直 flex 排列。
+- **影响范围：** 所有布局代码。这是本项目最容易反复踩的坑。
+- **当前状态：** 已规避。
+- **解决方案：** 一律使用 gpui-component 提供的 `v_flex()` / `h_flex()`
+  （定义于 gpui-base StyledExt：`v_flex() = flex().flex_col()`，
+  `h_flex() = flex().flex_row().items_center()`，会正确设置 display:flex）。
+  注意 h_flex 自带 `items_center`（交叉轴居中），v_flex 不带（交叉轴拉伸）。
+
+## KI-006 on_app_quit 在窗口关闭场景不会触发（已踩坑）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** 通过 `Context::on_app_quit` 注册的退出回调，在用户点击窗口关闭按钮
+  （WM_CLOSE）时**没有被触发**（第一阶段实测：eprintln 无输出、配置未保存）。
+  原因：gpui 的 `QuitMode::Default` 在非 macOS 平台是"最后一个窗口关闭后 quit"，
+  但窗口关闭流程会先释放窗口的根视图实体，`on_app_quit` 回调内部通过
+  WeakEntity 更新实体时静默失败；且实测 PostQuitMessage 路径下回调也未及执行完毕。
+- **复现条件：** 注册 on_app_quit 保存配置 → 点击窗口 X 关闭 → 回调不执行。
+- **影响范围：** 所有需要"退出前保存状态"的逻辑（窗口位置、布局、未保存数据）。
+- **当前状态：** 已解决。
+- **解决方案：** 改用 `Window::on_window_should_close(cx, callback)`：
+  窗口收到关闭请求时**同步**回调（此时窗口和根视图实体都还存活），
+  在回调里读取 `window.window_bounds()` 并写盘，返回 true 允许关闭。
+  已实测：移动窗口后关闭，位置正确保存，重启精确恢复。
+  另外低频率状态变更（主题/侧栏/面板开关）采用"变更即保存"策略，双保险。
+
+## KI-007 gpui-kit 默认 Assets 只含 106 个图标（已踩坑）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** `gpui_kit::assets::Assets` 只嵌入 gpui-component 组件库自身需要的
+  106 个默认图标；完整 Lucide 目录（1830 个）在 `gpui_kit::assets::AllAssets`。
+  且组件库的 `gpui_kit::component::IconName` 枚举只含这 106 个变体
+  （由 default-icons.txt 决定），使用 Smartphone/Folder/ScrollText 等图标时
+  必须改用全量枚举 `gpui_kit::assets::IconName`（实现同一 IconNamed trait，
+  可直接传给 `Icon::new` 和 `Button::icon`），并把应用 assets 设为 AllAssets。
+- **复现条件：** `IconName::Smartphone` 在 component 命名空间编译报 E0599；
+  或用了 Assets 后部分图标渲染空白。
+- **影响范围：** 所有图标使用。
+- **当前状态：** 已解决。
+- **解决方案：** 项目统一 `use gpui_kit::assets::IconName;`，
+  main.rs 中 `.with_assets(gpui_kit::assets::AllAssets)`。
+  代价：二进制体积增加（嵌入全部 SVG），第九阶段性能优化时评估是否换回
+  自定义 AssetSource 只打包所需图标。
+
+## KI-008 窗口 DPI 与自动化测试坐标（开发辅助知识）
+
+- **记录日期：** 2026-12-14
+- **问题描述：** 本机屏幕 100% 缩放，但截图为 3840x1080 双屏拼接；
+  PowerShell 自动化点击需要：先 AttachThreadInput+ALT 键技巧强制置前
+  （SetForegroundWindow 单独调用会失败），再用窗口 GetWindowRect 换算
+  屏幕坐标（客户区 ≈ 窗口矩形内缩 8px，原生标题栏高约 32px）。
+- **影响范围：** 仅开发期自动化验证脚本，不影响产品代码。
+- **当前状态：** 已解决（验证脚本模式已固化，后续阶段可复用 /tmp 下脚本思路）。

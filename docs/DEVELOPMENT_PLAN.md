@@ -1,0 +1,184 @@
+# ADB Desk 开发计划
+
+> 本文件是项目全部阶段的规划依据。调整阶段必须先说明原因并更新本文件。
+> 当前总体进度：**第一阶段（进行中）**，详见 `PROGRESS.md`。
+
+## 技术调研结论（2026-12-14）
+
+在制定计划前已完成对 GUI 技术栈的实际核查：
+
+1. **gpui-kit `0.13.0`**（2026-12-07 发布）是聚合 crate，作为唯一 GUI 依赖引入：
+   - 默认 feature 含 `gpui-pre`（Zed 官方 gpui 的 crates.io 快照，版本 `=0.3.16`）和 `component`（gpui-component 0.13.0 组件库）。
+   - **不再使用 git 依赖**，避免了旧版 gpui-component 必须锁 git rev 的问题。
+2. 应用入口模式（来自官方 examples/hello_world，已核实）：
+   ```rust
+   gpui_kit::application()
+       .with_assets(gpui_kit::assets::Assets)  // 缺省会导致图标渲染为空
+       .run(|cx| {
+           gpui_kit::init(cx);                  // 必须先于任何组件使用
+           gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Root))
+               .detach_and_log_err(cx);
+       });
+   ```
+3. 侧栏组件（来自官方 examples/sidebar，已核实）：`Sidebar`、`SidebarMenu`、
+   `SidebarMenuItem`（`.icon()` / `.active()`）、`SidebarGroup`、`SidebarHeader/Footer`、
+   `SidebarCollapsible::{Icon, Offcanvas, None}`、`SidebarToggleButton`，支持折叠。
+4. gpui-component 提供 Button、Label、Tab、Table、Input、DropdownMenu、Switch、
+   Modal/Dialog、Dock（可停靠面板）、主题（深浅色）等组件，覆盖本项目 UI 需求。
+5. 平台支持：gpui-pre 支持 Windows / macOS / Linux；本项目当前只验证 Windows 和 macOS。
+6. 仓库 `examples/` 下有 dock、sidebar、window_title、system_monitor 等示例，
+   后续阶段编码前应参照对应示例核对 API。
+
+**风险与对策：**
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| gpui-kit API 迭代快，网上旧教程（gpui-component git 依赖写法）已过时 | 编译失败、返工 | 以本地 `Cargo.lock` 锁定的 0.13.0 为准；编码前查仓库 examples/ 与 docs.rs |
+| Windows 上 gpui 首次编译时间长、需要 VS Build Tools（C++ 工具链） | 阻塞编译 | 提前确认 rustup + MSVC 工具链安装；首次编译预留时间 |
+| 组件库缺少的控件（如专业日志虚拟列表） | 功能实现难度 | 优先用 `VirtualList`/`List` 类组件；不满足时基于 div + 滚动偏移自绘，记录决策 |
+| ADB 长驻进程在 Windows 上的异步管道读取 | Logcat 流稳定性 | 用 async-process 或 std 线程桥接到 gpui 执行器；阶段四专项验证 |
+| scrcpy 进程管理跨平台差异 | 阶段八 | 第一阶段即约定统一的进程生命周期抽象 |
+
+## 阶段划分
+
+### 第一阶段：项目基础架构和主窗口（当前）
+
+**目标：** 建立稳定、清晰、可持续扩展的 GPUI 桌面应用骨架。不实现任何真实 ADB 功能。
+
+任务清单：
+
+- [x] 1.1 调研 GPUI / gpui-kit / gpui-component 当前版本与 API（见上文调研结论）
+- [x] 1.2 确认 Windows、macOS 支持情况
+- [x] 1.3 制定完整开发计划（本文件）
+- [ ] 1.4 创建 Cargo workspace（等待 Rust 环境安装完成）
+- [ ] 1.5 建立目录结构（见 ARCHITECTURE.md）
+- [x] 1.6 创建 AGENTS.md
+- [x] 1.7 创建 docs/ 五份文档
+- [ ] 1.8 实现 GPUI 主窗口（标题 ADB Desk，合理默认尺寸）
+- [ ] 1.9 实现顶部工具栏（应用名、设备选择占位、连接状态"未连接"、刷新按钮、设置入口）
+- [ ] 1.10 实现左侧导航栏（8 个模块入口，可切换页面，可折叠）
+- [ ] 1.11 实现中间内容区（按导航切换的占位页面，明确标注"占位/未实现"）
+- [ ] 1.12 实现底部可折叠面板（占位：终端/任务进度/事件/错误四个 Tab）
+- [ ] 1.13 实现基础主题切换（深色/浅色，持久化到配置文件）
+- [ ] 1.14 建立基本状态管理（AppState：当前模块、主题、面板折叠状态、配置读写）
+- [ ] 1.15 验证耗时任务不阻塞 UI（一个示例后台任务 + UI 响应验证）
+- [ ] 1.16 编译（debug + release）、运行验证、git init 与首次提交
+
+**验收标准：**
+
+1. Cargo 项目在 Windows 上正常编译（macOS 编译在用户有环境时验证）。
+2. 主窗口正常启动，布局完整（顶部工具栏 + 左侧导航 + 中间内容 + 底部面板）。
+3. 左侧导航可切换 8 个模块页面，页面为明确标注的占位内容。
+4. 顶部设备区域显示合理的"未连接设备"状态。
+5. 底部面板可折叠/展开。
+6. 深浅主题切换正常工作，且重启后保留。
+7. 目录结构符合 ARCHITECTURE.md。
+8. 文档齐备并与代码一致。
+9. 后台任务运行时 UI 不阻塞。
+10. 编译与运行结果真实可验证。
+
+### 第二阶段：ADB 路径检测和设备管理
+
+**目标：** 真实识别设备并显示状态。
+
+任务：AdbLocator（PATH + 常见 SDK 路径自动搜索 + 手动指定）、AdbService（统一进程调用封装，
+参数数组、超时、取消、退出码/stderr 处理）、`adb devices -l` 解析、设备状态
+（device/offline/unauthorized）、设备详情（型号、Android 版本、SDK 版本、连接类型）、
+设备列表 UI（替换占位页）、设备事件监听（`adb track-devices` 长驻进程或按需刷新——需先
+验证 track-devices 在 gpui 执行器下的可行性再决策，禁止无脑高频轮询）、无线 ADB 连接
+（`adb connect`）、Android 11+ 配对（`adb pair`）、设备收藏与自定义名称（本地配置）、
+重启 ADB Server（显式二次确认后才允许 kill-server/start-server）、设置页中的 ADB 路径管理。
+
+**验收标准：** 插入真机能自动出现并显示正确状态与型号；unauthorized/offline 有中文提示；
+手动刷新与自动感知可用；无线配对连接可用（有支持的设备时）；重启 Server 有二次确认；
+未安装 ADB 时给出清晰的中文引导（含下载 Platform Tools 提示，不自动下载）。
+
+### 第三阶段：文件管理器
+
+**目标：** 真实浏览、上传、下载设备文件。
+
+任务：双栏布局（左本地/右设备）、设备端 `ls -l`（含权限列解析）与目录浏览、
+预设快捷路径（/sdcard/、/sdcard/Download/、/sdcard/Android/data/、/data/local/tmp/）、
+上传/下载（adb push/pull，进度解析）、删除/新建文件夹/重命名/复制/移动（mv）、
+多选与批量操作、排序、显示隐藏文件、传输进度与取消、失败重试、
+权限错误分类中文提示（普通目录 / run-as debuggable 应用目录 / root 目录 / 不可访问目录）、
+文件预览（文本/JSON/XML/图片）、SHA-256 校验、拖放上传。
+
+**验收标准：** 真机可浏览 /sdcard 并显示名称/大小/时间；上传下载有进度且可取消；
+访问无权限目录时给出解释权限原因的中文提示而非崩溃；批量操作可用。
+
+### 第四阶段：Logcat
+
+**目标：** 按 3.2 节流式架构实现持续实时日志。
+
+任务：长驻 `adb logcat` 子进程 + 异步流读取（threadform 格式）、日志行解析
+（时间/PID/TID/级别/Tag/消息）、有界环形缓存（容量可配置、丢弃统计）、过滤引擎
+（级别/PID/进程名/包名/Tag/关键词/正则）、过滤变更时对缓存重过滤、数据驱动的批量 UI 更新、
+虚拟列表渲染、级别着色与关键字高亮、暂停/继续/清空、自动滚动、导出 TXT、
+复制单条/完整堆栈、`FATAL EXCEPTION` 与 `Caused by` 识别、堆栈折叠、重复日志折叠、
+一键过滤当前应用（结合模块 H 的包名）、PID 变化跟踪、多设备标签页、本地文件回放、
+会话与过滤规则保存。
+
+**验收标准：** 日志到达即显示（无每秒轮询）；10 万条日志内存可控、滚动流畅；
+停止/切设备/断线后进程正确清理；过滤实时生效；导出文件内容与显示一致。
+
+### 第五阶段：APK 和应用管理
+
+任务：安装（adb install / install-multiple 支持 Split APK）、覆盖安装、卸载（二次确认）、
+已安装应用列表（`pm list packages` + dumpsys 补充版本信息，按需加载）、搜索、
+启动（monkey/am start）、强制停止、清除数据（二次确认）、PID/UID/debuggable 查看、
+权限查看、导出 APK（pm path + pull）。
+
+**验收标准：** 真机可安装/卸载测试 APK；split APK 安装成功；列表按需加载不卡顿；
+危险操作均有二次确认；应用信息真实来自设备。
+
+### 第六阶段：设备信息和 ADB 终端
+
+任务：设备信息页（型号/Android 版本/SDK/CPU/内存/存储/电池/分辨率/DPI/刷新率/Wi-Fi/IP，
+按需采集 + 合理缓存 + 手动刷新 + 可配置监控频率，禁止频繁 dumpsys）、
+进程列表与网络流量、ADB 终端（自定义命令、实时 stdout/stderr、退出码、取消、
+命令历史与收藏、模板、`${package_name}`/`${device_serial}`/`${output_directory}` 变量替换、
+破坏性命令识别与确认）。
+
+**验收标准：** 信息真实准确；刷新不阻塞 UI；终端可执行任意 adb 命令并实时显示输出；
+变量替换正确；危险命令有确认。
+
+### 第七阶段：截图和录屏
+
+任务：adb exec-out screencap 截图 + 预览 + 保存、adb shell screenrecord 录屏 +
+状态/时长显示 + 结束自动 pull + 取消。
+
+**验收标准：** 真机截图正确保存；录屏文件完整可播放；中途取消资源正确清理。
+
+### 第八阶段：scrcpy 集成（第一阶段：仅集成官方可执行程序）
+
+任务：scrcpy 检测与手动指定路径（本机已有 `D:\app\scrcpy-win64-v3.2\`）、
+启动/关闭投屏、分辨率/码率/帧率参数、投屏进程生命周期管理、多设备投屏、
+`--record` 录屏。禁止重写 scrcpy 协议；遵守其 Apache-2.0 许可与版权声明。
+
+**验收标准：** 能对真机启动投屏窗口并正常关闭；参数生效；进程退出后无残留。
+
+### 第九阶段：性能优化和跨平台测试
+
+任务：按第八章清单用 Release 构建实测（冷启动、空闲内存/CPU、10 万条日志、
+10 万文件条目列表、长时间运行内存、多设备占用）、建立基准记录、macOS 验证、修复问题。
+
+**验收标准：** 各项实测数据记录在案且满足目标；Windows + macOS 双平台通过全流程测试。
+
+### 后续（暂不排期）
+
+- 模块 H：Android Studio 项目关联（解析 applicationId/namespace、关联包名过滤、一键装 APK）。
+  依赖模块 D/H 基础，可在第四、五阶段后穿插实现。
+- scrcpy 第二阶段：窗口内嵌视频流（需评估解码方案，另行立项）。
+
+## 阶段依赖关系
+
+```
+阶段一(骨架) → 阶段二(设备/AdbService) → { 阶段三(文件) / 阶段四(Logcat) / 阶段五(APK) / 阶段七(截屏) }
+阶段二 → 阶段六(信息/终端)
+阶段二 → 阶段八(scrcpy)
+全部 → 阶段九(性能/跨平台)
+```
+
+模块 H（项目关联）依赖阶段二、四、五。阶段三至五在阶段二完成后可按需调整顺序，
+调整需更新本文件。
