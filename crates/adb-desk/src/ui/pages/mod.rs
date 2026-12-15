@@ -1,10 +1,14 @@
 // 模块页面定义与分发。
 // 占位页面明确标注"未实现"；已实现页面（第二阶段起：设备管理、设置）渲染真实功能。
-use gpui::{AnyElement, App, Entity, WeakEntity, Window};
+//
+// 重要约束（KI-011）：页面渲染发生在 Root::render() 的可变借用期间，
+// 页面内**禁止**通过 ctx.root.read_with() 反向读取 Root（实体借用冲突会 panic 闪退）。
+// 页面所需的 Root 数据一律由 Root::render 组装进 PageContext 快照传入。
+use gpui::{AnyElement, App, Entity, SharedString, WeakEntity, Window};
 use gpui_kit::assets::IconName;
 
 use crate::services::device_service::DeviceService;
-use crate::ui::root::Root;
+use crate::ui::root::{AdbInfo, Root};
 
 pub mod apps;
 pub mod capture;
@@ -17,12 +21,24 @@ pub mod scrcpy;
 pub mod settings;
 pub mod terminal;
 
-/// 页面渲染上下文：Root 弱引用 + 共享服务句柄。
-/// 页面是无状态渲染函数，状态修改一律经 WeakEntity<Root> / Entity<DeviceService>。
+/// 页面渲染上下文：Root 弱引用（仅事件回调中修改状态用）+ 渲染数据快照。
 #[derive(Clone)]
 pub struct PageContext {
     pub root: WeakEntity<Root>,
     pub device_service: Entity<DeviceService>,
+    /// Root 渲染数据的只读快照（渲染期间禁止 read_with Root，见 KI-011）
+    pub snapshot: RootSnapshot,
+}
+
+/// Root 状态快照：页面渲染需要的只读数据。
+#[derive(Clone)]
+pub struct RootSnapshot {
+    /// ADB 检测结果（设置页）
+    pub adb_info: AdbInfo,
+    /// 配置中手动指定的 adb 路径（设置页输入框回显）
+    pub config_adb_path: Option<String>,
+    /// 后台任务演示状态（设置页）
+    pub demo_state: SharedString,
 }
 
 /// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。

@@ -147,3 +147,25 @@
 - **解决方案：** 对话框内的 InputState 改用 `cx.new(|cx| InputState::new(window, cx))`
   创建（组件库 window_ext.rs 官方示例即此写法）。`use_keyed_state` 仅用于
   render 函数内（如设置页 ADB 路径输入框）。
+
+## KI-011 渲染期间 read_with Root 导致借用冲突 panic 闪退（用户验收发现，已修复）
+
+- **记录日期：** 2026-12-15
+- **问题描述：** 点击侧栏左下角设置按钮后应用卡死并闪退。debug 日志显示：
+  `panicked at gpui entity_map.rs: cannot read adb_desk::ui::root::Root while it is already being updated`。
+  根因：`Root::render()` 执行期间 Root 实体处于可变借用状态，settings.rs 渲染函数
+  内调用 `ctx.root.read_with(cx, ...)` 反向读取同一实体，触发 GPUI 实体借用冲突检查，
+  主线程 panic。任何入口进入设置页都 100% 复现。
+- **复现条件：** 进入设置页（侧栏底部或工具栏设置按钮）。
+- **影响范围：** 设置页完全不可用，且直接崩溃整个应用（严重级）。
+- **当前状态：** 已解决。
+- **解决方案：** 恢复第一阶段的"快照传参"模式：Root::render 中组装
+  `RootSnapshot { adb_info, config_adb_path, demo_state }` 放入 PageContext，
+  页面渲染只读快照；`ctx.root`（WeakEntity）仅允许在事件回调（on_click/on_ok 等
+  非渲染时机）中 update。已在 pages/mod.rs 顶部写入约束注释。
+- **教训（必须遵守）：**
+  1. GPUI 渲染函数内**禁止** read_with/update 正在渲染的实体（自身或持有链上游）；
+     页面需要父级数据时一律由父级在 render 时以值/快照传入。
+  2. 上一轮验证失误：自动化点击后未检查进程存活就分析截图（截到的其实是崩溃后的
+     其他窗口内容），导致该 bug 漏检。后续每轮 UI 自动化验证必须：
+     每次点击后 `Get-Process` 确认存活 + 日志 grep panic，再看像素。

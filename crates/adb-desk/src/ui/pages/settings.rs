@@ -12,18 +12,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use crate::ui::pages::PageContext;
 
 /// 渲染设置页。
+/// 注意：渲染数据来自 ctx.snapshot（Root::render 组装的快照），
+/// 禁止在此 read_with Root——渲染期间 Root 已被可变借用，反向读取会 panic（KI-011）。
 pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElement {
-    let root_info = ctx.root.read_with(cx, |root, _| {
-        (
-            root.adb_info().clone(),
-            root.config_adb_path(),
-            root.demo_state().to_string(),
-        )
-    });
-    // Root 实体在窗口存续期间必然存活；读取失败时页面无法渲染，直接兜底空值
-    let Ok((adb_info, configured_path, demo_state)) = root_info else {
-        return Label::new("页面状态异常").text_sm().into_any_element();
-    };
+    let adb_info = ctx.snapshot.adb_info.clone();
+    let configured_path = ctx.snapshot.config_adb_path.clone();
+    let demo_state = ctx.snapshot.demo_state.to_string();
 
     let theme_ctx = ctx.clone();
     let demo_ctx = ctx.clone();

@@ -92,9 +92,12 @@ ADB_Desk/
   - `device_service: Entity<DeviceService>`（设备发现与状态唯一来源）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
   - `_subscriptions`（observe DeviceService notify → 刷新 UI；持有防释放）
-- 页面通过 `PageContext { root: WeakEntity<Root>, device_service: Entity<DeviceService> }`
-  渲染；子组件（title_bar/sidebar/bottom_panel/pages）是无状态渲染函数，
-  状态修改一律经 weak handle 回调（`root.update(cx, ...)`）。
+- 页面通过 `PageContext { root: WeakEntity<Root>, device_service, snapshot: RootSnapshot }`
+  渲染；子组件（title_bar/sidebar/bottom_panel/pages）是无状态渲染函数。
+- **渲染数据流纪律（KI-011）**：页面渲染所需的 Root 数据由 `Root::render` 组装成
+  `RootSnapshot`（值快照）传入，页面渲染期间**禁止** `ctx.root.read_with()`
+  （Root 正被可变借用，反向读取会 panic 闪退）；`ctx.root` 的 `update` 只允许
+  出现在事件回调（on_click/on_ok）与异步任务中。
 - 页面按需渲染：仅当前模块页面构建元素；未激活模块不创建视图、不启动后台任务（约束 3.4-9）。
 - ADB 启动检测流程（Root::start_adb_detection，全异步）：
   `AdbLocator::collect`（文件系统扫描）→ 后台逐个 `adb version` 探测（最多 5 个候选）

@@ -80,10 +80,31 @@ Android 11+ 配对完整流程（对话框 UI 已实现并验证不崩溃，配�
 本机日常使用中不宜自动化触发；取消路径已验证，restart_server 逻辑经
 kill-server 恢复测试间接覆盖）。
 
+验收失败与修复（2026-12-15）：
+
+- **用户验收反馈：点击左下角（侧栏底部）设置按钮卡死后闪退。**
+- 复现：debug 版 100% 复现，panic 日志明确
+  `cannot read adb_desk::ui::root::Root while it is already being updated`。
+- 根因（KI-011）：settings.rs 在渲染期间 `ctx.root.read_with()` 反向读取
+  正在被 Root::render 可变借用的实体，GPUI 借用冲突检查 panic。
+- 上轮漏检原因：自动化脚本点击后未确认进程存活就分析截图（分析的是崩溃后
+  的其他窗口画面）。验证纪律已写入 AGENTS.md 第 4 节第 6 条。
+- 修复：Root::render 组装 `RootSnapshot { adb_info, config_adb_path, demo_state }`
+  放入 PageContext，设置页只读快照；WeakEntity 仅在事件回调中 update。
+  pages/mod.rs 顶部写入约束注释防止复发。
+- 回归验证（每步之后均确认进程存活 + 日志无 panic）：
+  1. debug 版：侧栏设置按钮 → 设置页正常渲染（内容墨迹 1838）；
+  2. 工具栏主题切换 → 页面变化（diff=2975）不崩溃；
+  3. 侧栏导航回设备页 → 正常；
+  4. 工具栏设置按钮 → 设置页正常（墨迹 1851，与路径 1 特征一致）；
+  5. release 版（用户实际使用的构建）完整重走上述路径：全部通过，
+     内存 52MB，Responding=True；
+  6. 编译零警告，单元测试 13/13 通过。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。产品相关未决项：无阻塞项。
-KI-009/KI-010 为本阶段实测发现并已修复的踩坑记录（含防御性单测）。
+KI-009/KI-010/KI-011 为本阶段实测（KI-011 为用户验收）发现并已修复的踩坑记录。
 KI-002 双 adb 已由候选列表 + 冲突提示机制覆盖。
 
 ## 下一步（唯一）

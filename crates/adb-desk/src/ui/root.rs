@@ -16,7 +16,7 @@ use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig}
 use crate::services::adb::locator::parse_adb_version;
 use crate::services::adb::{AdbLocator, AdbService};
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
-use crate::ui::pages::{self, ModulePage, PageContext};
+use crate::ui::pages::{self, ModulePage, PageContext, RootSnapshot};
 use crate::ui::{bottom_panel, sidebar, theme, title_bar};
 
 /// 单个 ADB 候选的展示信息（设置页用）。
@@ -93,21 +93,6 @@ impl Root {
         };
         root.start_adb_detection(cx);
         root
-    }
-
-    /// ADB 检测快照。
-    pub fn adb_info(&self) -> &AdbInfo {
-        &self.adb_info
-    }
-
-    /// 配置中手动指定的 adb 路径（设置页输入框回显用）。
-    pub fn config_adb_path(&self) -> Option<String> {
-        self.config.adb_path.clone()
-    }
-
-    /// 后台任务演示状态（设置页展示）。
-    pub fn demo_state(&self) -> &str {
-        &self.demo_state
     }
 
     // ---- ADB 检测与路径管理 ----
@@ -376,9 +361,16 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_window_handle(window);
 
+        // 组装渲染数据快照：页面渲染期间禁止 read_with Root（实体借用冲突，KI-011），
+        // 页面需要的 Root 数据全部在此处拷贝传入。
         let ctx = PageContext {
             root: cx.weak_entity(),
             device_service: self.device_service.clone(),
+            snapshot: RootSnapshot {
+                adb_info: self.adb_info.clone(),
+                config_adb_path: self.config.adb_path.clone(),
+                demo_state: self.demo_state.clone(),
+            },
         };
         let theme_mode = self.config.theme_mode;
 
