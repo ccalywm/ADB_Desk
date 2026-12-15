@@ -23,8 +23,10 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
             SidebarMenuItem::new(module.title())
                 .icon(module.icon())
                 .active(module == active)
-                .on_click(move |_, _, cx| {
-                    let _ = root.update(cx, |r, cx| r.set_module(module, cx));
+                .on_click(move |_, window, cx| {
+                    // on_click 回调自带 window 参数，直接传入；
+                    // 不用 update_in（其内部查窗口映射，失败时静默吞掉更新）
+                    let _ = root.update(cx, |r, cx| r.set_module(module, window, cx));
                 })
         }),
     );
@@ -54,9 +56,9 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
                         .icon(IconName::Settings)
                         .when(!collapsed, |this| this.label("设置"))
                         .tooltip("设置")
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let _ = footer_root.update(cx, |r, cx| {
-                                r.set_module(ModulePage::Settings, cx)
+                                r.set_module(ModulePage::Settings, window, cx)
                             });
                         }),
                 ),

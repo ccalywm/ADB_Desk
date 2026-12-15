@@ -121,7 +121,12 @@ pub fn render(
 ) -> AnyElement {
     match active {
         ModulePage::Devices => devices::render(ctx, window, cx),
-        ModulePage::FileManager => file_manager::render(),
+        // FileManager 由 Root::render 懒创建 FileBrowser 实体后直接渲染（不经过此分发）
+        ModulePage::FileManager => placeholder::placeholder(
+            "文件管理",
+            "第三阶段",
+            &["双栏文件管理器加载中……"],
+        ),
         ModulePage::Logcat => logcat::render(),
         ModulePage::Apps => apps::render(),
         ModulePage::DeviceInfo => device_info::render(),

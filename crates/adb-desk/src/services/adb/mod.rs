@@ -4,4 +4,4 @@ pub mod locator;
 pub mod service;
 
 pub use locator::{AdbCandidate, AdbLocator};
-pub use service::AdbService;
+pub use service::{AdbError, AdbService};

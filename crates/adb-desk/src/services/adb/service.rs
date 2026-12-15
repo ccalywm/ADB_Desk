@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::BackgroundExecutor;
@@ -47,11 +48,13 @@ impl From<ProcessError> for AdbError {
     }
 }
 
-/// 统一的 ADB 命令执行服务。持有当前选定的 adb 路径。
+/// 统一的 ADB 命令执行服务。
+/// adb 路径用 Arc 共享：所有克隆（DeviceService/FileManagerService/TransferCenter 持有）
+/// 自动看到同一路径，ADB 检测完成后无需逐个同步。
 #[derive(Clone)]
 pub struct AdbService {
     /// 当前使用的 adb 可执行文件路径；None 表示尚未配置
-    adb_path: Option<PathBuf>,
+    adb_path: Arc<Mutex<Option<PathBuf>>>,
     /// gpui 后台执行器（跨 await 持有，Clone 安全）
     executor: BackgroundExecutor,
 }
@@ -59,19 +62,21 @@ pub struct AdbService {
 impl AdbService {
     pub fn new(executor: BackgroundExecutor) -> Self {
         Self {
-            adb_path: None,
+            adb_path: Arc::new(Mutex::new(None)),
             executor,
         }
     }
 
-    /// 设置（或更新）adb 路径。传 None 清除。
-    pub fn set_adb_path(&mut self, path: Option<PathBuf>) {
-        self.adb_path = path;
+    /// 设置（或更新）adb 路径。传 None 清除。对所有克隆生效。
+    pub fn set_adb_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.adb_path.lock() {
+            *guard = path;
+        }
     }
 
-    /// 当前 adb 路径。
-    pub fn adb_path(&self) -> Option<&PathBuf> {
-        self.adb_path.as_ref()
+    /// 当前 adb 路径（克隆返回，避免跨锁引用）。
+    pub fn adb_path(&self) -> Option<PathBuf> {
+        self.adb_path.lock().ok().and_then(|g| g.clone())
     }
 
     /// 组装全局参数：adb [-s serial] args...
@@ -107,7 +112,7 @@ impl AdbService {
         args: &[&str],
         timeout: Duration,
     ) -> Result<CommandOutput, AdbError> {
-        let Some(adb_path) = &self.adb_path else {
+        let Some(adb_path) = self.adb_path() else {
             return Err(AdbError::NoAdbPath);
         };
         let argv = self.build_args(serial, args);
@@ -153,7 +158,7 @@ impl AdbService {
         args: &[&str],
     ) -> Result<(ProcessHandle, futures::channel::mpsc::UnboundedReceiver<process::StreamChunk>), AdbError>
     {
-        let Some(adb_path) = &self.adb_path else {
+        let Some(adb_path) = self.adb_path() else {
             return Err(AdbError::NoAdbPath);
         };
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();

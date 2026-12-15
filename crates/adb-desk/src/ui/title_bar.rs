@@ -147,8 +147,8 @@ pub fn render(
                 .icon(IconName::Smartphone)
                 .label(device_label)
                 .tooltip("打开设备管理")
-                .on_click(move |_, _, cx| {
-                    let _ = device_root.update(cx, |r, cx| r.set_module(ModulePage::Devices, cx));
+                .on_click(move |_, window, cx| {
+                    let _ = device_root.update(cx, |r, cx| r.set_module(ModulePage::Devices, window, cx));
                 }),
         )
         // 连接状态指示
@@ -220,9 +220,9 @@ pub fn render(
                 .ghost()
                 .icon(IconName::Settings)
                 .tooltip("设置")
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = settings_root.update(cx, |root, cx| {
-                        root.set_module(ModulePage::Settings, cx);
+                        root.set_module(ModulePage::Settings, window, cx);
                     });
                 }),
         )

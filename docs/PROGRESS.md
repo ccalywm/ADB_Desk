@@ -4,111 +4,81 @@
 
 ## 当前状态
 
-- **当前阶段：第二阶段（ADB 路径检测和设备管理）—— 开发与真机实测完成，待用户验收**
+- **当前阶段：第三阶段（文件管理器）—— 开发与真机实测完成，待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
-- 更新日期：2026-12-14
+- 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
+- 更新日期：2026-12-15
 
-## 第一阶段（已验收）
+## 第三阶段已完成任务
 
-- [x] 1.1–1.16 全部完成：GPUI 骨架、布局、导航、主题、配置持久化、非阻塞验证
-- 验收方式：程序化交互实测 8 项全部通过（详见 git b3f24a5 提交说明）
+- [x] 3.1 `domain/file.rs`：FileEntry/LocalEntry/FileKind 模型、toybox `ls -la` 解析
+      （前 7 列固定 + 剩余为文件名，多空格对齐安全，符号链接目标分离）、
+      权限错误分类（PermissionDenied/NotFound/Other + 中文解释）、设备路径工具
+      （join/parent/normalize）、human_size、format_unix_time
+- [x] 3.2 `services/file_service.rs`：FileManagerService（设备端 list_dir/create_dir/delete/
+      rename/move/remote_file_size/read_remote_text/pull_oneshot/remote_sha256、
+      push/pull 流式启动）+ 本地操作（list_local_dir/delete_local/create_local_dir/
+      rename_local/sha256_file）
+- [x] 3.3 `services/transfer.rs`：TransferCenter 长驻实体——任务列表
+      （Running/Completed/Failed/Cancelled）、活跃期 500ms 进度轮询
+      （上传查设备 stat、下载查本地大小，D-013）、取消（kill 进程）、
+      重试（原参数重新入队）、清空已完成、Drop 时 kill 全部进行中进程
+- [x] 3.4 `ui/pages/file_manager.rs`：FileBrowser 实体页面（D-014）——双栏（本地|设备）、
+      ListState 虚拟列表（统一行高 30px）、4 个设备快捷路径、返回上级、
+      排序循环（名称/大小/修改时间）、隐藏文件开关、双栏搜索过滤、Ctrl 多选、
+      上传/下载按钮、新建文件夹/重命名/删除（AlertDialog 二次确认）/SHA-256、
+      文本与图片预览浮层（≤1MB 文本 cat / ≤8MB 图片 pull+解码）
+- [x] 3.5 `ui/bottom_panel.rs`：「任务进度」Tab 接入 TransferCenter
+      （任务数角标/进度条/取消/重试/清空已完成）
+- [x] 3.6 Root 接线：transfer_center 长驻 + file_browser 懒创建（set_module 事件上下文）+
+      DeviceService observe 回调同步目标设备序列号；AdbService.adb_path 改为
+      Arc 共享（设置一次全部克隆生效）
+- [x] 3.7 build.rs：Windows 主线程栈提升至 16MB（KI-012）
+- [x] 3.8 修复 KI-012（渲染期创建/update 实体导致栈溢出）与
+      KI-013（h_flex items_center 导致面板高度塌缩）
 
-## 第二阶段已完成任务
+## 第三阶段真机实测记录（2026-12-15，Windows，真机 GEY6R20521019554 等）
 
-- [x] 2.1 `domain/device.rs`：Device/DeviceState/ConnectionType 模型 +
-      devices -l / track-devices / getprop 解析 + 长度前缀分帧（13 个单元测试全过）
-- [x] 2.2 `infra/process.rs`：async-process 封装——一次性命令（超时竞速/取消/kill 句柄，
-      Drop 自动终止）+ 长驻流式进程（字节块 channel，Stdout/Stderr/Exit）+
-      `quote_device_arg` 设备端转义（第三阶段启用）；Windows CREATE_NO_WINDOW
-- [x] 2.3 `services/adb/locator.rs`：AdbLocator 多候选路径收集
-      （用户配置 > PATH 全部 adb > ANDROID_HOME/SDK_ROOT > 各平台常见位置），
-      版本解析；多版本冲突检测报告（KI-002，只提示不处理）
-- [x] 2.4 `services/adb/service.rs`：AdbService 统一 ADB 出口——argv 数组、
-      15s 默认超时、结构化中文错误（保留 ADB 原始输出）、
-      version/devices/getprops/connect/pair/restart_server
-- [x] 2.5 `services/device_service.rs`：track-devices 事件驱动监听（数据到达驱动，零轮询）+
-      指数退避重连（500ms→8s）+ 新上线设备异步拉取详情（getprop）+
-      别名/收藏注入 + EventEmitter 事件 + Drop 自动 kill track 进程
-- [x] 2.6 `config.rs` 扩展：adb_path（手动指定/留空自动检测）、devices 表（alias/favorite）
-- [x] 2.7 UI 设备管理页：设备卡片（状态点/显示名/型号/Android 版本/API/连接类型/序列号）、
-      异常状态中文提示（unauthorized/offline hint）、收藏切换、重命名对话框、
-      无线连接对话框（adb connect）、无线配对对话框（adb pair，配对码不保存不上传）、
-      重启 ADB Server（AlertDialog 二次确认 + Danger 样式）、监听状态指示、手动刷新
-- [x] 2.8 UI 顶部工具栏：真实设备状态（N 台在线/设备异常/ADB 不可用/监听中），
-      设备按钮点击跳转设备管理页；刷新按钮触发 refresh_once
-- [x] 2.9 UI 设置页：ADB 区块——当前路径与版本、全部候选列表（来源+版本+选中标记）、
-      版本冲突中文警告、手动指定路径输入框（应用/留空恢复自动检测）
-- [x] 2.10 修复 KI-009：Windows 上 track-devices 长度前缀按 `\n` 计数但实际输出 `\r\n`
-      导致的分帧错位（真机实测发现，已修复并补单测）
-- [x] 2.11 修复 KI-010：use_keyed_state 在事件回调中调用触发 debug_assert 崩溃，
-      改用 cx.new 创建对话框 InputState
+全部按 KI-011 验证纪律执行（每次交互后确认进程存活 + 日志 grep panic/overflow）：
 
-## 第二阶段真机实测记录（2026-12-14，Windows，2 台真实设备）
+1. **页面进入**：侧栏点击"文件管理"→ FileBrowser 懒创建
+   （日志：目标设备=Some("GEY6R20521019554")），设备目录 /sdcard/ 加载成功
+   25~28 个条目，进程稳定无栈溢出。
+2. **双栏渲染**：左本地栏（Downloads 目录列表）与右设备栏（路径栏/快捷路径/
+   操作按钮/文件列表/状态栏）像素级确认完整渲染，两栏全高（items_stretch 修复后）。
+3. **目录导航**：设备行点击进入子目录（/sdcard/Android/data 加载成功 53 条目）、
+   返回上级正常、刷新按钮正常。
+4. **上传**：选中本地文件 → 点击上传 → 日志"传输任务#1 完成"，adb 直接验证
+   文件已出现在设备 /sdcard/（大小一致、mtime 保留源文件时间——adb push 特性）。
+5. **下载**：选中设备文件（window.xml）→ 点击下载 → 日志"传输任务#1 完成"，
+   本地 Downloads 出现 16592 字节新文件。
+6. **删除二次确认**：选中文件 → 点删除 → AlertDialog 弹出（遮罩像素 diff 7346）→
+   Escape 取消 → **adb 确认文件仍在设备上**，日志无删除记录（约束 3.5-2 取消路径安全）。
+7. **底部任务面板**：工具栏展开按钮 → 面板打开（config bottom_panel_open=true 持久化）→
+   「任务进度」Tab 正常渲染（空态提示文案）。
+8. **预览浮层**：双击设备文件 → 预览浮层弹出（像素 diff 675）→ 关闭正常，进程稳定。
+9. **权限错误分类**：单测覆盖 Permission denied → 中文提示（含 run-as/root 解释）；
+   设备端实测 /data/data 返回 Permission denied（exit=1）。
+10. 编译：debug/release 零警告；单元测试 21/21 通过（file 域新增 8 个测试，含时间格式化回归测试）。
 
-设备：GEY6R20521019554（USB，AQM-AL10，Android 10/API 29）+
-172.16.14.7:5555（无线，RK3562，Android 13/API 33）。全部通过日志与配置文件核实：
+未实现项（明确标注范围外，未冒充已实现）：
 
-1. **ADB 自动检测**：启动 1 秒内选定 `C:\app\asSdk\platform-tools\adb.exe`（版本 37.0.1），
-   日志确认；检测到本机双 adb（KI-002）候选列表生效。
-2. **双设备检测**：track-devices 启动即推送两台设备（USB + 无线），
-   状态"已连接"，详情（型号/Android 版本/API）异步拉取成功。
-3. **断开事件**：`adb disconnect` 后立即收到"离线→移除"两条事件（无轮询延迟）。
-4. **重连事件**：`adb connect` 后立即恢复设备并补拉详情。
-5. **Server 重启自愈**：外部执行 `adb kill-server` → track 进程退出 →
-   500ms 退避重连 → adb daemon 自动重启 → 设备列表恢复，全程无人工干预。
-6. **收藏持久化**：点击收藏按钮 → config.toml 写入 `[devices.GEY6R20521019554] favorite = true`。
-7. **别名持久化**：重命名对话框输入文本 → 保存 → config.toml 写入 alias 字段，
-   日志记录变更（自动化输入被中文输入法转换出现乱码属测试环境现象，
-   恰好证明输入框→回调→持久化全链路正常）。
-8. **UI 渲染**：设备卡片、状态点颜色（绿色在线）、工具栏按钮、对话框均像素级确认。
-9. 编译：debug 无警告；单元测试 13/13 通过。
-
-补充验证（同日第二轮）：
-
-10. **ADB 版本冲突检测（KI-002）**：本机双 adb（PATH 中 37.0.1-15733141 与
-    35.0.2-12147458）被正确识别，运行日志输出中文警告
-    "检测到 ADB 版本冲突：37.0.1-15733141 与 35.0.2-12147458（仅提示，不做处理）"，
-    候选列表（路径+来源+版本）完整记录；符合约束 3.1-10 只提示不处理。
-11. **重启 ADB Server 确认对话框**：点击设备页「重启 ADB Server」→ AlertDialog
-    正常弹出（遮罩+对话框像素 diff 239005）；按 Escape 关闭 → 对话框消失、
-    页面恢复（diff=18）、**未触发 kill-server**（日志无 track 退出/重连记录），
-    验证约束 3.1-9（仅确认后执行）的取消路径安全。
-
-未实测项（无对应设备条件）：unauthorized 状态展示（需未授权新设备）、
-Android 11+ 配对完整流程（对话框 UI 已实现并验证不崩溃，配对成功路径需真机
-开配对窗口配合）、「确认重启」按钮的实际执行路径（会中断用户其他 ADB 工具，
-本机日常使用中不宜自动化触发；取消路径已验证，restart_server 逻辑经
-kill-server 恢复测试间接覆盖）。
-
-验收失败与修复（2026-12-15）：
-
-- **用户验收反馈：点击左下角（侧栏底部）设置按钮卡死后闪退。**
-- 复现：debug 版 100% 复现，panic 日志明确
-  `cannot read adb_desk::ui::root::Root while it is already being updated`。
-- 根因（KI-011）：settings.rs 在渲染期间 `ctx.root.read_with()` 反向读取
-  正在被 Root::render 可变借用的实体，GPUI 借用冲突检查 panic。
-- 上轮漏检原因：自动化脚本点击后未确认进程存活就分析截图（分析的是崩溃后
-  的其他窗口画面）。验证纪律已写入 AGENTS.md 第 4 节第 6 条。
-- 修复：Root::render 组装 `RootSnapshot { adb_info, config_adb_path, demo_state }`
-  放入 PageContext，设置页只读快照；WeakEntity 仅在事件回调中 update。
-  pages/mod.rs 顶部写入约束注释防止复发。
-- 回归验证（每步之后均确认进程存活 + 日志无 panic）：
-  1. debug 版：侧栏设置按钮 → 设置页正常渲染（内容墨迹 1838）；
-  2. 工具栏主题切换 → 页面变化（diff=2975）不崩溃；
-  3. 侧栏导航回设备页 → 正常；
-  4. 工具栏设置按钮 → 设置页正常（墨迹 1851，与路径 1 特征一致）；
-  5. release 版（用户实际使用的构建）完整重走上述路径：全部通过，
-     内存 52MB，Responding=True；
-  6. 编译零警告，单元测试 13/13 通过。
+- 目录上传/下载（递归 push/pull）——UI 对目录给出"暂不支持目录上传/下载"提示
+- 拖放上传——代码已接 ExternalPaths on_drop，但桌面拖拽无法自动化验证，待用户手动确认
+- 文件复制/移动 UI 入口——服务层 move_path 已就绪，界面按钮未加
+- 本地文件重命名 UI——服务层 rename_local 已就绪，界面按钮未加
+- 本地 vs 设备 SHA-256 对比——两侧可分别计算，对比 UI 未做
+- 10 万文件条目列表压测——虚拟列表架构已就绪（只渲染可视行），大规模压测留待第九阶段
 
 ## 已知问题
 
-见 KNOWN_ISSUES.md。产品相关未决项：无阻塞项。
-KI-009/KI-010/KI-011 为本阶段实测（KI-011 为用户验收）发现并已修复的踩坑记录。
-KI-002 双 adb 已由候选列表 + 冲突提示机制覆盖。
+见 KNOWN_ISSUES.md。无阻塞项。
+KI-012（主线程栈溢出）/ KI-013（h_flex 高度塌缩）为第三阶段实测发现并修复的
+重要踩坑，规则已固化到 AGENTS.md 第 4 节第 5/6 条。
 
 ## 下一步（唯一）
 
-**等待用户确认第二阶段验收，然后进入第三阶段：文件管理器（双栏布局）。**
-第三阶段首要任务：infra 扩展设备端 ls 解析（含权限列）→ FileManagerService
-（push/pull 进度解析）→ 双栏 UI（本地列 + 设备列 + 快捷路径）→ 权限错误中文分类提示。
+**等待用户确认第三阶段验收，然后进入第四阶段：Logcat 日志查看器。**
+第四阶段首要任务：LogEntry 解析（threadtime 格式）→ 有界环形缓存 →
+流式消费任务（复用 spawn_streaming，架构见 ARCHITECTURE.md 3.4）→
+过滤引擎 → 虚拟列表 UI。严格遵守 AGENTS.md 3.2（真实流式、数据到达驱动、禁止定时轮询）。

@@ -35,7 +35,7 @@
 4. 长任务（logcat、track-devices、push/pull、screenrecord、scrcpy）必须有句柄可取消，
    设备断开时由对应 Service 清理。
 
-## 2. 目录结构（第二阶段的实际落地；分层已建立）
+## 2. 目录结构（第三阶段的实际落地）
 
 ```
 ADB_Desk/
@@ -45,12 +45,14 @@ ADB_Desk/
 └── crates/
     └── adb-desk/                # 主程序 crate（当前单 crate，规模膨胀后再拆）
         ├── Cargo.toml
+        ├── build.rs             # Windows 主线程栈 16MB（KI-012：gpui 深渲染栈需求）
         └── src/
             ├── main.rs          # 入口：tracing → application().run → open_window
             ├── config.rs        # AppConfig：TOML 读写（主题/窗口/侧栏/面板/adb_path/设备别名收藏）
             ├── domain/          # Domain 层：纯模型与解析，不依赖 gpui，可独立单测
             │   ├── mod.rs
-            │   └── device.rs        # Device/DeviceState/ConnectionType + track-devices/devices-l/getprop 解析
+            │   ├── device.rs        # Device/DeviceState/ConnectionType + track-devices/devices-l/getprop 解析
+            │   └── file.rs          # FileEntry/LocalEntry/FileKind + ls -l 解析 + 权限分类 + 设备路径工具
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
@@ -60,19 +62,21 @@ ADB_Desk/
             │   │   ├── mod.rs
             │   │   ├── locator.rs   # AdbLocator：多候选路径收集 + 版本解析（KI-002）
             │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server
-            │   └── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
+            │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
+            │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
+            │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合
+                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser 懒创建
                 ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
-                ├── bottom_panel.rs  # 底部可折叠面板（4 Tab 占位）
+                ├── bottom_panel.rs  # 底部可折叠面板（任务进度 Tab 接 TransferCenter；终端/事件/错误占位）
                 ├── theme.rs         # ThemeModeChoice → Theme::change 封装
                 └── pages/           # 各模块页面
-                    ├── mod.rs           # ModulePage 枚举 + PageContext + render 分发
+                    ├── mod.rs           # ModulePage 枚举 + PageContext/RootSnapshot + render 分发
                     ├── placeholder.rs   # 占位页公共构建（明确标注未实现）
                     ├── devices.rs       # 模块A（第二阶段：真实设备列表/无线连接/配对/重启Server）
-                    ├── file_manager.rs  # 模块B（第三阶段）
+                    ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
                     ├── logcat.rs        # 模块C（第四阶段）
                     ├── apps.rs          # 模块D（第五阶段）
                     ├── device_info.rs   # 模块E（第六阶段）
@@ -84,20 +88,25 @@ ADB_Desk/
 
 ## 3. 关键设计
 
-### 3.1 状态管理（第二阶段实际实现）
+### 3.1 状态管理（第三阶段实际实现）
 
 - `Root`（根视图实体）集中持有 UI 状态、配置与服务句柄：
   - `active_module: ModulePage`、`sidebar_collapsed`、`bottom_panel_open`、`bottom_panel_tab`
   - `config: AppConfig`（持久化）
   - `device_service: Entity<DeviceService>`（设备发现与状态唯一来源）
+  - `file_service: FileManagerService` + `transfer_center: Entity<TransferCenter>`（阶段三，传输中心长驻：切走页面后传输继续）
+  - `file_browser: Option<Entity<FileBrowser>>`（阶段三，懒创建：首次进入文件管理页时在 set_module 事件上下文创建，约束 3.4-10）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
-  - `_subscriptions`（observe DeviceService notify → 刷新 UI；持有防释放）
-- 页面通过 `PageContext { root: WeakEntity<Root>, device_service, snapshot: RootSnapshot }`
-  渲染；子组件（title_bar/sidebar/bottom_panel/pages）是无状态渲染函数。
-- **渲染数据流纪律（KI-011）**：页面渲染所需的 Root 数据由 `Root::render` 组装成
-  `RootSnapshot`（值快照）传入，页面渲染期间**禁止** `ctx.root.read_with()`
-  （Root 正被可变借用，反向读取会 panic 闪退）；`ctx.root` 的 `update` 只允许
-  出现在事件回调（on_click/on_ok）与异步任务中。
+  - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步 FileBrowser 的设备序列号；持有防释放）
+- 两种页面形态：
+  - **无状态渲染函数**（devices/settings/占位页）：通过 `PageContext { root, device_service, snapshot }`
+    渲染，数据来自 Root::render 组装的快照；
+  - **实体页面**（file_manager 的 `FileBrowser: Render`，D-014）：持有跨渲染状态
+    （路径/选中集/排序/搜索/预览/ListState），Root 只存句柄并在 render 中 clone 渲染。
+- **渲染数据流纪律（KI-011/KI-012）**：页面渲染所需的 Root 数据由 `Root::render` 组装成
+  `RootSnapshot`（值快照）传入；渲染期间**禁止** `read_with`/`update`/`cx.new` 任何实体
+  （渲染期副作用会重入递归，轻则 panic 重则栈溢出）。实体的创建放事件回调（如 set_module），
+  实体间同步放 observe/subscribe 回调；`WeakEntity::update` 只允许出现在事件回调与异步任务中。
 - 页面按需渲染：仅当前模块页面构建元素；未激活模块不创建视图、不启动后台任务（约束 3.4-9）。
 - ADB 启动检测流程（Root::start_adb_detection，全异步）：
   `AdbLocator::collect`（文件系统扫描）→ 后台逐个 `adb version` 探测（最多 5 个候选）
@@ -115,7 +124,23 @@ ADB_Desk/
 - Android 远程 Shell 转义：本地参数走 argv；嵌入设备端命令的用户值用
   `quote_device_arg`（单引号包裹，`'` → `'\''`），第三阶段起使用。
 
-### 3.3 Logcat 数据流（阶段四实现，架构先行约定）
+### 3.3 文件传输数据流（transfer.rs，第三阶段已实现，D-013）
+
+```
+用户操作（上传/下载/拖放）
+  → TransferCenter.upload/download：启动 adb push/pull 流式子进程（spawn_streaming）
+  → 两个附属任务：
+     a) 流监视任务：消费 stdout/stderr 尾部（完成汇总/错误信息）→ Exit 时判定终态
+        （exit=0 → Completed；killed → Cancelled；其他 → Failed(中文+原始输出)）
+     b) 进度轮询任务：500ms 间隔，上传查设备端 stat -c %s、下载查本地文件长度；
+        任务离开 Running 状态即自动退出（不留常驻定时器）
+  → 状态变化 emit Changed + notify → 底部面板任务 Tab 刷新（进度条/取消/重试按钮）
+```
+
+任务记录保留在完成/失败后供查看与重试；「清空已完成」只清除终态任务。
+TransferCenter 实体由 Root 长驻持有，切离文件管理页不中断传输；Drop 时 kill 全部进行中进程。
+
+### 3.4 Logcat 数据流（阶段四实现，架构先行约定）
 
 ```
 adb logcat 子进程(长驻，spawn_streaming)
@@ -128,7 +153,7 @@ adb logcat 子进程(长驻，spawn_streaming)
 
 禁止定时器轮询 adb；暂停显示时丢弃或仅计数（可配置），不得无限积累。
 
-### 3.4 配置持久化（第二阶段实际实现）
+### 3.5 配置持久化（第三阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
@@ -140,7 +165,7 @@ adb logcat 子进程(长驻，spawn_streaming)
   `on_window_should_close` 同步回调中保存（见 D-009，on_app_quit 不可靠）。
 - 不引入 SQLite（除非后续确有需求，需记录决策）。
 
-### 3.5 线程与进程模型（第二阶段已验证）
+### 3.6 线程与进程模型（第三阶段已验证）
 
 - UI 线程：gpui 主线程，只做渲染与轻状态更新；禁止任何阻塞 IO。
 - gpui 前台执行器：`cx.spawn(async move |this, cx| ...)`，回投主线程更新实体。
@@ -152,9 +177,10 @@ adb logcat 子进程(长驻，spawn_streaming)
   - `ProcessHandle` Drop 即 kill，杜绝孤儿进程（track-devices/logcat 等）。
 - 所有跨线程回 UI 必须经 `WeakEntity::update` / `AsyncApp::update`。
 
-## 4. 核心数据结构（domain/device.rs，第二阶段已实现）
+## 4. 核心数据结构（domain 层，已实现）
 
 ```rust
+// domain/device.rs（第二阶段）
 pub enum DeviceState {
     Online, Offline, Unauthorized, Authorizing,
     Recovery, Rescue, Bootloader, Sideload,
@@ -172,21 +198,45 @@ pub struct Device {
     pub alias: Option<String>,          // 用户自定义名称（本地配置）
     pub favorite: bool,
 }
+
+// domain/file.rs（第三阶段）
+pub enum FileKind { File, Dir, Symlink, Other }   // ls -l 权限串首字符
+pub struct FileEntry {          // 设备端条目（toybox ls -la 解析）
+    pub name: String,           // 文件名（可含空格；符号链接已剥离 " -> target"）
+    pub kind: FileKind,
+    pub size: u64,
+    pub modified: String,       // "YYYY-MM-DD HH:MM"（ADB 原始格式）
+    pub permissions: String,    // 如 rw-rw----
+    pub owner: String,
+    pub group: String,
+    pub link_target: Option<String>,
+}
+pub struct LocalEntry { name, kind, size, modified_unix, path }  // 本地条目
+pub enum DeviceFileErrorKind { PermissionDenied, NotFound, Other }
 ```
 
-解析函数（均有单元测试，domain 层不依赖 gpui）：
+解析/工具函数（均有单元测试，domain 层不依赖 gpui）：
 `parse_devices_output`（devices -l）、`parse_track_devices_payload`、
 `split_track_frames`（长度前缀分帧，含 Windows `\r\n` 兼容，KI-009）、
-`apply_props`（getprop 键值合并）。
+`apply_props`（getprop 键值合并）、`parse_ls_output`（toybox ls -la，
+前 7 列固定 + 剩余为文件名，多空格对齐安全）、`classify_device_error`
+（权限/不存在分类 + 中文解释）、`device_path_join`/`device_path_parent`/
+`normalize_device_path`、`human_size`、`format_unix_time`。
 
 ## 5. 服务依赖关系
 
 ```
 UI pages ──► DeviceService ──► AdbService ──► infra::process
-UI pages ──► FileManagerService / LogcatService / ApkManagerService / …
-                     └──────────────► AdbService（唯一 ADB 出口）
-ScrcpyService ──► infra::process（scrcpy 可执行文件，不经 AdbService）
+FileBrowser(实体页) ──► FileManagerService ──► AdbService
+        └────────────► TransferCenter(Entity, Root 长驻) ──► FileManagerService
+ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
 ```
 
-- AdbService 不依赖任何上层服务；DeviceService 是设备信息唯一来源。
+- AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
+  所有克隆（DeviceService/FileManagerService/TransferCenter 各自持有）共享同一路径，
+  ADB 检测完成后设置一次全局生效。
+- DeviceService 是设备信息唯一来源；FileBrowser 的目标设备序列号由 Root 在
+  DeviceService observe 回调中同步（事件上下文，非渲染期）。
+- TransferCenter 由 Root 长驻持有：切离文件管理页传输不中断；底部面板任务 Tab
+  直接渲染该实体（Entity 渲染天然规避 KI-011 反向读取问题）。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

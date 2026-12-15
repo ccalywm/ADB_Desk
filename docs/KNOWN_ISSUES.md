@@ -169,3 +169,35 @@
   2. 上一轮验证失误：自动化点击后未检查进程存活就分析截图（截到的其实是崩溃后的
      其他窗口内容），导致该 bug 漏检。后续每轮 UI 自动化验证必须：
      每次点击后 `Get-Process` 确认存活 + 日志 grep panic，再看像素。
+
+## KI-012 主线程 1MB 默认栈不足以承载 gpui 深层渲染（已解决）
+
+- **记录日期：** 2026-12-15
+- **问题描述：** 进入文件管理页时主线程栈溢出（`thread 'main' has overflowed its stack`），
+  进程闪退且无 panic 日志。原因有二：
+  1. Windows 可执行文件主线程默认栈 1MB；gpui 渲染递归 + FileBrowser::render 的大型
+     元素树（双栏、几十个按钮闭包）在 debug 构建下栈帧极大；
+  2. 曾在 Root::render 渲染期调用 `cx.new` 创建子实体并 `update` 同步状态——
+     渲染期 notify 触发重渲染递归，直接爆栈（与 KI-011 同源的"渲染期副作用"错误）。
+- **复现条件：** debug 构建，点击侧栏"文件管理"。
+- **影响范围：** 文件管理页完全不可用（闪退）。
+- **当前状态：** 已解决。
+- **解决方案：**
+  1. 新增 `crates/adb-desk/build.rs`：Windows 链接参数 `/STACK:16777216,4194304`
+     把主线程栈提高到 16MB（gpui 官方应用同样做法）；
+  2. FileBrowser 懒创建移到 `set_module`（事件上下文），render 中只读取已存句柄；
+     设备序列号同步移到 DeviceService 的 observe 回调（事件上下文）。
+- **教训：** 渲染函数内禁止创建实体、禁止 update/notify（AGENTS.md 第 4 节已固化）。
+
+## KI-013 h_flex() 自带 items_center 导致子元素高度塌缩（已踩坑）
+
+- **记录日期：** 2026-12-15
+- **问题描述：** gpui-base 的 `h_flex()` = `flex().flex_row().items_center()`，
+  交叉轴居中导致子元素**高度不拉伸**；`v_flex()` 无此问题（交叉轴默认 stretch）。
+  文件管理页双栏面板放在 `h_flex()` 行内且自身未设 `h_full()` 时，面板高度塌缩为
+  内容高度，内部 `flex_1` 的虚拟列表高度归零，看起来"列表空白"。
+- **复现条件：** `h_flex().child(面板)` 且面板依赖交叉轴拉伸。
+- **影响范围：** 所有水平布局容器内的全高子元素。
+- **当前状态：** 已解决。
+- **解决方案：** 需要子元素全高的 `h_flex` 行显式加 `.items_stretch()`
+  （root.rs 主体行、file_manager.rs 双栏行）。KI-005 的补充规则。

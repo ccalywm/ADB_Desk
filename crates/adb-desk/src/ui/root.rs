@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Subscription, Styled as _, Window, div,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Subscription, Styled as _, Window, div,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
@@ -16,6 +16,8 @@ use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig}
 use crate::services::adb::locator::parse_adb_version;
 use crate::services::adb::{AdbLocator, AdbService};
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
+use crate::services::file_service::FileManagerService;
+use crate::services::transfer::TransferCenter;
 use crate::ui::pages::{self, ModulePage, PageContext, RootSnapshot};
 use crate::ui::{bottom_panel, sidebar, theme, title_bar};
 
@@ -58,6 +60,12 @@ pub struct Root {
     window_handle: Option<AnyWindowHandle>,
     /// 设备服务：设备发现与状态管理唯一来源。
     device_service: Entity<DeviceService>,
+    /// 文件服务（阶段三）：设备端/本地文件操作。
+    file_service: FileManagerService,
+    /// 传输任务中心（长驻：切走页面后传输继续）。
+    transfer_center: Entity<TransferCenter>,
+    /// 文件管理器页面实体（首次进入文件管理页时在 set_module 中懒创建）。
+    file_browser: Option<Entity<crate::ui::pages::file_manager::FileBrowser>>,
     /// ADB 检测结果快照（UI 展示用）。
     adb_info: AdbInfo,
     /// 事件订阅（持有防止提前释放，字段本身不读取）。
@@ -68,16 +76,27 @@ impl Root {
     /// 创建根视图：初始化设备服务并启动 ADB 检测（异步，不阻塞窗口显示）。
     pub fn new(config: AppConfig, cx: &mut Context<Self>) -> Self {
         let adb = AdbService::new(cx.background_executor().clone());
-        let device_service = cx.new(|_| DeviceService::new(adb));
+        let device_service = cx.new(|_| DeviceService::new(adb.clone()));
+        let file_service = FileManagerService::new(adb.clone());
+        let file_service_for_center = FileManagerService::new(adb);
+        let transfer_center = cx.new(|_| TransferCenter::new(file_service_for_center));
 
         // 设备服务 notify → 刷新界面（数据到达驱动，无轮询）。
-        // observe 覆盖所有 notify（含 last_error/last_message 更新）；
-        // subscribe 保留事件通道供后续阶段做定向响应。
-        let observe_sub = cx.observe(&device_service, |_, _, cx| cx.notify());
+        // observe 回调处于事件上下文（非渲染期），可安全 update 子实体：
+        // 目标设备变化时同步给已懒创建的文件管理器（KI-012：禁止在 render 中 update 实体）。
+        let observe_sub = cx.observe(&device_service, |root, _device_service, cx| {
+            if let Some(browser) = &root.file_browser {
+                let serial = root.selected_device_serial(cx);
+                browser.update(cx, |browser, cx| browser.sync(serial, cx));
+            }
+            cx.notify();
+        });
         let event_sub =
             cx.subscribe(&device_service, |_, _, _event: &DeviceServiceEvent, cx| {
                 cx.notify();
             });
+        // 传输任务变化 → 刷新底部面板任务页
+        let transfer_sub = cx.observe(&transfer_center, |_, _, cx| cx.notify());
 
         let mut root = Self {
             sidebar_collapsed: config.sidebar_collapsed,
@@ -88,11 +107,36 @@ impl Root {
             demo_state: "空闲".into(),
             window_handle: None,
             device_service,
+            file_service,
+            transfer_center,
+            file_browser: None,
             adb_info: AdbInfo::default(),
-            _subscriptions: vec![observe_sub, event_sub],
+            _subscriptions: vec![observe_sub, event_sub, transfer_sub],
         };
         root.start_adb_detection(cx);
         root
+    }
+
+    /// 文件服务（供页面构建使用）。
+    #[allow(dead_code)]
+    pub fn file_manager_service(&self) -> FileManagerService {
+        self.file_service.clone()
+    }
+
+    /// 传输任务中心（供底部面板任务页渲染）。
+    #[allow(dead_code)]
+    pub fn transfer_center(&self) -> Entity<TransferCenter> {
+        self.transfer_center.clone()
+    }
+
+    /// 当前选中的在线设备序列号（第一台 Online 设备；多设备选择 UI 后续增强）。
+    pub fn selected_device_serial(&self, cx: &App) -> Option<String> {
+        self.device_service
+            .read(cx)
+            .devices()
+            .iter()
+            .find(|d| matches!(d.state, crate::domain::device::DeviceState::Online))
+            .map(|d| d.serial.clone())
     }
 
     // ---- ADB 检测与路径管理 ----
@@ -112,7 +156,7 @@ impl Root {
             // 逐个探测版本（最多前 5 个候选，避免坏路径拖慢启动）
             let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
             for candidate in candidates.iter().take(5) {
-                let mut probe = AdbService::new(cx.background_executor().clone());
+                let probe = AdbService::new(cx.background_executor().clone());
                 probe.set_adb_path(Some(candidate.path.clone()));
                 let version = match probe.version().await {
                     Ok(output) => parse_adb_version(&output.stdout),
@@ -172,6 +216,8 @@ impl Root {
         };
 
         let chosen_path = chosen.map(|(p, _)| p);
+        // AdbService 内部 adb_path 为 Arc 共享：device_service.update_adb_path
+        // 设置一次即对 file_service / transfer_center 的克隆全部生效。
         svc.update(cx, |service, cx| {
             service.set_aliases(aliases);
             // update_adb_path 内部会停止旧监听并按新路径重启（None 时给出中文提示事件）
@@ -288,11 +334,35 @@ impl Root {
     }
 
     /// 切换当前模块页面。
-    pub fn set_module(&mut self, module: ModulePage, cx: &mut Context<Self>) {
-        if self.active_module != module {
-            self.active_module = module;
-            cx.notify();
+    /// 文件管理页实体在首次进入时懒创建（事件上下文，有 window；约束 3.4-10）。
+    /// 注意：不得在 render 中创建/update 实体——渲染期修改实体会重入递归导致栈溢出（KI-012）。
+    pub fn set_module(
+        &mut self,
+        module: ModulePage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_module == module {
+            return;
         }
+        tracing::info!("切换页面到：{:?}", module);
+        self.active_module = module;
+        if module == ModulePage::FileManager && self.file_browser.is_none() {
+            let serial = self.selected_device_serial(cx);
+            let file_service = self.file_service.clone();
+            let transfers = self.transfer_center.clone();
+            let browser = cx.new(|cx| {
+                crate::ui::pages::file_manager::FileBrowser::new(
+                    file_service,
+                    transfers,
+                    serial,
+                    window,
+                    cx,
+                )
+            });
+            self.file_browser = Some(browser);
+        }
+        cx.notify();
     }
 
     /// 切换左侧导航栏折叠状态。状态变化即时持久化（点击频率低，无需防抖）。
@@ -393,13 +463,26 @@ impl Render for Root {
         // 中间内容区：仅渲染当前模块页面（未激活模块不创建视图、不启动后台任务）。
         // 注意：必须用 v_flex/h_flex（= display:flex + 方向）；
         // gpui 的 flex_col()/flex_row() 只设方向不设 display，单独使用无效（KI-005）。
+        // 文件管理页是实体，已在 set_module（事件上下文）懒创建；
+        // render 中只读句柄渲染，禁止创建/update 实体（渲染期副作用会重入递归栈溢出，KI-012）。
+        let content_element: gpui::AnyElement =
+            if self.active_module == ModulePage::FileManager {
+                match &self.file_browser {
+                    Some(browser) => browser.clone().into_any_element(),
+                    // 防御分支：正常流程 set_module 已创建；未创建时显示占位页
+                    None => pages::render(self.active_module, &ctx, window, cx),
+                }
+            } else {
+                pages::render(self.active_module, &ctx, window, cx)
+            };
+
         let content = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(pages::render(self.active_module, &ctx, window, cx));
+            .child(content_element);
 
         // 内容列：内容区 + 可选的底部面板。
         let main_area = v_flex()
@@ -411,6 +494,7 @@ impl Render for Root {
                 this.child(bottom_panel::render(
                     self.bottom_panel_tab,
                     ctx.root.clone(),
+                    self.transfer_center.clone(),
                     cx,
                 ))
             });
@@ -424,7 +508,7 @@ impl Render for Root {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .items_start()
+                    .items_stretch()
                     .child(nav)
                     .child(main_area),
             )
