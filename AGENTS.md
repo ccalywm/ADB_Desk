@@ -103,6 +103,10 @@ ADB Desk 是一款独立、轻量级的跨平台（当前目标：Windows / macO
    - 子页面需要父级数据时，一律由父级在 render 时组装**快照**（值拷贝）传入；
    - `WeakEntity` 的 `update` 只允许出现在事件回调（on_click/on_ok）与异步任务中；
    - 布局容器只用 `v_flex()`/`h_flex()`，禁止裸 `flex_col()`/`flex_row()`（KI-005）；
+     需要子元素全高的 `h_flex` 行必须显式 `.items_stretch()`（KI-013）；
+   - `overflow_x_scrollbar()/overflow_y_scrollbar()` 的 Scrollable 包装根节点是
+     size_full，在受限高度的 v_flex 行中使用必须显式限定该行高度（KI-014）；
+   - `on_drop` 必须挂在带 `.id()` 的 div 上，否则 hitbox 不注册、拖放静默失效（KI-015）；
    - `window.use_keyed_state` 只能在 render/paint 阶段调用，事件回调里创建
      InputState 必须用 `cx.new`（KI-010）。
 6. **验证纪律（KI-011 教训）：** 每轮 UI 自动化验证必须在每次交互后确认

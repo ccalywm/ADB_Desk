@@ -129,14 +129,35 @@ impl Root {
         self.transfer_center.clone()
     }
 
-    /// 当前选中的在线设备序列号（第一台 Online 设备；多设备选择 UI 后续增强）。
+    /// 全局当前设备序列号：优先用户显式选择的（且仍在线）；否则回退第一台在线设备。
+    /// 文件管理/Logcat 等模块共用（用户在顶栏下拉切换）。
     pub fn selected_device_serial(&self, cx: &App) -> Option<String> {
-        self.device_service
-            .read(cx)
-            .devices()
+        let devices = self.device_service.read(cx).devices();
+        // 用户选择的设备仍在线 → 用它
+        if let Some(selected) = &self.config.selected_device {
+            if devices.iter().any(|d| {
+                &d.serial == selected
+                    && matches!(d.state, crate::domain::device::DeviceState::Online)
+            }) {
+                return Some(selected.clone());
+            }
+        }
+        // 回退：第一台在线设备
+        devices
             .iter()
             .find(|d| matches!(d.state, crate::domain::device::DeviceState::Online))
             .map(|d| d.serial.clone())
+    }
+
+    /// 切换全局当前设备（顶栏下拉选择；持久化并同步到文件管理页）。
+    pub fn select_device(&mut self, serial: String, cx: &mut Context<Self>) {
+        self.config.selected_device = Some(serial.clone());
+        self.config.save();
+        tracing::info!("切换当前设备：{serial}");
+        if let Some(browser) = &self.file_browser {
+            browser.update(cx, |browser, cx| browser.sync(Some(serial), cx));
+        }
+        cx.notify();
     }
 
     // ---- ADB 检测与路径管理 ----
@@ -440,6 +461,7 @@ impl Render for Root {
                 adb_info: self.adb_info.clone(),
                 config_adb_path: self.config.adb_path.clone(),
                 demo_state: self.demo_state.clone(),
+                selected_device: self.selected_device_serial(cx),
             },
         };
         let theme_mode = self.config.theme_mode;

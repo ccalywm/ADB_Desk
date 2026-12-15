@@ -51,6 +51,8 @@ pub struct AppConfig {
     pub bottom_panel_open: bool,
     /// 用户手动指定的 adb 可执行文件路径（None = 自动检测）
     pub adb_path: Option<String>,
+    /// 全局当前设备序列号（顶栏下拉选择，文件管理/Logcat 等模块共用；None = 自动取第一台在线设备）
+    pub selected_device: Option<String>,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }

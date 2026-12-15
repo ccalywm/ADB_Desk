@@ -258,6 +258,61 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// 解析设备端 `du -sk <path>` 输出，返回递归总字节数。
+/// 输出格式（实测）：`2350822\t/sdcard/Download`（单位 KB）。
+pub fn parse_du_sk_bytes(output: &str) -> Option<u64> {
+    let first_field = output.trim().split_whitespace().next()?;
+    first_field.parse::<u64>().ok().map(|kb| kb * 1024)
+}
+
+/// 递归统计本地目录总字节数（目录传输的总量/进度计算）。
+/// 传入文件路径时返回该文件大小；遍历失败的路径跳过（权限受限目录不应阻断整体统计）。
+pub fn local_dir_size(path: &Path) -> u64 {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            return meta.len();
+        }
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// 路径的末段名称（设备路径用，不依赖本地平台分隔符）。
+pub fn device_path_file_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+/// 把设备路径拆成面包屑段：("/a/b", ) → [("/", "/"), ("a", "/a"), ("b", "/a/b")]
+pub fn device_path_breadcrumbs(path: &str) -> Vec<(String, String)> {
+    let normalized = normalize_device_path(path);
+    let mut crumbs = vec![("/".to_string(), "/".to_string())];
+    let mut acc = String::new();
+    for part in normalized.split('/').filter(|p| !p.is_empty()) {
+        acc.push('/');
+        acc.push_str(part);
+        crumbs.push((part.to_string(), acc.clone()));
+    }
+    crumbs
+}
+
 /// Unix 秒 → "YYYY-MM-DD HH:MM"（本地时区近似：按 UTC 显示，
 /// 与设备 ls 输出同为墙钟时间；不引入 chrono 依赖）。
 pub fn format_unix_time(secs: u64) -> String {
@@ -397,5 +452,52 @@ mod tests {
         assert_eq!(format_unix_time(0), "1970-01-01 00:00");
         // 2026-12-16 15:56:00 UTC = 1797436560（手工核算：2026-12-15 00:00 UTC = 1797292800）
         assert_eq!(format_unix_time(1797436560), "2026-12-16 15:56");
+    }
+
+    #[test]
+    fn 解析du输出() {
+        // 真机实测输出：KB 值 + tab + 路径
+        assert_eq!(
+            parse_du_sk_bytes("2350822\t/sdcard/Download"),
+            Some(2350822 * 1024)
+        );
+        assert_eq!(parse_du_sk_bytes("0\t/empty"), Some(0));
+        assert_eq!(parse_du_sk_bytes("garbage"), None);
+        assert_eq!(parse_du_sk_bytes(""), None);
+    }
+
+    #[test]
+    fn 设备路径末段() {
+        assert_eq!(device_path_file_name("/sdcard/Download/a.txt"), "a.txt");
+        assert_eq!(device_path_file_name("/sdcard/Download/"), "Download");
+        assert_eq!(device_path_file_name("/"), "/");
+    }
+
+    #[test]
+    fn 设备路径面包屑() {
+        let crumbs = device_path_breadcrumbs("/sdcard/Download/");
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[0], ("/".to_string(), "/".to_string()));
+        assert_eq!(crumbs[1], ("sdcard".to_string(), "/sdcard".to_string()));
+        assert_eq!(
+            crumbs[2],
+            ("Download".to_string(), "/sdcard/Download".to_string())
+        );
+        // 根路径只有根一段
+        assert_eq!(device_path_breadcrumbs("/").len(), 1);
+    }
+
+    #[test]
+    fn 本地目录递归大小() {
+        // 建临时目录树：a.txt(7B) + sub/b.txt(5B) = 12B
+        let dir = std::env::temp_dir().join("adbdesk_size_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "1234567").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "12345").unwrap();
+        assert_eq!(local_dir_size(&dir), 12);
+        // 文件路径也能统计（作为单文件）
+        assert_eq!(local_dir_size(&dir.join("a.txt")), 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -55,7 +55,9 @@ pub struct TransferTask {
     pub remote: String,
     /// 显示名（文件名）
     pub display_name: String,
-    /// 总大小（字节；上传取本地文件大小，下载开始时通过 stat 获取，未知为 None）
+    /// 是否目录传输（目录用 du/递归统计计算总大小）
+    pub is_dir: bool,
+    /// 总大小（字节；上传取本地大小，下载开始时通过 stat/du 获取，未知为 None）
     pub total_size: Option<u64>,
     /// 已传输字节
     pub transferred: u64,
@@ -127,17 +129,31 @@ impl TransferCenter {
         cx.notify();
     }
 
-    /// 上传单个文件：local → 设备 remote_dir。
-    /// remote_dir 为目录；目标文件名取本地文件名。
+    /// 上传文件或目录：local → 设备 remote_dir。
+    /// remote_dir 为设备目标目录；条目名取本地文件/目录名。
+    /// 目录由 adb push 原生递归传输（真机实测）；总大小用递归统计。
     pub fn upload(&mut self, serial: String, local: PathBuf, remote_dir: String, cx: &mut Context<Self>) {
         let display_name = local
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| local.display().to_string());
-        let total_size = std::fs::metadata(&local).ok().map(|m| m.len());
+        let is_dir = local.is_dir();
+        // 目录：递归统计总大小（本地遍历，毫秒级）；文件：metadata 即可
+        let total_size = if is_dir {
+            Some(crate::domain::file::local_dir_size(&local))
+        } else {
+            std::fs::metadata(&local).ok().map(|m| m.len())
+        };
         let remote = crate::domain::file::device_path_join(&remote_dir, &display_name);
+        // adb push 语义：目录推到「父目录」（已存在同名目录时合并覆盖；
+        // 推到完整目标路径会在目标已存在时产生嵌套 name/name）。文件推到完整目标路径。
+        let push_target = if is_dir {
+            remote_dir.clone()
+        } else {
+            remote.clone()
+        };
 
-        let started = self.file_service.start_push(&serial, &local, &remote);
+        let started = self.file_service.start_push(&serial, &local, &push_target);
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         match started {
             Ok((handle, receiver)) => {
@@ -150,6 +166,7 @@ impl TransferCenter {
                         local: local.clone(),
                         remote: remote.clone(),
                         display_name,
+                        is_dir,
                         total_size,
                         transferred: 0,
                         status: TransferStatus::Running,
@@ -158,7 +175,7 @@ impl TransferCenter {
                 );
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
-                self.spawn_progress_polling(task_id, serial, remote, total_size, cx);
+                self.spawn_progress_polling(task_id, cx);
                 self.spawn_stream_watcher(task_id, handle, receiver, cx);
             }
             Err(err) => {
@@ -172,6 +189,7 @@ impl TransferCenter {
                         local,
                         display_name,
                         remote,
+                        is_dir,
                         total_size,
                         transferred: 0,
                         status: TransferStatus::Failed(err.to_string()),
@@ -184,13 +202,18 @@ impl TransferCenter {
         }
     }
 
-    /// 下载单个文件：设备 remote_path → 本地 local_dir。
-    pub fn download(&mut self, serial: String, remote_path: String, local_dir: PathBuf, cx: &mut Context<Self>) {
-        let display_name = remote_path
-            .rsplit('/')
-            .next()
-            .unwrap_or("未知文件")
-            .to_string();
+    /// 下载文件或目录：设备 remote_path → 本地 local_dir。
+    /// 目录由 adb pull 原生递归传输（实测生成 local_dir/name/）；
+    /// is_dir 由调用方传入（UI 已知条目类型），设备端总大小由轮询任务经 du -sk 补查。
+    pub fn download(
+        &mut self,
+        serial: String,
+        remote_path: String,
+        local_dir: PathBuf,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let display_name = crate::domain::file::device_path_file_name(&remote_path).to_string();
         let local = local_dir.join(&display_name);
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
 
@@ -206,7 +229,8 @@ impl TransferCenter {
                         local: local.clone(),
                         remote: remote_path.clone(),
                         display_name,
-                        total_size: None, // 稍后由轮询任务补查设备端大小
+                        is_dir,
+                        total_size: None, // 稍后由轮询任务补查设备端大小（文件 stat / 目录 du -sk）
                         transferred: 0,
                         status: TransferStatus::Running,
                         handle: Some(handle.clone()),
@@ -214,7 +238,7 @@ impl TransferCenter {
                 );
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
-                self.spawn_progress_polling(task_id, serial, remote_path, None, cx);
+                self.spawn_progress_polling(task_id, cx);
                 self.spawn_stream_watcher(task_id, handle, receiver, cx);
             }
             Err(err) => {
@@ -227,6 +251,7 @@ impl TransferCenter {
                         local,
                         remote: remote_path,
                         display_name,
+                        is_dir,
                         total_size: None,
                         transferred: 0,
                         status: TransferStatus::Failed(err.to_string()),
@@ -260,8 +285,13 @@ impl TransferCenter {
         if matches!(task.status, TransferStatus::Running) {
             return;
         }
-        let (direction, serial, local, remote) =
-            (task.direction, task.serial.clone(), task.local.clone(), task.remote.clone());
+        let (direction, serial, local, remote, is_dir) = (
+            task.direction,
+            task.serial.clone(),
+            task.local.clone(),
+            task.remote.clone(),
+            task.is_dir,
+        );
         match direction {
             TransferDirection::Upload => {
                 // remote 是完整目标路径；upload 需要目录 + 文件名
@@ -273,7 +303,7 @@ impl TransferCenter {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("."));
-                self.download(serial, remote, dir, cx);
+                self.download(serial, remote, dir, is_dir, cx);
             }
         }
         // 移除旧的失败记录（新任务已插入队首）
@@ -282,70 +312,86 @@ impl TransferCenter {
         cx.notify();
     }
 
-    /// 进度轮询任务：上传查设备端大小，下载查本地文件大小。
+    /// 进度轮询任务：上传查设备端大小（文件 stat / 目录 du -sk），
+    /// 下载查本地大小（文件 metadata / 目录递归统计）。
     /// 仅在任务处于 Running 状态时持续；任务结束（状态变化）后自动退出。
-    fn spawn_progress_polling(
-        &self,
-        task_id: u64,
-        serial: String,
-        remote: String,
-        total_hint: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
+    /// 轮询频率按开销分级：文件 500ms；目录下载（本地扫描）1s；目录上传（设备 du）2s。
+    fn spawn_progress_polling(&self, task_id: u64, cx: &mut Context<Self>) {
         let file_service = self.file_service.clone();
         cx.spawn(async move |this, cx| {
+            let mut tick = 0usize;
+            let mut total_known = false;
             loop {
                 cx.background_executor().timer(PROGRESS_POLL_INTERVAL).await;
+                tick += 1;
 
-                // 任务已不在运行 → 停止轮询
-                let still_running = this
-                    .update(cx, |center, _| {
-                        center
-                            .tasks
-                            .iter()
-                            .any(|t| t.id == task_id && matches!(t.status, TransferStatus::Running))
-                    })
-                    .unwrap_or(false);
-                if !still_running {
-                    return;
-                }
-
-                // 采样当前已传输字节
-                let direction_is_upload = this
+                // 读取任务快照；任务消失或已结束则退出
+                let snapshot = this
                     .update(cx, |center, _| {
                         center.tasks.iter().find(|t| t.id == task_id).map(|t| {
                             (
+                                matches!(t.status, TransferStatus::Running),
                                 t.direction == TransferDirection::Upload,
+                                t.is_dir,
+                                t.serial.clone(),
                                 t.local.clone(),
+                                t.remote.clone(),
                                 t.total_size,
                             )
                         })
                     })
                     .ok()
                     .flatten();
-                let Some((is_upload, local_path, total_size)) = direction_is_upload else {
+                let Some((running, is_upload, is_dir, serial, local_path, remote_path, total_size)) =
+                    snapshot
+                else {
                     return;
                 };
+                if !running {
+                    return;
+                }
 
+                // 按任务类型决定采样频率（tick 数）
+                let interval_ticks = match (is_upload, is_dir) {
+                    (_, false) => 1,
+                    (false, true) => 2,
+                    (true, true) => 4,
+                };
+                if tick % interval_ticks != 0 {
+                    continue;
+                }
+
+                // 采样已传输字节：目标端当前大小
                 let transferred = if is_upload {
-                    // 上传：查设备端文件大小
-                    file_service.remote_file_size(&serial, &remote).await
+                    if is_dir {
+                        file_service.remote_dir_size(&serial, &remote_path).await
+                    } else {
+                        file_service.remote_file_size(&serial, &remote_path).await
+                    }
+                } else if is_dir {
+                    Some(crate::domain::file::local_dir_size(&local_path))
                 } else {
-                    // 下载：查本地文件大小（零 adb 开销）
                     std::fs::metadata(&local_path).ok().map(|m| m.len())
                 };
-                let Some(transferred) = transferred else {
-                    continue; // 文件尚未创建或查询失败，下轮再试
+
+                // 下载任务的总大小查一次源端（成功前每轮重试，成功后不再查）
+                let total = if total_size.is_none() && !is_upload && !total_known {
+                    let queried = if is_dir {
+                        file_service.remote_dir_size(&serial, &remote_path).await
+                    } else {
+                        file_service.remote_file_size(&serial, &remote_path).await
+                    };
+                    if queried.is_some() {
+                        total_known = true;
+                    }
+                    queried
+                } else {
+                    total_size
                 };
 
-                // 下载任务首次拿到设备端总大小后补记 total_size
-                let total = match (total_size, is_upload) {
-                    (None, false) => {
-                        file_service.remote_file_size(&serial, &remote).await
-                    }
-                    (t, _) => t,
+                let Some(transferred) = transferred else {
+                    continue; // 目标尚未创建或查询失败，下轮再试
                 };
-                let _ = total_hint;
 
                 let _ = this.update(cx, |center, cx| {
                     if let Some(task) = center.tasks.iter_mut().find(|t| t.id == task_id) {

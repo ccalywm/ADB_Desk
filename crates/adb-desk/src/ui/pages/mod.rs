@@ -39,6 +39,8 @@ pub struct RootSnapshot {
     pub config_adb_path: Option<String>,
     /// 后台任务演示状态（设置页）
     pub demo_state: SharedString,
+    /// 全局当前设备序列号（顶栏设备下拉显示）
+    pub selected_device: Option<String>,
 }
 
 /// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。

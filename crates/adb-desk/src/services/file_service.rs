@@ -176,6 +176,26 @@ impl FileManagerService {
         output.stdout.trim().parse::<u64>().ok()
     }
 
+    /// 查询设备端目录递归总字节数（`du -sk`，KB × 1024）。
+    /// 目录传输启动时调用一次以计算总大小；大目录耗时较长，超时放宽到 60s。
+    pub async fn remote_dir_size(&self, serial: &str, path: &str) -> Option<u64> {
+        let path = normalize_device_path(path);
+        let command = format!("du -sk {}", quote_device_arg(&path));
+        let output = self
+            .adb
+            .run_with(
+                Some(serial),
+                &["shell", &command],
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .ok()?;
+        if !output.success() {
+            return None;
+        }
+        crate::domain::file::parse_du_sk_bytes(&output.stdout)
+    }
+
     /// 读取设备端文本文件内容（预览用，`adb shell cat`）。
     /// 仅用于文本类文件；调用方需自行限制大小。
     pub async fn read_remote_text(&self, serial: &str, path: &str) -> Result<String, FileError> {

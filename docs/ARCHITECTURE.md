@@ -108,6 +108,12 @@ ADB_Desk/
   （渲染期副作用会重入递归，轻则 panic 重则栈溢出）。实体的创建放事件回调（如 set_module），
   实体间同步放 observe/subscribe 回调；`WeakEntity::update` 只允许出现在事件回调与异步任务中。
 - 页面按需渲染：仅当前模块页面构建元素；未激活模块不创建视图、不启动后台任务（约束 3.4-9）。
+- **全局当前设备（第三阶段返工）**：`AppConfig.selected_device: Option<String>` 持久化；
+  `Root::selected_device_serial(cx)` 读取，若该序列号不在在线设备中则回退第一台在线设备；
+  `Root::select_device(serial, cx)` 写配置 + 同步 FileBrowser + notify。标题栏设备下拉
+  （title_bar.rs）列出全部设备（离线置灰不可选），点击即切换；底部「设备管理…」跳设备页。
+  后续模块（Logcat 等）一律通过 `selected_device_serial` 取目标设备，observe DeviceService
+  的回调里跟随切换。
 - ADB 启动检测流程（Root::start_adb_detection，全异步）：
   `AdbLocator::collect`（文件系统扫描）→ 后台逐个 `adb version` 探测（最多 5 个候选）
   → 选定第一个可用者 → 写入 adb_info → `DeviceService::update_adb_path` 启动 track 监听。
@@ -140,6 +146,24 @@ ADB_Desk/
 任务记录保留在完成/失败后供查看与重试；「清空已完成」只清除终态任务。
 TransferCenter 实体由 Root 长驻持有，切离文件管理页不中断传输；Drop 时 kill 全部进行中进程。
 
+**目录（文件夹）传输（返工新增）**：`TransferTask.is_dir` 标记；总大小——本地目录递归
+walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超时）；进度轮询按
+分级间隔（文件 500ms / 目录下载 1s / 目录上传 2s）；目录 push 的目标是**父目录**
+（避免 adb 已存在同名目录时的嵌套语义），目录 pull 直接落地为本地子目录。
+
+### 3.3a 文件管理器导航与拖拽（返工新增）
+
+- **自由导航**：双栏面包屑（`device_path_breadcrumbs` / `local_breadcrumbs`，每段可点，
+  横向滚动行**必须显式限高**，KI-014）；路径输入框回车跳转（PressEnter 订阅，事件上下文
+  set_value 同步）；设备「快捷路径」下拉 + 本地「常用位置」下拉（`collect_local_roots`：
+  构造期一次性收集用户目录与 Windows 盘符，渲染期零 IO）。
+- **拖拽**：drop 目标容器必须 `.id()`（KI-015）。`device-file-list-area` 挂两个
+  on_drop（ExternalPaths → 外部文件上传；LocalDragPayload → 应用内上传）；
+  `local-file-list-area` 挂 DeviceDragPayload → 下载。行级 `.on_drag(payload)`，
+  payload 实体在 drag 回调里 `cx.new(|_| payload.clone())` 创建并渲染拖拽预览 chip。
+  下载落地后 1.5s 延迟刷新本地列表（`schedule_local_reload`，等待 adb 文件落盘可见）。
+
+
 ### 3.4 Logcat 数据流（阶段四实现，架构先行约定）
 
 ```
@@ -159,7 +183,8 @@ adb logcat 子进程(长驻，spawn_streaming)
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
   - macOS: `~/Library/Application Support/adb-desk/config/config.toml`
 - 当前字段：theme_mode、window_bounds、sidebar_collapsed、bottom_panel_open、
-  `adb_path`（手动指定的 adb，None=自动检测）、`devices`（序列号 → {alias, favorite}）。
+  `adb_path`（手动指定的 adb，None=自动检测）、`selected_device`（全局当前设备序列号，
+  离线时启动回退第一台在线设备）、`devices`（序列号 → {alias, favorite}）。
   后续阶段追加 Logcat 缓存容量与过滤规则等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏）；窗口位置在
   `on_window_should_close` 同步回调中保存（见 D-009，on_app_quit 不可靠）。

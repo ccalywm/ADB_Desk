@@ -201,3 +201,34 @@
 - **当前状态：** 已解决。
 - **解决方案：** 需要子元素全高的 `h_flex` 行显式加 `.items_stretch()`
   （root.rs 主体行、file_manager.rs 双栏行）。KI-005 的补充规则。
+
+## KI-014 overflow_x_scrollbar（Scrollable 包装）在 v_flex 中撑满面板高度（已踩坑）
+
+- **记录日期：** 2026-12-15（第三阶段返工实测发现）
+- **问题描述：** gpui-component 的 `overflow_x_scrollbar()/overflow_y_scrollbar()`
+  把宿主元素包进 `Scrollable`，其 render 的根 div 是 `.size_full()`。放在 `v_flex`
+  的子行上时（如面包屑行），该行向父容器索要 100% 高度：flex 布局把剩余空间
+  分给它，产生 ~280px 空洞，且挤占后面 `flex_1 + min_h_0` 的列表区域，
+  文件列表渲染 0 行（表面症状：面板中部两块巨大空白、列表消失）。
+- **复现条件：** `v_flex().child(h_flex()....overflow_x_scrollbar())` 且该 v_flex
+  高度受限、内含其他 flex_1 子元素。
+- **影响范围：** 所有在受限高度纵向布局中使用 Scrollable 包装的行。
+- **当前状态：** 已解决。
+- **解决方案：** 使用 `overflow_x_scrollbar/overflow_y_scrollbar` 的容器必须显式
+  限定尺寸（面包屑行 `.h(px(26.))`）；或改为 `overflow_x_scroll()`（无包装）
+  再自行叠加滚动条。devices.rs/settings.rs 的用法因外层是 flex_1+min_h_0 或
+  内容自适应容器而恰好安全，但新增用例须逐一确认宿主高度语义。
+
+## KI-015 on_drop 必须挂在带 .id() 的 Stateful 元素上（已踩坑）
+
+- **记录日期：** 2026-12-15（第三阶段返工，用户反馈拖拽完全无效后定位）
+- **问题描述：** gpui 的拖放监听（`on_drop`）依赖 hitbox 命中测试，而 hitbox 只在
+  Stateful（有 `.id()`）的 div 上注册。把 `on_drop` 挂在无 id 的普通 div 上
+  编译通过、事件却永远不触发（静默失败）。
+- **复现条件：** `div().on_drop(...)`（无 `.id()`）。
+- **影响范围：** 所有拖放目标（外部 OS 文件 ExternalPaths 与应用内 payload）。
+- **当前状态：** 已解决。
+- **解决方案：** 拖放目标容器一律 `div().id("...")` 后再 `.on_drop(...)`
+  （file_manager.rs 的 device-file-list-area / local-file-list-area）。
+  验证方式：应用内行拖拽用慢速合成 Drag 实测通过（传输任务#3/#4）；
+  OS 外部拖入与应用内共用同一 drop 区域，无法用合成鼠标事件模拟，待用户手动确认。

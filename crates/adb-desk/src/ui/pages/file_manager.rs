@@ -1,28 +1,33 @@
 // 模块 B：Android 文件管理器（第三阶段）。
 //
-// 双栏布局：左侧电脑本地文件系统，右侧 Android 设备文件系统。
+// 双栏布局：左侧电脑本地文件系统，右侧 Android 设备文件系统（Android Studio 风格）。
 // - 懒创建：Root 首次渲染本页面时才创建 FileBrowser 实体并加载目录（约束 3.4-10）；
 // - 列表使用 gpui ListState + list() 虚拟滚动（与 Sidebar 同款），支撑大量条目；
-// - 设备操作全部经 FileManagerService → AdbService（argv 数组 + quote_device_arg）；
+// - 自由导航：设备侧面包屑（每段可点）+ 路径输入框回车跳转；
+//   本地侧路径输入框 + 常用位置/盘符下拉；
+// - 拖拽：外部文件拖入设备栏上传；本地行拖入设备栏上传；设备行拖入本地栏下载。
+//   注意 on_drop 必须挂在带 .id() 的 Stateful div 上，否则不注册 hitbox、监听无效；
+// - 文件与目录均可传输（adb push/pull 原生递归，目录总大小用 du -sk / 本地递归统计）；
 // - 删除等危险操作 AlertDialog 二次确认（约束 3.5-2）；
 // - 权限错误按 domain::file 分类给中文解释（约束 3.5-4/6）；
-// - 渲染纪律（KI-011）：本实体自渲染，事件回调经 WeakEntity 更新自身，无跨实体反向读取。
+// - 渲染纪律（KI-011/KI-012）：渲染期禁止创建/update 实体，一律经 WeakEntity 在事件回调中修改。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Image,
-    ImageFormat, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    InteractiveElement as _, SharedString, StatefulInteractiveElement as _, Subscription,
-    Styled as _, Window, div, img, list, px,
+    App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Subscription, Styled as _, Window, div, img,
+    list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
@@ -32,8 +37,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::file::{
-    device_path_join, device_path_parent, format_unix_time, human_size, normalize_device_path,
-    FileEntry, FileKind, LocalEntry,
+    device_path_breadcrumbs, device_path_file_name, device_path_join, device_path_parent,
+    format_unix_time, human_size, normalize_device_path, FileEntry, FileKind, LocalEntry,
 };
 use crate::services::file_service::{self, FileManagerService};
 use crate::services::transfer::TransferCenter;
@@ -49,9 +54,9 @@ const DEVICE_SHORTCUTS: [&str; 4] = [
 /// 行高（虚拟列表统一行高）。
 const ROW_HEIGHT: f32 = 30.0;
 
-/// 文本预览大小上限（1MB，与设备端 cat 输出缓冲匹配）。
+/// 文本预览大小上限。
 const MAX_TEXT_PREVIEW: u64 = 1024 * 1024;
-/// 图片预览大小上限（8MB）。
+/// 图片预览大小上限。
 const MAX_IMAGE_PREVIEW: u64 = 8 * 1024 * 1024;
 
 /// 排序字段。
@@ -82,6 +87,64 @@ enum Preview {
     Error { message: SharedString },
 }
 
+/// 拖拽负载：设备端条目（拖到本地栏 → 下载）。
+#[derive(Clone)]
+pub struct DeviceDragPayload {
+    /// 设备端完整路径列表
+    pub remote_paths: Vec<String>,
+    /// 各项是否为目录
+    pub is_dirs: Vec<bool>,
+}
+
+impl Render for DeviceDragPayload {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.remote_paths.len();
+        let text = if count == 1 {
+            device_path_file_name(&self.remote_paths[0]).to_string()
+        } else {
+            format!("{count} 个设备条目")
+        };
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .bg(gpui::hsla(0.58, 0.7, 0.5, 0.9))
+            .child(Icon::new(IconName::Smartphone).xsmall())
+            .child(Label::new(text).text_xs())
+    }
+}
+
+/// 拖拽负载：本地条目（拖到设备栏 → 上传）。
+#[derive(Clone)]
+pub struct LocalDragPayload {
+    pub local_paths: Vec<PathBuf>,
+}
+
+impl Render for LocalDragPayload {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.local_paths.len();
+        let text = if count == 1 {
+            self.local_paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            format!("{count} 个本地条目")
+        };
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .bg(gpui::hsla(0.35, 0.7, 0.45, 0.9))
+            .child(Icon::new(IconName::HardDrive).xsmall())
+            .child(Label::new(text).text_xs())
+    }
+}
+
 /// 文件管理器页面实体。
 pub struct FileBrowser {
     file_service: FileManagerService,
@@ -96,6 +159,8 @@ pub struct FileBrowser {
     device_selected: HashSet<String>,
     device_list: ListState,
     device_filter: Entity<InputState>,
+    /// 设备路径输入框（回车跳转）
+    device_path_input: Entity<InputState>,
 
     // ---- 本地侧 ----
     local_path: PathBuf,
@@ -104,6 +169,10 @@ pub struct FileBrowser {
     local_selected: HashSet<String>,
     local_list: ListState,
     local_filter: Entity<InputState>,
+    /// 本地路径输入框（回车跳转）
+    local_path_input: Entity<InputState>,
+    /// 本地常用位置（桌面/文档/下载/主目录 + 盘符），构造时算好避免渲染期 IO
+    local_roots: Vec<(String, PathBuf)>,
 
     // ---- 视图选项 ----
     show_hidden: bool,
@@ -117,7 +186,7 @@ pub struct FileBrowser {
 }
 
 impl FileBrowser {
-    /// 创建文件浏览器（Root 在首次渲染文件管理页时懒调用；KI-011：所需 Root 数据以参数传入）。
+    /// 创建文件浏览器（Root 在切换页面的事件上下文中懒创建，见 KI-012）。
     pub fn new(
         file_service: FileManagerService,
         transfers: Entity<TransferCenter>,
@@ -139,6 +208,16 @@ impl FileBrowser {
         let device_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索设备文件…"));
         let local_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索本地文件…"));
+        let device_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/sdcard/Download")
+                .default_value("/sdcard/")
+        });
+        let local_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("本地路径，回车跳转")
+                .default_value(local_path.display().to_string())
+        });
 
         let mut browser = Self {
             file_service,
@@ -151,12 +230,15 @@ impl FileBrowser {
             device_selected: HashSet::new(),
             device_list: ListState::new(0, ListAlignment::Top, px(600.)),
             device_filter: device_filter.clone(),
+            device_path_input: device_path_input.clone(),
             local_path,
             local_entries: Vec::new(),
             local_error: None,
             local_selected: HashSet::new(),
             local_list: ListState::new(0, ListAlignment::Top, px(600.)),
             local_filter: local_filter.clone(),
+            local_path_input: local_path_input.clone(),
+            local_roots: collect_local_roots(),
             show_hidden: false,
             sort_field: SortField::Name,
             dirs_first: true,
@@ -164,7 +246,7 @@ impl FileBrowser {
             _subs: Vec::new(),
         };
 
-        // 搜索框输入 → 重渲染（过滤在 render 时应用）
+        // 搜索框输入 → 重渲染（过滤在渲染时应用）
         browser._subs.push(cx.subscribe_in(
             &device_filter,
             window,
@@ -183,6 +265,31 @@ impl FileBrowser {
                 }
             },
         ));
+        // 路径输入框回车 → 跳转
+        browser._subs.push(cx.subscribe_in(
+            &device_path_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let path = input.read(cx).value().trim().to_string();
+                    if !path.is_empty() {
+                        this.device_goto(&path, window, cx);
+                    }
+                }
+            },
+        ));
+        browser._subs.push(cx.subscribe_in(
+            &local_path_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let path = input.read(cx).value().trim().to_string();
+                    if !path.is_empty() {
+                        this.local_goto(&path, window, cx);
+                    }
+                }
+            },
+        ));
         // 传输任务变化 → 刷新状态显示
         let transfers_for_observe = browser.transfers.clone();
         browser._subs.push(cx.observe(&transfers_for_observe, |_, _, cx| cx.notify()));
@@ -192,8 +299,7 @@ impl FileBrowser {
         browser
     }
 
-    /// 同步外部状态（每次页面渲染时由 Root 调用）：目标设备序列号变化。
-    /// ADB 路径经 AdbService 内部 Arc 共享，检测完成后自动生效，无需同步。
+    /// 同步外部状态（设备切换时由 Root 的 observe 回调调用，非渲染期）。
     pub fn sync(&mut self, serial: Option<String>, cx: &mut Context<Self>) {
         if self.serial != serial {
             self.serial = serial;
@@ -246,7 +352,6 @@ impl FileBrowser {
                         browser.apply_device_view();
                     }
                     Err(err) => {
-                        tracing::warn!("设备目录 {path} 加载失败：{err}");
                         if err.is_permission() {
                             tracing::warn!("设备目录无权访问：{}", browser.device_path);
                         }
@@ -260,7 +365,7 @@ impl FileBrowser {
         .detach();
     }
 
-    // ---- 过滤/排序（视图状态应用） ----
+    // ---- 过滤/排序 ----
 
     fn device_filter_text(&self, cx: &App) -> String {
         self.device_filter.read(cx).value().trim().to_lowercase()
@@ -270,7 +375,6 @@ impl FileBrowser {
         self.local_filter.read(cx).value().trim().to_lowercase()
     }
 
-    /// 应用隐藏文件过滤与排序（设备侧）。
     fn apply_device_view(&mut self) {
         let show_hidden = self.show_hidden;
         let field = self.sort_field;
@@ -306,9 +410,9 @@ impl FileBrowser {
         cx.notify();
     }
 
-    // ---- 导航 ----
+    // ---- 设备侧导航 ----
 
-    fn device_enter(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn device_enter(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         // 符号链接以目标路径进入
         let target = if let Some(entry) = self.device_entries.iter().find(|e| e.name == name) {
             if entry.kind == FileKind::Symlink {
@@ -322,34 +426,57 @@ impl FileBrowser {
         } else {
             device_path_join(&self.device_path, name)
         };
-        self.device_path = normalize_device_path(&target);
-        self.reload_device(cx);
+        self.device_goto(&target, window, cx);
     }
 
-    fn device_up(&mut self, cx: &mut Context<Self>) {
+    fn device_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.device_path != "/" {
-            self.device_path = device_path_parent(&self.device_path).to_string();
-            self.reload_device(cx);
+            let parent = device_path_parent(&self.device_path).to_string();
+            self.device_goto(&parent, window, cx);
         }
     }
 
-    fn device_goto(&mut self, path: &str, cx: &mut Context<Self>) {
+    /// 跳转到设备路径并同步路径输入框。
+    fn device_goto(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.device_path = normalize_device_path(path);
+        let shown = self.device_path.clone();
+        let input = self.device_path_input.clone();
+        input.update(cx, |input, cx| input.set_value(shown, window, cx));
         self.reload_device(cx);
     }
 
-    fn local_enter(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.local_path = self.local_path.join(name);
+    // ---- 本地侧导航 ----
+
+    fn local_enter(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.local_path.join(name);
+        self.local_goto_path(target, window, cx);
+    }
+
+    fn local_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(parent) = self.local_path.parent() {
+            self.local_goto_path(parent.to_path_buf(), window, cx);
+        }
+    }
+
+    /// 从路径输入框文本跳转。
+    fn local_goto(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.local_goto_path(PathBuf::from(text), window, cx);
+    }
+
+    /// 跳转到本地路径并同步输入框；目录不存在时显示中文错误。
+    fn local_goto_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            self.local_error = Some(format!("目录不存在：{}", path.display()).into());
+            cx.notify();
+            return;
+        }
+        self.local_error = None;
+        self.local_path = path;
+        let shown = self.local_path.display().to_string();
+        let input = self.local_path_input.clone();
+        input.update(cx, |input, cx| input.set_value(shown, window, cx));
         self.reload_local();
         cx.notify();
-    }
-
-    fn local_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(parent) = self.local_path.parent() {
-            self.local_path = parent.to_path_buf();
-            self.reload_local();
-            cx.notify();
-        }
     }
 
     // ---- 选择与点击 ----
@@ -368,8 +495,13 @@ impl FileBrowser {
         }
     }
 
-    fn device_click(&mut self, name: String, event: &ClickEvent, cx: &mut Context<Self>) {
-        tracing::debug!("设备行点击：{name}");
+    fn device_click(
+        &mut self,
+        name: String,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if Self::is_multi_select(event, cx) {
             if !self.device_selected.remove(&name) {
                 self.device_selected.insert(name.clone());
@@ -381,7 +513,7 @@ impl FileBrowser {
         if Self::is_double_click(event) {
             if let Some(entry) = self.device_entries.iter().find(|e| e.name == name) {
                 match entry.kind {
-                    FileKind::Dir | FileKind::Symlink => self.device_enter(&name, cx),
+                    FileKind::Dir | FileKind::Symlink => self.device_enter(&name, window, cx),
                     _ => {
                         let entry = entry.clone();
                         self.open_device_preview(entry, cx);
@@ -393,7 +525,13 @@ impl FileBrowser {
         cx.notify();
     }
 
-    fn local_click(&mut self, name: String, event: &ClickEvent, cx: &mut Context<Self>) {
+    fn local_click(
+        &mut self,
+        name: String,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if Self::is_multi_select(event, cx) {
             if !self.local_selected.remove(&name) {
                 self.local_selected.insert(name.clone());
@@ -406,7 +544,7 @@ impl FileBrowser {
             if let Some(entry) = self.local_entries.iter().find(|e| e.name == name) {
                 match entry.kind {
                     FileKind::Dir => {
-                        self.local_enter(&name, cx);
+                        self.local_enter(&name, window, cx);
                         return;
                     }
                     _ => {
@@ -422,43 +560,32 @@ impl FileBrowser {
 
     // ---- 传输 ----
 
+    /// 上传选中的本地条目（文件或目录）到设备当前目录。
     fn upload_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(serial) = self.serial.clone() else {
             self.notify_warn(window, "没有可用的在线设备，无法上传", cx);
             return;
         };
         if self.local_selected.is_empty() {
-            self.notify_warn(window, "请先在左侧选择要上传的文件", cx);
+            self.notify_warn(window, "请先在左侧选择要上传的文件或文件夹", cx);
             return;
         }
         let remote_dir = self.device_path.clone();
         let mut count = 0usize;
-        let mut skipped_dirs = 0usize;
         for name in self.local_selected.clone() {
             let Some(entry) = self.local_entries.iter().find(|e| e.name == name) else {
                 continue;
             };
-            if entry.kind != FileKind::File {
-                skipped_dirs += 1;
-                continue; // 目录上传后续阶段支持
-            }
             let path = entry.path.clone();
             self.transfers.update(cx, |center, cx| {
                 center.upload(serial.clone(), path, remote_dir.clone(), cx);
             });
             count += 1;
         }
-        if count == 0 && skipped_dirs > 0 {
-            self.notify_warn(window, "暂不支持目录上传，请选择文件", cx);
-        } else if count > 0 {
-            window.push_notification(
-                Notification::info(format!("已加入 {count} 个上传任务，进度见底部「任务进度」")),
-                cx,
-            );
-        }
-        cx.notify();
+        self.report_transfer_started(window, count, "上传", cx);
     }
 
+    /// 下载选中的设备条目（文件或目录）到本地当前目录。
     fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("点击下载：选中 {} 项", self.device_selected.len());
         let Some(serial) = self.serial.clone() else {
@@ -466,7 +593,7 @@ impl FileBrowser {
             return;
         };
         if self.device_selected.is_empty() {
-            self.notify_warn(window, "请先在右侧选择要下载的文件", cx);
+            self.notify_warn(window, "请先在右侧选择要下载的文件或文件夹", cx);
             return;
         }
         let local_dir = self.local_path.clone();
@@ -475,28 +602,41 @@ impl FileBrowser {
             let Some(entry) = self.device_entries.iter().find(|e| e.name == name) else {
                 continue;
             };
-            if entry.kind != FileKind::File {
-                continue; // 目录下载后续阶段支持
-            }
+            let is_dir = matches!(entry.kind, FileKind::Dir);
             let remote = device_path_join(&self.device_path, &entry.name);
             self.transfers.update(cx, |center, cx| {
-                center.download(serial.clone(), remote, local_dir.clone(), cx);
+                center.download(serial.clone(), remote, local_dir.clone(), is_dir, cx);
             });
             count += 1;
         }
+        self.report_transfer_started(window, count, "下载", cx);
+    }
+
+    fn report_transfer_started(
+        &mut self,
+        window: &mut Window,
+        count: usize,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) {
         if count == 0 {
-            self.notify_warn(window, "选中项中没有可下载的文件（暂不支持目录下载）", cx);
+            self.notify_warn(window, "选中项无法传输", cx);
         } else {
             window.push_notification(
-                Notification::info(format!("已加入 {count} 个下载任务，进度见底部「任务进度」")),
+                Notification::info(format!("已加入 {count} 个{kind}任务，进度见底部「任务进度」")),
                 cx,
             );
         }
         cx.notify();
     }
 
-    /// 拖放上传：本地文件拖入设备面板即上传到当前设备目录。
-    fn drop_upload(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+    /// 拖放上传：外部文件（资源管理器等）拖入设备面板。
+    fn drop_upload_external(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(serial) = self.serial.clone() else {
             self.notify_warn(window, "没有可用的在线设备，无法上传", cx);
             return;
@@ -504,7 +644,7 @@ impl FileBrowser {
         let remote_dir = self.device_path.clone();
         let mut count = 0usize;
         for path in paths.0.iter() {
-            if !path.is_file() {
+            if !path.exists() {
                 continue;
             }
             let path = path.clone();
@@ -522,8 +662,89 @@ impl FileBrowser {
         cx.notify();
     }
 
-    fn notify_warn(&mut self, window: &mut Window, message: &str, _cx: &mut Context<Self>) {
-        window.push_notification(Notification::warning(message.to_string()), _cx);
+    /// 拖放上传：本地面板的行拖入设备面板。
+    fn drop_upload_local(
+        &mut self,
+        payload: &LocalDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(serial) = self.serial.clone() else {
+            self.notify_warn(window, "没有可用的在线设备，无法上传", cx);
+            return;
+        };
+        let remote_dir = self.device_path.clone();
+        let mut count = 0usize;
+        for path in &payload.local_paths {
+            if !path.exists() {
+                continue;
+            }
+            let path = path.clone();
+            self.transfers.update(cx, |center, cx| {
+                center.upload(serial.clone(), path, remote_dir.clone(), cx);
+            });
+            count += 1;
+        }
+        if count > 0 {
+            window.push_notification(
+                Notification::info(format!("拖放上传：已加入 {count} 个任务")),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// 拖放下载：设备面板的行拖入本地面板。
+    fn drop_download_device(
+        &mut self,
+        payload: &DeviceDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(serial) = self.serial.clone() else {
+            self.notify_warn(window, "没有可用的在线设备，无法下载", cx);
+            return;
+        };
+        let local_dir = self.local_path.clone();
+        let mut count = 0usize;
+        for (remote, is_dir) in payload
+            .remote_paths
+            .iter()
+            .zip(payload.is_dirs.iter().copied())
+        {
+            let remote = remote.clone();
+            self.transfers.update(cx, |center, cx| {
+                center.download(serial.clone(), remote, local_dir.clone(), is_dir, cx);
+            });
+            count += 1;
+        }
+        if count > 0 {
+            window.push_notification(
+                Notification::info(format!("拖放下载：已加入 {count} 个任务")),
+                cx,
+            );
+            // 传输完成后本地列表需要刷新，延迟刷新一次
+            self.schedule_local_reload(cx);
+        }
+        cx.notify();
+    }
+
+    /// 传输完成后延迟刷新本地目录（让新文件出现在列表中）。
+    fn schedule_local_reload(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |browser, cx| {
+                browser.reload_local();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn notify_warn(&mut self, window: &mut Window, message: &str, cx: &mut Context<Self>) {
+        window.push_notification(Notification::warning(message.to_string()), cx);
     }
 
     // ---- 设备端操作（新建/重命名/删除） ----
@@ -535,14 +756,16 @@ impl FileBrowser {
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件夹名称"));
         let this = cx.weak_entity();
+        let current = self.device_path.clone();
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
+            let current = current.clone();
             alert
                 .title("在设备上新建文件夹")
                 .width(px(420.))
                 .child(Input::new(&input).cleanable(true))
-                .description("将创建于当前设备目录内")
+                .description(format!("将创建于设备目录 {current} 内"))
                 .show_cancel(true)
                 .ok_text("创建")
                 .on_ok(move |_, window, cx| {
@@ -563,7 +786,9 @@ impl FileBrowser {
     }
 
     fn create_device_dir(&mut self, name: String, cx: &mut Context<Self>) {
-        let Some(serial) = self.serial.clone() else { return };
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
         let path = device_path_join(&self.device_path, &name);
         let service = self.file_service.clone();
         cx.spawn(async move |this, cx| {
@@ -624,7 +849,9 @@ impl FileBrowser {
     }
 
     fn rename_device(&mut self, old_name: String, new_name: String, cx: &mut Context<Self>) {
-        let Some(serial) = self.serial.clone() else { return };
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
         let from = device_path_join(&self.device_path, &old_name);
         let service = self.file_service.clone();
         cx.spawn(async move |this, cx| {
@@ -654,18 +881,16 @@ impl FileBrowser {
             let this = this.clone();
             let names = names.clone();
             let dir_path = dir_path.clone();
-            let summary = if names.len() <= 3 {
-                names.join("、")
-            } else {
-                format!("{}、{} 等 {} 项", names[0], names[1], names.len())
-            };
             alert
                 .title("删除设备文件？")
                 .width(px(460.))
                 .child(
-                    Label::new(format!("将永久删除 {dir_path} 下的：{summary}"))
-                        .text_sm()
-                        .text_color(danger),
+                    Label::new(format!(
+                        "将永久删除 {dir_path} 下的：{}",
+                        summarize_names(&names)
+                    ))
+                    .text_sm()
+                    .text_color(danger),
                 )
                 .description("删除操作不可恢复，请确认。")
                 .show_cancel(true)
@@ -682,7 +907,9 @@ impl FileBrowser {
     }
 
     fn delete_device(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
-        let Some(serial) = self.serial.clone() else { return };
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
         let dir = self.device_path.clone();
         let service = self.file_service.clone();
         cx.spawn(async move |this, cx| {
@@ -697,30 +924,32 @@ impl FileBrowser {
                 browser.device_selected.clear();
                 if errors.is_empty() {
                     tracing::info!("已删除设备文件 {} 项", names.len());
-                    browser.reload_device(cx);
                 } else {
                     browser.device_error =
                         Some(format!("部分删除失败：{}", errors.join("；")).into());
-                    browser.reload_device(cx);
                 }
+                browser.reload_device(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    // ---- 本地操作（新建/重命名/删除，同样二次确认删除） ----
+    // ---- 本地操作 ----
 
     fn open_new_local_dir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件夹名称"));
         let this = cx.weak_entity();
+        let current = self.local_path.display().to_string();
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
+            let current = current.clone();
             alert
                 .title("在本地新建文件夹")
                 .width(px(420.))
                 .child(Input::new(&input).cleanable(true))
+                .description(format!("将创建于 {current}"))
                 .show_cancel(true)
                 .ok_text("创建")
                 .on_ok(move |_, window, cx| {
@@ -758,18 +987,16 @@ impl FileBrowser {
             let this = this.clone();
             let names = names.clone();
             let dir_path = dir_path.clone();
-            let summary = if names.len() <= 3 {
-                names.join("、")
-            } else {
-                format!("{}、{} 等 {} 项", names[0], names[1], names.len())
-            };
             alert
                 .title("删除本地文件？")
                 .width(px(460.))
                 .child(
-                    Label::new(format!("将永久删除 {dir_path} 下的：{summary}"))
-                        .text_sm()
-                        .text_color(danger),
+                    Label::new(format!(
+                        "将永久删除 {dir_path} 下的：{}",
+                        summarize_names(&names)
+                    ))
+                    .text_sm()
+                    .text_color(danger),
                 )
                 .description("删除后不可恢复（不进入回收站），请确认。")
                 .show_cancel(true)
@@ -807,6 +1034,13 @@ impl FileBrowser {
         };
         if self.device_selected.len() != 1 {
             self.notify_warn(window, "SHA-256 校验仅支持单个文件", cx);
+            return;
+        }
+        let Some(entry) = self.device_entries.iter().find(|e| e.name == name) else {
+            return;
+        };
+        if entry.kind != FileKind::File {
+            self.notify_warn(window, "只能校验文件（文件夹不支持）", cx);
             return;
         }
         let Some(serial) = self.serial.clone() else { return };
@@ -849,7 +1083,7 @@ impl FileBrowser {
             return;
         };
         if entry.kind != FileKind::File {
-            self.notify_warn(window, "只能校验文件", cx);
+            self.notify_warn(window, "只能校验文件（文件夹不支持）", cx);
             return;
         }
         let path = entry.path.clone();
@@ -861,22 +1095,21 @@ impl FileBrowser {
                 .background_executor()
                 .spawn(async move { file_service::sha256_file(&path) })
                 .await;
-            let _ = this.update(cx, |browser, cx| {
-                match hash {
-                    Ok(h) => {
-                        tracing::info!("本地文件 {display_path} SHA-256：{h}");
-                        browser.preview = Preview::Text {
-                            name: format!("{display_path}（本地 SHA-256）"),
-                            content: h.into(),
-                        };
-                    }
-                    Err(err) => {
-                        browser.preview = Preview::Error {
-                            message: err.to_string().into(),
-                        };
-                    }
+            let _ = this.update(cx, |browser, cx| match hash {
+                Ok(h) => {
+                    tracing::info!("本地文件 {display_path} SHA-256：{h}");
+                    browser.preview = Preview::Text {
+                        name: format!("{display_path}（本地 SHA-256）"),
+                        content: h.into(),
+                    };
+                    cx.notify();
                 }
-                cx.notify();
+                Err(err) => {
+                    browser.preview = Preview::Error {
+                        message: err.to_string().into(),
+                    };
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -888,7 +1121,9 @@ impl FileBrowser {
         if is_image_name(&entry.name) && entry.size <= MAX_IMAGE_PREVIEW {
             self.preview = Preview::Loading(entry.name.clone());
             cx.notify();
-            let Some(serial) = self.serial.clone() else { return };
+            let Some(serial) = self.serial.clone() else {
+                return;
+            };
             let remote = device_path_join(&self.device_path, &entry.name);
             let service = self.file_service.clone();
             let name = entry.name.clone();
@@ -897,10 +1132,11 @@ impl FileBrowser {
                 let tmp = std::env::temp_dir().join(format!("adbdesk_preview_{name}"));
                 let result = service.pull_oneshot(&serial, &remote, &tmp).await;
                 let loaded = result.and_then(|()| {
-                    std::fs::read(&tmp)
-                        .map_err(|err| crate::services::file_service::FileError::Local {
+                    std::fs::read(&tmp).map_err(|err| {
+                        crate::services::file_service::FileError::Local {
                             message: format!("读取临时预览文件失败：{err}"),
-                        })
+                        }
+                    })
                 });
                 let _ = std::fs::remove_file(&tmp);
                 let _ = this.update(cx, |browser, cx| {
@@ -912,7 +1148,9 @@ impl FileBrowser {
         } else if entry.size <= MAX_TEXT_PREVIEW {
             self.preview = Preview::Loading(entry.name.clone());
             cx.notify();
-            let Some(serial) = self.serial.clone() else { return };
+            let Some(serial) = self.serial.clone() else {
+                return;
+            };
             let remote = device_path_join(&self.device_path, &entry.name);
             let service = self.file_service.clone();
             let name = entry.name.clone();
@@ -999,23 +1237,20 @@ impl FileBrowser {
         loaded: Result<Vec<u8>, crate::services::file_service::FileError>,
     ) {
         match loaded {
-            Ok(bytes) => {
-                let format = image_format_from_name(name);
-                match format {
-                    Some(format) => {
-                        let image = Image::from_bytes(format, bytes);
-                        self.preview = Preview::Image {
-                            name: name.to_string(),
-                            image: Arc::new(image),
-                        };
-                    }
-                    None => {
-                        self.preview = Preview::Error {
-                            message: "不支持的图片格式".into(),
-                        };
-                    }
+            Ok(bytes) => match image_format_from_name(name) {
+                Some(format) => {
+                    let image = Image::from_bytes(format, bytes);
+                    self.preview = Preview::Image {
+                        name: name.to_string(),
+                        image: Arc::new(image),
+                    };
                 }
-            }
+                None => {
+                    self.preview = Preview::Error {
+                        message: "不支持的图片格式".into(),
+                    };
+                }
+            },
             Err(err) => {
                 self.preview = Preview::Error {
                     message: err.to_string().into(),
@@ -1029,9 +1264,8 @@ impl FileBrowser {
         cx.notify();
     }
 
-    // ---- 渲染 ----
+    // ---- 渲染辅助 ----
 
-    /// 过滤后的设备条目（render 用）。
     fn visible_device_entries(&self, cx: &App) -> Vec<FileEntry> {
         let filter = self.device_filter_text(cx);
         if filter.is_empty() {
@@ -1056,6 +1290,81 @@ impl FileBrowser {
                 .cloned()
                 .collect()
         }
+    }
+}
+
+/// 收集本地常用位置：用户目录（桌面/文档/下载/主目录）+ Windows 盘符。
+/// 构造时一次性计算，避免渲染期做文件系统 IO。
+fn collect_local_roots() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Some(dirs) = directories::UserDirs::new() {
+        // directories v6：desktop_dir/document_dir/download_dir 均返回 Option
+        if let Some(desktop) = dirs.desktop_dir() {
+            roots.push(("桌面".to_string(), desktop.to_path_buf()));
+        }
+        if let Some(document) = dirs.document_dir() {
+            roots.push(("文档".to_string(), document.to_path_buf()));
+        }
+        if let Some(download) = dirs.download_dir() {
+            roots.push(("下载".to_string(), download.to_path_buf()));
+        }
+        roots.push(("主目录".to_string(), dirs.home_dir().to_path_buf()));
+    }
+    // Windows 盘符（仅收集存在的）
+    #[cfg(windows)]
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if drive.exists() {
+            roots.push((format!("{}: 盘", letter as char), drive));
+        }
+    }
+    roots
+}
+
+/// 本地路径面包屑：Windows 保留盘符前缀。
+fn local_breadcrumbs(path: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let mut crumbs = Vec::new();
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                crumbs.push((
+                    prefix.as_os_str().to_string_lossy().into_owned(),
+                    acc.clone(),
+                ));
+            }
+            Component::RootDir => {
+                acc.push(std::path::MAIN_SEPARATOR_STR);
+                // Windows 盘符已含分隔符，避免重复
+                let label = if cfg!(windows) {
+                    String::new()
+                } else {
+                    "/".to_string()
+                };
+                if !label.is_empty() {
+                    crumbs.push((label, acc.clone()));
+                }
+            }
+            Component::Normal(name) => {
+                acc.push(name);
+                crumbs.push((name.to_string_lossy().into_owned(), acc.clone()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                acc.pop();
+            }
+        }
+    }
+    crumbs
+}
+
+/// 名称列表摘要（删除确认对话框用）。
+fn summarize_names(names: &[String]) -> String {
+    if names.len() <= 3 {
+        names.join("、")
+    } else {
+        format!("{}、{} 等 {} 项", names[0], names[1], names.len())
     }
 }
 
@@ -1156,6 +1465,11 @@ impl Render for FileBrowser {
         let accent = cx.theme().accent;
         let danger = cx.theme().danger;
         let radius = cx.theme().radius;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let muted_bg = cx.theme().muted;
+        let overlay_bg = cx.theme().overlay;
+        let dir_icon_color = gpui::hsla(0.58, 0.65, 0.55, 1.0);
+        let warn_bg = gpui::hsla(0.09, 0.85, 0.5, 0.15);
 
         let device_entries = self.visible_device_entries(cx);
         let local_entries = self.visible_local_entries(cx);
@@ -1171,30 +1485,40 @@ impl Render for FileBrowser {
         }
 
         let weak = cx.weak_entity();
+        let device_path = self.device_path.clone();
+        let local_path_text = self.local_path.display().to_string();
+        let local_path_for_crumb = self.local_path.clone();
+        let loading = self.device_loading;
+        let device_error = self.device_error.clone();
+        let local_error = self.local_error.clone();
+        let device_rows = device_entries.clone();
+        let local_rows = local_entries.clone();
+        let local_roots = self.local_roots.clone();
+        let device_base_path = device_path.clone();
+        let no_serial = self.serial.is_none();
+        let show_hidden = self.show_hidden;
+        let sort_label = self.sort_field.label();
 
-        // ---- 设备面板 ----
+        // ---------- 设备面板 ----------
         let device_pane = {
-            let weak_nav = weak.clone();
+            let weak_up = weak.clone();
             let weak_refresh = weak.clone();
+            let weak_crumb = weak.clone();
             let weak_shortcut = weak.clone();
             let weak_actions = weak.clone();
-            let weak_drop = weak.clone();
-            let device_path = self.device_path.clone();
-            let loading = self.device_loading;
-            let error = self.device_error.clone();
-
-            // 行渲染闭包：按值捕获数据（渲染期不回读实体，KI-011 纪律）
-            let row_entries = device_entries.clone();
-            let row_selected = self.device_selected.clone();
             let weak_rows = weak.clone();
+            let weak_drop_ext = weak.clone();
+            let weak_drop_local = weak.clone();
+            // 选中集快照：list 闭包在 paint 阶段回调，禁止反向读实体（KI-011），
+            // 故在 render 主体（可变借用内）先克隆选中集供行渲染判断。
+            let device_selected = self.device_selected.clone();
+
             let device_list = list(self.device_list.clone(), move |ix, _window, _cx| {
-                let Some(entry) = row_entries.get(ix) else {
+                let Some(entry) = device_rows.get(ix) else {
                     return div().into_any_element();
                 };
                 let name = entry.name.clone();
-                let selected = row_selected.contains(&name);
-                let weak_row = weak_rows.clone();
-                let click_name = name.clone();
+                let selected = device_selected.contains(&name);
                 let is_dir = entry.kind == FileKind::Dir;
                 let size_text = if is_dir {
                     String::new()
@@ -1202,11 +1526,12 @@ impl Render for FileBrowser {
                     human_size(entry.size)
                 };
                 let modified = entry.modified.clone();
-                let icon_color = if is_dir {
-                    gpui::hsla(0.58, 0.65, 0.55, 1.0)
-                } else {
-                    muted_fg
-                };
+                let icon_color = if is_dir { dir_icon_color } else { muted_fg };
+
+                let click_weak = weak_rows.clone();
+                let click_name = name.clone();
+                let drag_remote = device_path_join(&device_base_path, &name);
+                let drag_is_dir = is_dir;
 
                 h_flex()
                     .id(SharedString::from(format!("dev-row-{name}")))
@@ -1217,14 +1542,22 @@ impl Render for FileBrowser {
                     .items_center()
                     .cursor_pointer()
                     .when(selected, |this| this.bg(accent))
-                    .on_click(move |event, _window, cx| {
-                        let _ = weak_row.update(cx, |browser, cx| {
-                            browser.device_click(click_name.clone(), event, cx)
+                    .on_click(move |event, window, cx| {
+                        let _ = click_weak.update(cx, |browser, cx| {
+                            browser.device_click(click_name.clone(), event, window, cx)
                         });
                     })
+                    // 拖拽设备条目 → 可拖到本地栏下载（预览实体直接克隆负载）
+                    .on_drag(
+                        DeviceDragPayload {
+                            remote_paths: vec![drag_remote],
+                            is_dirs: vec![drag_is_dir],
+                        },
+                        move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                    )
                     .child(Icon::new(kind_icon(entry.kind)).xsmall().text_color(icon_color))
                     .child(
-                        Label::new(name.clone())
+                        Label::new(name)
                             .text_sm()
                             .flex_1()
                             .min_w_0()
@@ -1250,7 +1583,31 @@ impl Render for FileBrowser {
                 .rounded_lg()
                 .overflow_hidden()
                 .bg(theme_bg)
-                // 面板头：路径 + 导航
+                // 面板标题
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(Icon::new(IconName::Smartphone).xsmall().text_color(muted_fg))
+                        .child(
+                            Label::new("Android 设备")
+                                .text_sm()
+                                .font_semibold()
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            Label::new(format!("{} 项", device_entries.len()))
+                                .text_xs()
+                                .text_color(muted_fg),
+                        ),
+                )
+                // 导航行：返回上级 + 刷新 + 快捷路径下拉
                 .child(
                     h_flex()
                         .w_full()
@@ -1258,25 +1615,15 @@ impl Render for FileBrowser {
                         .py_1()
                         .gap_1()
                         .items_center()
-                        .border_b_1()
-                        .border_color(border)
                         .child(
                             Button::new("device-up")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::ArrowLeft)
                                 .tooltip("返回上级")
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_nav.update(cx, |b, cx| b.device_up(cx));
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_up.update(cx, |b, cx| b.device_up(window, cx));
                                 }),
-                        )
-                        .child(
-                            Label::new(device_path)
-                                .text_sm()
-                                .font_medium()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
                         )
                         .child(
                             Button::new("device-refresh")
@@ -1288,9 +1635,83 @@ impl Render for FileBrowser {
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_refresh.update(cx, |b, cx| b.reload_device(cx));
                                 }),
+                        )
+                        .child(
+                            Button::new("device-shortcuts")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Star)
+                                .label("快捷路径")
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                    let mut menu = menu.min_w(px(280.));
+                                    for path in DEVICE_SHORTCUTS.iter() {
+                                        let weak = weak_shortcut.clone();
+                                        let path_owned = path.to_string();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(path_owned.clone()).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = weak.update(cx, |b, cx| {
+                                                        b.device_goto(&path_owned, window, cx)
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
                         ),
                 )
-                // 快捷路径
+                // 面包屑（Android Studio 风格，每段可点）
+                // KI-014：overflow_x_scrollbar 的 Scrollable 包装根节点是 size_full，
+                // 在 v_flex 中会索要 100% 面板高度并把文件列表挤没，必须显式限定行高。
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .py_0p5()
+                        .gap_0p5()
+                        .items_center()
+                        .overflow_x_scrollbar()
+                        .children(
+                            device_path_breadcrumbs(&device_path)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, (label, full_path))| {
+                                    let weak = weak_crumb.clone();
+                                    let full_path = full_path.clone();
+                                    let is_last =
+                                        ix == device_path_breadcrumbs(&device_path).len() - 1;
+                                    let crumb_label = if label.is_empty() { "/" } else { &label };
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "crumb-{ix}-{full_path}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(crumb_label.to_string())
+                                            .when(is_last, |this| this.font_semibold())
+                                            .on_click(move |_, window, cx| {
+                                                let _ = weak.update(cx, |b, cx| {
+                                                    b.device_goto(&full_path, window, cx)
+                                                });
+                                            }),
+                                        )
+                                        .when(!is_last, |this| {
+                                            this.child(
+                                                Icon::new(IconName::ChevronRight)
+                                                    .xsmall()
+                                                    .text_color(muted_fg),
+                                            )
+                                        })
+                                }),
+                        ),
+                )
+                // 路径输入框（自由跳转）+ 搜索
                 .child(
                     h_flex()
                         .w_full()
@@ -1298,25 +1719,28 @@ impl Render for FileBrowser {
                         .py_1()
                         .gap_1()
                         .items_center()
-                        .children(DEVICE_SHORTCUTS.iter().map(|path| {
-                            let weak = weak_shortcut.clone();
-                            let path = path.to_string();
-                            Button::new(SharedString::from(format!("shortcut-{path}")))
-                                .ghost()
-                                .xsmall()
-                                .label(path.clone())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |b, cx| b.device_goto(&path, cx));
-                                })
-                        })),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Input::new(&self.device_path_input)
+                                        .xsmall()
+                                        .cleanable(true),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .child(Input::new(&self.device_filter).xsmall().cleanable(true)),
+                        ),
                 )
-                // 操作按钮行：次要操作为纯图标（避免长文字挤压主按钮），主按钮禁止压缩
+                // 操作按钮行
                 .child({
                     let w1 = weak_actions.clone();
                     let w2 = weak_actions.clone();
                     let w3 = weak_actions.clone();
-                    let w4 = weak_actions.clone();
-                    let w5 = weak_actions;
+                    let w4 = weak_actions;
                     h_flex()
                         .w_full()
                         .px_2()
@@ -1375,21 +1799,13 @@ impl Render for FileBrowser {
                         )
                         .child(div().flex_1())
                         .child(
-                            Button::new("download-selected")
-                                .small()
-                                .outline()
-                                .flex_shrink_0()
-                                .icon(IconName::ArrowDownToLine)
-                                .tooltip("下载选中文件到左侧当前目录")
-                                .on_click(move |_, window, cx| {
-                                    let _ = w5.update(cx, |b, cx| {
-                                        b.download_selected(window, cx)
-                                    });
-                                }),
+                            Label::new("← 可拖入本地文件/文件夹上传")
+                                .text_xs()
+                                .text_color(muted_fg),
                         )
                 })
                 // 错误提示
-                .when_some(error, |this, err| {
+                .when_some(device_error, |this, err| {
                     this.child(
                         h_flex()
                             .w_full()
@@ -1397,7 +1813,13 @@ impl Render for FileBrowser {
                             .py_1()
                             .gap_1()
                             .items_start()
-                            .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger).mt(px(2.)))
+                            .bg(warn_bg)
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .xsmall()
+                                    .text_color(danger)
+                                    .mt(px(2.)),
+                            )
                             .child(
                                 Label::new(err.to_string())
                                     .text_xs()
@@ -1407,9 +1829,28 @@ impl Render for FileBrowser {
                             ),
                     )
                 })
-                // 文件列表（虚拟滚动）
-                .child(div().flex_1().min_h_0().w_full().child(device_list))
-                // 拖放上传目标提示 + 状态栏
+                // 文件列表（虚拟滚动）；带 id 以注册 hitbox 接收拖放
+                .child(
+                    div()
+                        .id("device-file-list-area")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(device_list)
+                        // 外部文件拖入 → 上传
+                        .on_drop(move |paths: &ExternalPaths, window, cx| {
+                            let _ = weak_drop_ext.update(cx, |b, cx| {
+                                b.drop_upload_external(paths, window, cx)
+                            });
+                        })
+                        // 本地行拖入 → 上传
+                        .on_drop(move |payload: &LocalDragPayload, window, cx| {
+                            let _ = weak_drop_local.update(cx, |b, cx| {
+                                b.drop_upload_local(payload, window, cx)
+                            });
+                        }),
+                )
+                // 状态栏
                 .child(
                     h_flex()
                         .w_full()
@@ -1420,48 +1861,38 @@ impl Render for FileBrowser {
                         .border_t_1()
                         .border_color(border)
                         .child(
-                            Label::new(format!(
-                                "{} 项{}",
-                                device_entries.len(),
-                                if loading { " · 加载中…" } else { "" }
-                            ))
+                            Label::new(if loading {
+                                "加载中…".to_string()
+                            } else {
+                                device_path
+                            })
                             .text_xs()
-                            .text_color(muted_fg),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Label::new("可将本地文件拖入此面板上传")
-                                .text_xs()
-                                .text_color(muted_fg),
+                            .text_color(muted_fg)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
                         ),
                 )
-                // 拖放上传
-                .on_drop({
-                    let weak = weak_drop;
-                    move |paths: &ExternalPaths, window: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |b, cx| b.drop_upload(paths, window, cx));
-                    }
-                })
         };
 
-        // ---- 本地面板 ----
+        // ---------- 本地面板 ----------
         let local_pane = {
-            let weak_nav = weak.clone();
+            let weak_up = weak.clone();
             let weak_refresh = weak.clone();
+            let weak_crumb = weak.clone();
+            let weak_roots = weak.clone();
             let weak_actions = weak.clone();
             let weak_rows = weak.clone();
-            let local_path_text = self.local_path.display().to_string();
+            let weak_drop_device = weak.clone();
+            // 选中集快照（同设备面板理由，KI-011）
+            let local_selected = self.local_selected.clone();
 
-            let row_entries = local_entries.clone();
-            let row_selected = self.local_selected.clone();
             let local_list = list(self.local_list.clone(), move |ix, _window, _cx| {
-                let Some(entry) = row_entries.get(ix) else {
+                let Some(entry) = local_rows.get(ix) else {
                     return div().into_any_element();
                 };
                 let name = entry.name.clone();
-                let selected = row_selected.contains(&name);
-                let weak_row = weak_rows.clone();
-                let click_name = name.clone();
+                let selected = local_selected.contains(&name);
                 let is_dir = entry.kind == FileKind::Dir;
                 let size_text = if is_dir {
                     String::new()
@@ -1469,11 +1900,11 @@ impl Render for FileBrowser {
                     human_size(entry.size)
                 };
                 let modified = format_unix_time(entry.modified_unix);
-                let icon_color = if is_dir {
-                    gpui::hsla(0.58, 0.65, 0.55, 1.0)
-                } else {
-                    muted_fg
-                };
+                let icon_color = if is_dir { dir_icon_color } else { muted_fg };
+
+                let click_weak = weak_rows.clone();
+                let click_name = name.clone();
+                let drag_path = entry.path.clone();
 
                 h_flex()
                     .id(SharedString::from(format!("loc-row-{name}")))
@@ -1484,14 +1915,21 @@ impl Render for FileBrowser {
                     .items_center()
                     .cursor_pointer()
                     .when(selected, |this| this.bg(accent))
-                    .on_click(move |event, _window, cx| {
-                        let _ = weak_row.update(cx, |browser, cx| {
-                            browser.local_click(click_name.clone(), event, cx)
+                    .on_click(move |event, window, cx| {
+                        let _ = click_weak.update(cx, |browser, cx| {
+                            browser.local_click(click_name.clone(), event, window, cx)
                         });
                     })
+                    // 拖拽本地条目 → 可拖到设备栏上传（预览实体直接克隆负载）
+                    .on_drag(
+                        LocalDragPayload {
+                            local_paths: vec![drag_path],
+                        },
+                        move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                    )
                     .child(Icon::new(kind_icon(entry.kind)).xsmall().text_color(icon_color))
                     .child(
-                        Label::new(name.clone())
+                        Label::new(name)
                             .text_sm()
                             .flex_1()
                             .min_w_0()
@@ -1522,27 +1960,40 @@ impl Render for FileBrowser {
                         .w_full()
                         .px_2()
                         .py_1()
-                        .gap_1()
+                        .gap_2()
                         .items_center()
                         .border_b_1()
                         .border_color(border)
+                        .child(Icon::new(IconName::HardDrive).xsmall().text_color(muted_fg))
+                        .child(
+                            Label::new("电脑")
+                                .text_sm()
+                                .font_semibold()
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            Label::new(format!("{} 项", local_entries.len()))
+                                .text_xs()
+                                .text_color(muted_fg),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
                         .child(
                             Button::new("local-up")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::ArrowLeft)
                                 .tooltip("返回上级")
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_nav.update(cx, |b, cx| b.local_up(cx));
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_up.update(cx, |b, cx| b.local_up(window, cx));
                                 }),
-                        )
-                        .child(
-                            Label::new(local_path_text)
-                                .text_sm()
-                                .font_medium()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
                         )
                         .child(
                             Button::new("local-refresh")
@@ -1556,13 +2007,103 @@ impl Render for FileBrowser {
                                         cx.notify();
                                     });
                                 }),
+                        )
+                        .child(
+                            Button::new("local-roots")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .label("常用位置")
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                    let mut menu = menu.min_w(px(300.)).max_h(px(400.)).scrollable(true);
+                                    for (label, path) in local_roots.iter() {
+                                        let weak = weak_roots.clone();
+                                        let path = path.clone();
+                                        let label = label.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = weak.update(cx, |b, cx| {
+                                                        b.local_goto_path(path.clone(), window, cx)
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                )
+                // 面包屑（KI-014：必须限定行高，否则 Scrollable 包装会撑满面板）
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .py_0p5()
+                        .gap_0p5()
+                        .items_center()
+                        .overflow_x_scrollbar()
+                        .children({
+                            let crumbs = local_breadcrumbs(&local_path_for_crumb);
+                            let last_ix = crumbs.len().saturating_sub(1);
+                            crumbs.into_iter().enumerate().map(move |(ix, (label, path))| {
+                                let weak = weak_crumb.clone();
+                                let is_last = ix == last_ix;
+                                h_flex()
+                                    .gap_0p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "loc-crumb-{ix}-{}",
+                                            path.display()
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(label)
+                                        .when(is_last, |this| this.font_semibold())
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak.update(cx, |b, cx| {
+                                                b.local_goto_path(path.clone(), window, cx)
+                                            });
+                                        }),
+                                    )
+                                    .when(!is_last, |this| {
+                                        this.child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .xsmall()
+                                                .text_color(muted_fg),
+                                        )
+                                    })
+                            })
+                        }),
+                )
+                // 路径输入框 + 搜索
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.local_path_input).xsmall().cleanable(true)),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .child(Input::new(&self.local_filter).xsmall().cleanable(true)),
                         ),
                 )
                 .child({
                     let w1 = weak_actions.clone();
                     let w2 = weak_actions.clone();
                     let w3 = weak_actions.clone();
-                    let w5 = weak_actions;
+                    let w4 = weak_actions;
                     h_flex()
                         .w_full()
                         .px_2()
@@ -1609,31 +2150,55 @@ impl Render for FileBrowser {
                         )
                         .child(div().flex_1())
                         .child(
+                            Label::new("拖到右侧可上传 →")
+                                .text_xs()
+                                .text_color(muted_fg),
+                        )
+                        .child(
                             Button::new("upload-selected")
                                 .small()
                                 .outline()
                                 .flex_shrink_0()
                                 .icon(IconName::ArrowUpFromLine)
-                                .tooltip("上传选中文件到右侧当前目录")
+                                .tooltip("上传选中文件/文件夹到右侧当前目录")
                                 .on_click(move |_, window, cx| {
-                                    let _ = w5.update(cx, |b, cx| {
-                                        b.upload_selected(window, cx)
-                                    });
+                                    let _ = w4.update(cx, |b, cx| b.upload_selected(window, cx));
                                 }),
                         )
                 })
-                .when_some(self.local_error.clone(), |this, err| {
+                .when_some(local_error, |this, err| {
                     this.child(
                         h_flex()
                             .w_full()
                             .px_2()
                             .py_1()
                             .gap_1()
+                            .items_start()
+                            .bg(warn_bg)
                             .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
-                            .child(Label::new(err.to_string()).text_xs().text_color(danger)),
+                            .child(
+                                Label::new(err.to_string())
+                                    .text_xs()
+                                    .text_color(danger)
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
                     )
                 })
-                .child(div().flex_1().min_h_0().w_full().child(local_list))
+                // 文件列表（虚拟滚动）；带 id 以接收设备条目拖放（下载）
+                .child(
+                    div()
+                        .id("local-file-list-area")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(local_list)
+                        .on_drop(move |payload: &DeviceDragPayload, window, cx| {
+                            let _ = weak_drop_device.update(cx, |b, cx| {
+                                b.drop_download_device(payload, window, cx)
+                            });
+                        }),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -1643,39 +2208,50 @@ impl Render for FileBrowser {
                         .border_t_1()
                         .border_color(border)
                         .child(
-                            Label::new(format!("{} 项", local_entries.len()))
+                            Label::new(local_path_text)
                                 .text_xs()
-                                .text_color(muted_fg),
+                                .text_color(muted_fg)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
                         ),
                 )
         };
 
-        // ---- 顶部公共工具条：搜索 / 隐藏文件 / 排序 ----
+        // ---------- 顶部工具条 ----------
         let top_bar = {
             let weak_hidden = weak.clone();
             let weak_sort = weak.clone();
+            let weak_download = weak.clone();
             h_flex()
                 .w_full()
                 .gap_2()
                 .items_center()
                 .child(Label::new("文件管理").text_xl().font_semibold())
+                .child(
+                    Button::new("download-selected")
+                        .small()
+                        .outline()
+                        .icon(IconName::ArrowDownToLine)
+                        .label("下载到本地")
+                        .tooltip("下载右侧选中文件/文件夹到左侧当前目录")
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_download.update(cx, |b, cx| {
+                                b.download_selected(window, cx)
+                            });
+                        }),
+                )
                 .child(div().flex_1())
-                .child(div().w(px(180.)).child(Input::new(&self.local_filter).cleanable(true).small()))
-                .child(div().w(px(180.)).child(Input::new(&self.device_filter).cleanable(true).small()))
                 .child(
                     Button::new("toggle-hidden")
                         .small()
                         .ghost()
-                        .icon(if self.show_hidden {
+                        .icon(if show_hidden {
                             IconName::Eye
                         } else {
                             IconName::EyeOff
                         })
-                        .label(if self.show_hidden {
-                            "隐藏点文件"
-                        } else {
-                            "显示点文件"
-                        })
+                        .label(if show_hidden { "隐藏点文件" } else { "显示点文件" })
                         .on_click(move |_, _, cx| {
                             let _ = weak_hidden.update(cx, |b, cx| b.toggle_hidden(cx));
                         }),
@@ -1685,16 +2261,14 @@ impl Render for FileBrowser {
                         .small()
                         .ghost()
                         .icon(IconName::SortAscending)
-                        .label(format!("排序：{}", self.sort_field.label()))
+                        .label(format!("排序：{sort_label}"))
                         .on_click(move |_, _, cx| {
                             let _ = weak_sort.update(cx, |b, cx| b.cycle_sort(cx));
                         }),
                 )
         };
 
-        let no_serial = self.serial.is_none();
-
-        // ---- 预览浮层 ----
+        // ---------- 预览浮层 ----------
         let preview_overlay = match &self.preview {
             Preview::None => None,
             Preview::Loading(name) => Some(
@@ -1717,14 +2291,21 @@ impl Render for FileBrowser {
                                 .w_full()
                                 .items_center()
                                 .gap_2()
-                                .child(Label::new(name.clone()).font_semibold().flex_1().min_w_0().truncate())
+                                .child(
+                                    Label::new(name.clone())
+                                        .font_semibold()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
                                 .child(
                                     Button::new("close-preview")
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
-                                            let _ = weak_close.update(cx, |b, cx| b.close_preview(cx));
+                                            let _ =
+                                                weak_close.update(cx, |b, cx| b.close_preview(cx));
                                         }),
                                 ),
                         )
@@ -1735,14 +2316,9 @@ impl Render for FileBrowser {
                                 .w_full()
                                 .p_3()
                                 .rounded_md()
-                                .bg(cx.theme().muted)
+                                .bg(muted_bg)
                                 .overflow_y_scrollbar()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .child(content.clone()),
-                                ),
+                                .child(div().text_xs().font_family(mono_font).child(content.clone())),
                         )
                         .into_any_element(),
                 )
@@ -1758,22 +2334,25 @@ impl Render for FileBrowser {
                                 .w_full()
                                 .items_center()
                                 .gap_2()
-                                .child(Label::new(name.clone()).font_semibold().flex_1().min_w_0().truncate())
+                                .child(
+                                    Label::new(name.clone())
+                                        .font_semibold()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
                                 .child(
                                     Button::new("close-preview-img")
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
-                                            let _ = weak_close.update(cx, |b, cx| b.close_preview(cx));
+                                            let _ =
+                                                weak_close.update(cx, |b, cx| b.close_preview(cx));
                                         }),
                                 ),
                         )
-                        .child(
-                            img(image.clone())
-                                .max_w(px(680.))
-                                .max_h(px(520.)),
-                        )
+                        .child(img(image.clone()).max_w(px(680.)).max_h(px(520.)))
                         .into_any_element(),
                 )
             }
@@ -1794,7 +2373,8 @@ impl Render for FileBrowser {
                                         .xsmall()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
-                                            let _ = weak_close.update(cx, |b, cx| b.close_preview(cx));
+                                            let _ =
+                                                weak_close.update(cx, |b, cx| b.close_preview(cx));
                                         }),
                                 ),
                         )
@@ -1818,11 +2398,13 @@ impl Render for FileBrowser {
                         .gap_2()
                         .items_center()
                         .rounded_md()
-                        .bg(gpui::hsla(0.09, 0.85, 0.5, 0.15))
+                        .bg(warn_bg)
                         .child(Icon::new(IconName::TriangleAlert).small())
                         .child(
-                            Label::new("当前没有在线设备：设备侧功能不可用，请先在「设备管理」连接设备。")
-                                .text_sm(),
+                            Label::new(
+                                "当前没有在线设备：设备侧功能不可用。可在顶部工具栏切换设备，或在「设备管理」连接设备。",
+                            )
+                            .text_sm(),
                         ),
                 )
             })
@@ -1839,39 +2421,32 @@ impl Render for FileBrowser {
 
         // 预览浮层：绝对定位覆盖整页
         match preview_overlay {
-            Some(overlay) => {
-                let backdrop = cx.theme().overlay;
-                div()
-                    .size_full()
-                    .relative()
-                    .child(page)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(backdrop)
-                            .rounded(radius)
-                            .child(
-                                v_flex()
-                                    .p_4()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(theme_bg)
-                                    .child(overlay),
-                            ),
-                    )
-            }
+            Some(overlay) => div()
+                .size_full()
+                .relative()
+                .child(page)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(overlay_bg)
+                        .rounded(radius)
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(border)
+                                .bg(theme_bg)
+                                .child(overlay),
+                        ),
+                ),
             None => div().size_full().child(page),
         }
     }
 }
-
-// Input::small 需要 Sizable：Input 实现了 Sizable（component 内部用法确认）
-// Progress 未在本文件使用（任务进度在底部面板渲染）
-const _: Option<fn()> = None;
