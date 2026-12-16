@@ -18,34 +18,145 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext as _, ClipboardItem, Context, Entity, FollowMode, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Subscription, Styled as _, Window, div, list, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, FollowMode, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Subscription, Styled as _, Task, WeakEntity, Window, div,
+    list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::list::{
+    ListDelegate, ListItem, ListState as PopupListState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::config::LogcatViewConfig;
 use crate::domain::file::format_unix_time;
-use crate::domain::log::{stack_block_range, LogEntry, LogLevel};
+use crate::domain::log::{format_log_timestamp, stack_block_range, LogEntry, LogLevel, LogcatTimeFormat};
 use crate::domain::log_filter::{LogFilter, MinLevel};
 use crate::services::logcat_service::{LogcatEvent, LogcatService};
+use crate::ui::root::Root;
 
 /// 行高（虚拟列表统一行高；等宽字体 12px 单行）。
 const ROW_HEIGHT: f32 = 22.0;
+
+/// 可切换显示的日志列（时间列始终显示，格式可调）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnToggle {
+    Pid,
+    Tid,
+    Level,
+    Tag,
+}
+
+/// 进程名补全 delegate：数据源为设备包名列表（LogcatService::load_packages），
+/// 挂在进程名输入框的 list 弹窗上（Input::list，HTML `<input list>` 等价物）。
+/// 参照 gpui-component 官方 list_popup 测试示例实现。
+struct PackageDelegate {
+    /// 补全目标输入框（confirm 时写入选中包名）
+    input: Entity<InputState>,
+    /// 全量包名（PackagesUpdated 时整体替换）
+    all: Vec<String>,
+    /// 当前查询命中的包名
+    items: Vec<String>,
+    /// 弹窗中高亮的行
+    selected: Option<IndexPath>,
+}
+
+impl PackageDelegate {
+    fn new(input: Entity<InputState>) -> Self {
+        Self {
+            input,
+            all: Vec::new(),
+            items: Vec::new(),
+            selected: None,
+        }
+    }
+}
+
+impl ListDelegate for PackageDelegate {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _window: &mut Window,
+        _cx: &mut Context<PopupListState<Self>>,
+    ) -> Task<()> {
+        // 空查询展示全部；非空按子串过滤（不区分大小写）
+        let q = query.trim().to_lowercase();
+        self.items = if q.is_empty() {
+            self.all.clone()
+        } else {
+            self.all
+                .iter()
+                .filter(|p| p.to_lowercase().contains(&q))
+                .cloned()
+                .collect()
+        };
+        Task::ready(())
+    }
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.items.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<PopupListState<Self>>,
+    ) -> Option<ListItem> {
+        let item = self.items.get(ix.row)?;
+        Some(
+            ListItem::new(ix.row)
+                .selected(self.selected == Some(ix))
+                .child(item.clone()),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<PopupListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<PopupListState<Self>>,
+    ) {
+        let Some(item) = self
+            .selected
+            .and_then(|ix| self.items.get(ix.row))
+            .cloned()
+        else {
+            return;
+        };
+        // 选中的包名写入进程名输入框（保留 undo 历史，官方示例同款做法）
+        self.input
+            .update(cx, |input, cx| input.replace_all(item, window, cx));
+    }
+}
 
 /// 页面实体：Logcat 日志查看器。
 pub struct LogcatView {
     /// 日志会话服务（Root 长驻持有，本页面是唯一订阅者）
     service: Entity<LogcatService>,
+    /// Root 弱引用（列设置变更时持久化到配置；仅事件回调中 update，KI-011）
+    root: WeakEntity<Root>,
     /// 虚拟列表状态
     list: ListState,
     /// 可见行快照（与 list 状态同步；Arc 共享，克隆成本低）
@@ -58,12 +169,16 @@ pub struct LogcatView {
     min_level: MinLevel,
     /// 是否启用正则过滤
     use_regex: bool,
+    /// 列显示设置（时间格式/PID/TID/级别/Tag 开关；持久化到配置）
+    cols: LogcatViewConfig,
     /// 过滤输入框（PID / 进程名 / Tag / 关键词 / 正则）
     pid_input: Entity<InputState>,
     process_input: Entity<InputState>,
     tag_input: Entity<InputState>,
     keyword_input: Entity<InputState>,
     regex_input: Entity<InputState>,
+    /// 进程名输入框的包名补全弹窗
+    package_list: Entity<PopupListState<PackageDelegate>>,
     /// 过滤输入错误提示（如 PID 非法、正则无效）
     filter_error: Option<SharedString>,
     /// 导出结果状态（状态栏显示）
@@ -73,18 +188,27 @@ pub struct LogcatView {
 
 impl LogcatView {
     /// 创建页面并立即启动日志会话（Root 在 set_module 事件上下文调用）。
+    /// cols 为持久化的列显示设置；root 弱引用仅用于事件回调中写回配置（KI-011）。
     pub fn new(
         service: Entity<LogcatService>,
+        root: WeakEntity<Root>,
         serial: Option<String>,
+        cols: LogcatViewConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         tracing::info!("Logcat 页面创建：目标设备={serial:?}");
         let pid_input = cx.new(|cx| InputState::new(window, cx).placeholder("PID"));
-        let process_input = cx.new(|cx| InputState::new(window, cx).placeholder("进程名，回车解析"));
+        let process_input = cx.new(|cx| InputState::new(window, cx).placeholder("包名/进程名"));
         let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tag"));
         let keyword_input = cx.new(|cx| InputState::new(window, cx).placeholder("关键词"));
         let regex_input = cx.new(|cx| InputState::new(window, cx).placeholder("正则表达式"));
+
+        // 进程名输入框的包名补全弹窗（Input::list：输入即过滤，回车/点击选中写回）
+        let package_list = {
+            let input = process_input.clone();
+            cx.new(|cx| PopupListState::new(PackageDelegate::new(input), window, cx))
+        };
 
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         // 默认跟随尾部：新日志到达自动滚到底；用户上滚自动暂停（gpui 内建）
@@ -92,17 +216,20 @@ impl LogcatView {
 
         let mut view = Self {
             service: service.clone(),
+            root,
             list,
             rows: VecDeque::new(),
             selected: None,
             follow_tail: true,
             min_level: MinLevel::Verbose,
             use_regex: false,
+            cols,
             pid_input: pid_input.clone(),
             process_input: process_input.clone(),
             tag_input: tag_input.clone(),
             keyword_input: keyword_input.clone(),
             regex_input: regex_input.clone(),
+            package_list,
             filter_error: None,
             export_status: None,
             _subs: Vec::new(),
@@ -125,23 +252,33 @@ impl LogcatView {
             ));
         }
 
-        // 进入页面即启动会话（页面激活才采集，约束 3.4-9）
+        // 进入页面即启动会话 + 拉取包名补全数据（页面激活才采集，约束 3.4-9）
         view.activate(serial, cx);
         view
     }
 
     /// 启动/恢复日志会话（进入页面时调用；幂等）。
+    /// 同时拉取设备包名列表（进程名补全数据源；服务内按设备缓存）。
     pub fn activate(&mut self, serial: Option<String>, cx: &mut Context<Self>) {
         let service = self.service.clone();
-        service.update(cx, |svc, cx| svc.start(serial, cx));
+        service.update(cx, |svc, cx| {
+            svc.start(serial, cx);
+            svc.load_packages(cx);
+        });
         cx.notify();
     }
 
     /// 全局设备切换跟随（Root 的 observe/select_device 回调调用，非渲染期）。
-    /// 运行中会杀旧进程、清缓存、按新设备重启（会话隔离，约束 3.2-7）。
+    /// 运行中会杀旧进程、清缓存、按新设备重启（会话隔离，约束 3.2-7）；
+    /// 包名补全数据源随设备失效重拉。
     pub fn sync_serial(&mut self, serial: Option<String>, cx: &mut Context<Self>) {
         let service = self.service.clone();
-        service.update(cx, |svc, cx| svc.set_serial(serial, cx));
+        service.update(cx, |svc, cx| {
+            svc.set_serial(serial, cx);
+            if svc.is_running() {
+                svc.load_packages(cx);
+            }
+        });
         self.sync_rows_full(cx);
     }
 
@@ -188,6 +325,14 @@ impl LogcatView {
             }
             LogcatEvent::StatusChanged => {
                 cx.notify();
+            }
+            LogcatEvent::PackagesUpdated => {
+                // 包名补全数据到达：整体替换 delegate 的数据源
+                let packages: Vec<String> = service.read(cx).packages().to_vec();
+                self.package_list.update(cx, |list, cx| {
+                    list.delegate_mut().all = packages;
+                    cx.notify();
+                });
             }
         }
     }
@@ -331,6 +476,37 @@ impl LogcatView {
             Notification::info(format!("已复制完整堆栈（{} 行）", end - start)),
             cx,
         );
+    }
+
+    // ---- 列显示设置（第四阶段返工：时间格式自定义 + PID/TID/级别/Tag 列开关） ----
+
+    /// 修改列设置并持久化到配置（事件回调中经 WeakEntity 写回 Root，KI-011）。
+    fn save_cols(&self, cx: &mut Context<Self>) {
+        let cols = self.cols.clone();
+        let root = self.root.clone();
+        // WeakEntity::update 只出现在事件回调/异步任务中（AGENTS.md 第 4 节渲染纪律）
+        let _ = root.update(cx, |root, cx| {
+            root.save_logcat_view_config(cols, cx);
+        });
+    }
+
+    /// 设置时间显示格式。
+    fn set_time_format(&mut self, fmt: LogcatTimeFormat, cx: &mut Context<Self>) {
+        self.cols.time_format = fmt;
+        self.save_cols(cx);
+        cx.notify();
+    }
+
+    /// 切换某一列的显示开关。
+    fn toggle_column(&mut self, column: ColumnToggle, cx: &mut Context<Self>) {
+        match column {
+            ColumnToggle::Pid => self.cols.show_pid = !self.cols.show_pid,
+            ColumnToggle::Tid => self.cols.show_tid = !self.cols.show_tid,
+            ColumnToggle::Level => self.cols.show_level = !self.cols.show_level,
+            ColumnToggle::Tag => self.cols.show_tag = !self.cols.show_tag,
+        }
+        self.save_cols(cx);
+        cx.notify();
     }
 
     /// 导出当前可见日志为 TXT（系统保存对话框选择路径；内容与显示一致——
@@ -549,6 +725,9 @@ impl Render for LogcatView {
         let rows = self.rows.clone();
         let selected = self.selected;
         let weak = cx.weak_entity();
+        // 列显示设置快照（行闭包在 paint 阶段回调，不得读实体，KI-011）
+        let cols = self.cols.clone();
+        let time_width = cols.time_format.column_width();
 
         // ---------- 日志行虚拟列表 ----------
         let weak_rows = weak.clone();
@@ -576,11 +755,27 @@ impl Render for LogcatView {
                     let _ = click_weak.update(cx, |view, cx| view.row_click(ix, cx));
                 });
 
+            // 各列宽度（续行缩进 = 已显示列宽度之和 + 列间 gap_1(4px)，
+            // 使续行消息与表头行消息列左缘对齐；spacer 与消息间还有一个 gap 两侧抵消）
+            let mut indent = time_width;
+            if cols.show_pid {
+                indent += 4.0 + 48.0;
+            }
+            if cols.show_tid {
+                indent += 4.0 + 48.0;
+            }
+            if cols.show_level {
+                indent += 4.0 + 14.0;
+            }
+            if cols.show_tag {
+                indent += 4.0 + 150.0;
+            }
+
             if entry.is_continuation {
                 // 续行（多行消息/堆栈）：左侧留白对齐消息列；Caused by 用危险色。
                 // 高亮分段在续行上意义不大（堆栈行），直接整行着色。
                 let cont_color = if entry.is_caused_by { danger } else { color };
-                base.child(div().w(px(222.)).flex_none())
+                base.child(div().w(px(indent)).flex_none())
                     .child(
                         Label::new(entry.message.clone())
                             .text_xs()
@@ -605,47 +800,60 @@ impl Render for LogcatView {
                         })
                         .collect();
 
+                // 时间列：宽度随所选格式自适应（返工：原 116px 装不下 18 字符
+                // 完整时间戳导致换行重叠）；truncate 兜底防溢出；格式只影响
+                // 显示截取，不修改原始数据（约束 3.3-4）
+                let time_text = format_log_timestamp(&entry.timestamp, cols.time_format).to_string();
                 base.child(
-                    Label::new(entry.timestamp.clone())
+                    Label::new(time_text)
                         .text_xs()
                         .text_color(muted_fg)
-                        .w(px(116.))
-                        .flex_none(),
-                )
-                .child(
-                    Label::new(entry.pid.to_string())
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .w(px(44.))
+                        .w(px(time_width))
                         .flex_none()
                         .truncate(),
                 )
-                .child(
-                    Label::new(entry.tid.to_string())
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .w(px(44.))
-                        .flex_none()
-                        .truncate(),
-                )
-                .child(
-                    Label::new(entry.level.to_char().to_string())
-                        .text_xs()
-                        .text_color(color)
-                        .w(px(14.))
-                        .flex_none()
-                        .when(matches!(entry.level, LogLevel::Fatal), |l| {
-                            l.font_semibold()
-                        }),
-                )
-                .child(
-                    Label::new(entry.tag.clone())
-                        .text_xs()
-                        .text_color(tag_color)
-                        .w(px(150.))
-                        .flex_none()
-                        .truncate(),
-                )
+                .when(cols.show_pid, |this| {
+                    this.child(
+                        Label::new(entry.pid.to_string())
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w(px(48.))
+                            .flex_none()
+                            .truncate(),
+                    )
+                })
+                .when(cols.show_tid, |this| {
+                    this.child(
+                        Label::new(entry.tid.to_string())
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w(px(48.))
+                            .flex_none()
+                            .truncate(),
+                    )
+                })
+                .when(cols.show_level, |this| {
+                    this.child(
+                        Label::new(entry.level.to_char().to_string())
+                            .text_xs()
+                            .text_color(color)
+                            .w(px(14.))
+                            .flex_none()
+                            .when(matches!(entry.level, LogLevel::Fatal), |l| {
+                                l.font_semibold()
+                            }),
+                    )
+                })
+                .when(cols.show_tag, |this| {
+                    this.child(
+                        Label::new(entry.tag.clone())
+                            .text_xs()
+                            .text_color(tag_color)
+                            .w(px(150.))
+                            .flex_none()
+                            .truncate(),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_1()
@@ -798,6 +1006,58 @@ impl Render for LogcatView {
                 let _ = weak_apply.update(cx, |view, cx| view.apply_filter(cx));
             });
 
+        // 列设置菜单（返工新增：时间格式自定义 + PID/TID/级别/Tag 列开关）
+        let weak_cols = weak.clone();
+        let cols_snapshot = self.cols.clone();
+        let columns_button = Button::new("logcat-columns")
+            .ghost()
+            .xsmall()
+            .icon(IconName::ListFilter)
+            .tooltip("列显示设置：时间格式 / PID / TID / 级别 / Tag")
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let mut menu = menu.min_w(px(240.));
+                // 时间格式子项（单选）
+                let fmts = [
+                    LogcatTimeFormat::Full,
+                    LogcatTimeFormat::TimeOnly,
+                    LogcatTimeFormat::NoMillis,
+                    LogcatTimeFormat::Short,
+                ];
+                for fmt in fmts {
+                    let weak = weak_cols.clone();
+                    let is_current = fmt == cols_snapshot.time_format;
+                    menu = menu.item(
+                        PopupMenuItem::new(format!(
+                            "{}时间：{}",
+                            if is_current { "✓ " } else { "　" },
+                            fmt.label()
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| view.set_time_format(fmt, cx));
+                        }),
+                    );
+                }
+                menu = menu.item(PopupMenuItem::separator());
+                // 列开关（多选）
+                let toggles = [
+                    (ColumnToggle::Pid, "显示 PID 列", cols_snapshot.show_pid),
+                    (ColumnToggle::Tid, "显示 TID 列", cols_snapshot.show_tid),
+                    (ColumnToggle::Level, "显示级别列", cols_snapshot.show_level),
+                    (ColumnToggle::Tag, "显示 Tag 列", cols_snapshot.show_tag),
+                ];
+                for (column, label, checked) in toggles {
+                    let weak = weak_cols.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}{}", if checked { "✓ " } else { "　" }, label))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| view.toggle_column(column, cx));
+                            }),
+                    );
+                }
+                menu
+            });
+
         let toolbar_main = h_flex()
             .w_full()
             .h(px(30.))
@@ -815,6 +1075,7 @@ impl Render for LogcatView {
             .child(copy_button)
             .child(stack_button)
             .child(div().flex_1())
+            .child(columns_button)
             .child({
                 // 运行状态灯
                 let (dot_color, state_text) = if running && !paused {
@@ -841,7 +1102,15 @@ impl Render for LogcatView {
             .border_color(border)
             .child(level_menu)
             .child(div().w(px(70.)).child(Input::new(&self.pid_input).xsmall()))
-            .child(div().w(px(150.)).child(Input::new(&self.process_input).xsmall()))
+            .child(
+                div().w(px(180.)).child(
+                    // 进程名输入框挂包名补全弹窗：输入即过滤设备包名列表，
+                    // 回车/点击选中写回（Input::list，HTML <input list> 等价物）
+                    Input::new(&self.process_input)
+                        .xsmall()
+                        .list(&self.package_list),
+                ),
+            )
             .child(div().w(px(120.)).child(Input::new(&self.tag_input).xsmall()))
             .child(div().w(px(140.)).child(Input::new(&self.keyword_input).xsmall()))
             .child(regex_button)

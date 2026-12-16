@@ -230,6 +230,55 @@ fn parse_threadtime_header(line: &str) -> Option<(String, u32, u32, LogLevel, St
     Some((timestamp, pid, tid, level, tag, message))
 }
 
+/// 时间戳显示格式（列显示设置，UI 持久化到配置）。
+/// threadtime 原文为 "MM-DD HH:MM:SS.mmm"（18 字符，不含年份）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogcatTimeFormat {
+    /// MM-DD HH:MM:SS.mmm（threadtime 原文）
+    #[default]
+    Full,
+    /// HH:MM:SS.mmm（去日期）
+    TimeOnly,
+    /// MM-DD HH:MM:SS（去毫秒）
+    NoMillis,
+    /// HH:MM:SS（最短）
+    Short,
+}
+
+impl LogcatTimeFormat {
+    /// UI 菜单标签。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Full => "MM-DD HH:MM:SS.mmm（完整）",
+            Self::TimeOnly => "HH:MM:SS.mmm（仅时间）",
+            Self::NoMillis => "MM-DD HH:MM:SS（无毫秒）",
+            Self::Short => "HH:MM:SS（最短）",
+        }
+    }
+
+    /// 该格式下时间列的建议宽度（px；12px 等宽字体约 7.3px/字符 + 余量）。
+    pub fn column_width(&self) -> f32 {
+        match self {
+            Self::Full => 136.0,
+            Self::TimeOnly => 94.0,
+            Self::NoMillis => 114.0,
+            Self::Short => 66.0,
+        }
+    }
+}
+
+/// 按显示格式截取时间戳。原文不足对应长度时原样返回（防御异常行，
+/// 不修改 ADB 原始数据语义——约束 3.3-4）。
+pub fn format_log_timestamp(raw: &str, fmt: LogcatTimeFormat) -> &str {
+    match fmt {
+        LogcatTimeFormat::Full => raw,
+        LogcatTimeFormat::TimeOnly => raw.get(6..).unwrap_or(raw),
+        LogcatTimeFormat::NoMillis => raw.get(..14).unwrap_or(raw),
+        LogcatTimeFormat::Short => raw.get(6..14).unwrap_or(raw),
+    }
+}
+
 /// 消息级标志识别（FATAL EXCEPTION / Caused by）。
 fn message_flags(level: LogLevel, message: &str) -> (bool, bool) {
     let fatal_exception =
@@ -289,6 +338,21 @@ impl LogcatParser {
             },
         }
     }
+}
+
+/// 解析 `adb shell pm list packages` 输出为包名列表（按字母排序）。
+/// 输出格式：每行 `package:<包名>`；异常行跳过（不修改原始数据语义）。
+pub fn parse_package_list(output: &str) -> Vec<String> {
+    let mut packages: Vec<String> = output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            line.strip_prefix("package:").map(|p| p.trim().to_string())
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    packages.sort();
+    packages
 }
 
 /// 解析 `adb shell ps -A` 输出，返回指定进程名对应的全部 PID。
@@ -357,6 +421,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 时间格式截取() {
+        let raw = "12-16 10:23:45.678";
+        assert_eq!(format_log_timestamp(raw, LogcatTimeFormat::Full), raw);
+        assert_eq!(
+            format_log_timestamp(raw, LogcatTimeFormat::TimeOnly),
+            "10:23:45.678"
+        );
+        assert_eq!(
+            format_log_timestamp(raw, LogcatTimeFormat::NoMillis),
+            "12-16 10:23:45"
+        );
+        assert_eq!(format_log_timestamp(raw, LogcatTimeFormat::Short), "10:23:45");
+        // 异常短行防御：原样返回不 panic
+        assert_eq!(format_log_timestamp("abc", LogcatTimeFormat::TimeOnly), "abc");
+        assert_eq!(format_log_timestamp("", LogcatTimeFormat::Short), "");
+    }
+
+    #[test]
+    fn 包名列表解析() {
+        let output = "package:com.android.settings\npackage:com.example.app\r\npackage:android\ninvalid line\n";
+        let packages = parse_package_list(output);
+        // 排序 + \r 去除 + 非法行跳过
+        assert_eq!(
+            packages,
+            vec!["android", "com.android.settings", "com.example.app"]
+        );
+        assert!(parse_package_list("").is_empty());
+    }
 
     #[test]
     fn 解析threadtime标准行() {

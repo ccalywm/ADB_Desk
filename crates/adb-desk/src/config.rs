@@ -41,6 +41,35 @@ fn default_logcat_buffer_capacity() -> usize {
     100_000
 }
 
+/// Logcat 视图列显示设置（第四阶段返工：用户可自定义时间格式与各列开关）。
+/// time_format 复用 domain 层的 LogcatTimeFormat（serde snake_case）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogcatViewConfig {
+    /// 时间列显示格式
+    pub time_format: crate::domain::log::LogcatTimeFormat,
+    /// 是否显示 PID 列
+    pub show_pid: bool,
+    /// 是否显示 TID 列
+    pub show_tid: bool,
+    /// 是否显示级别列
+    pub show_level: bool,
+    /// 是否显示 Tag 列
+    pub show_tag: bool,
+}
+
+impl Default for LogcatViewConfig {
+    fn default() -> Self {
+        Self {
+            time_format: crate::domain::log::LogcatTimeFormat::default(),
+            show_pid: true,
+            show_tid: false,
+            show_level: true,
+            show_tag: true,
+        }
+    }
+}
+
 /// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +90,8 @@ pub struct AppConfig {
     /// Logcat 有界缓存容量（条数；溢出丢弃最旧并计数，约束 3.2-5）
     #[serde(default = "default_logcat_buffer_capacity")]
     pub logcat_buffer_capacity: usize,
+    /// Logcat 视图列设置（时间格式/PID/TID/级别/Tag 显示开关）
+    pub logcat_view: LogcatViewConfig,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }
@@ -75,6 +106,7 @@ impl Default for AppConfig {
             adb_path: None,
             selected_device: None,
             logcat_buffer_capacity: default_logcat_buffer_capacity(),
+            logcat_view: LogcatViewConfig::default(),
             devices: HashMap::new(),
         }
     }

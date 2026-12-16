@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gpui::{Context, EventEmitter, SharedString};
 
-use crate::domain::log::{parse_ps_pids, LineFramer, LogEntry, LogcatParser};
+use crate::domain::log::{parse_package_list, parse_ps_pids, LineFramer, LogEntry, LogcatParser};
 use crate::domain::log_filter::LogFilter;
 use crate::infra::process::{ProcessHandle, StreamChunk};
 use crate::services::adb::AdbService;
@@ -54,6 +54,8 @@ pub enum LogcatEvent {
     Rebuilt,
     /// 运行状态变化（启动/停止/暂停/异常退出/统计更新），UI 刷新工具栏与状态栏。
     StatusChanged,
+    /// 设备包名列表已加载/更新（进程名过滤输入补全数据源）。
+    PackagesUpdated,
 }
 
 impl EventEmitter<LogcatEvent> for LogcatService {}
@@ -80,6 +82,10 @@ pub struct LogcatService {
     capacity: usize,
     /// 进程名 → PID 集合的解析结果（`adb shell ps -A` 一次性查询，按名缓存）
     resolved_process: Option<(String, HashSet<u32>)>,
+    /// 设备已安装包名列表（进程名补全数据源；进入页面时一次性拉取，按设备缓存）
+    packages: Vec<String>,
+    /// packages 对应的设备序列号（切设备后失效重拉）
+    packages_serial: Option<String>,
 
     // ---- flush 批量合并状态 ----
     /// 等待 flush 追加到 visible 的条目
@@ -113,6 +119,8 @@ impl LogcatService {
             filter: LogFilter::default(),
             capacity: capacity.clamp(MIN_CAPACITY, MAX_CAPACITY),
             resolved_process: None,
+            packages: Vec::new(),
+            packages_serial: None,
             pending: Vec::new(),
             pending_trim: 0,
             flush_scheduled: false,
@@ -161,6 +169,11 @@ impl LogcatService {
     /// 缓存容量（UI 状态栏显示）。
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// 已加载的设备包名列表（进程名过滤补全数据源；未加载时为空）。
+    pub fn packages(&self) -> &[String] {
+        &self.packages
     }
 
     // ---- 会话控制 ----
@@ -351,6 +364,43 @@ impl LogcatService {
                     Err(err) => {
                         svc.status_message = Some(format!("查询设备进程失败：{err}").into());
                         cx.emit(LogcatEvent::StatusChanged);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 拉取设备已安装包名列表（一次性 `adb shell pm list packages`，非轮询）。
+    /// 进入 Logcat 页或切设备后调用；结果按设备缓存，重复调用直接命中。
+    /// 用作进程名过滤输入框的补全数据源。
+    pub fn load_packages(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        // 同设备已加载则跳过（避免每次进页面都查询设备）
+        if self.packages_serial.as_deref() == Some(serial.as_str()) && !self.packages.is_empty() {
+            return;
+        }
+        self.packages.clear();
+        self.packages_serial = None;
+        let adb = self.adb.clone();
+        cx.spawn(async move |this, cx| {
+            let result = adb
+                .run_for_device(&serial, &["shell", "pm", "list", "packages"])
+                .await;
+            let _ = this.update(cx, |svc, cx| {
+                match result {
+                    Ok(output) => {
+                        let packages = parse_package_list(&output.stdout);
+                        tracing::info!("设备 {serial} 已加载 {} 个包名（补全数据源）", packages.len());
+                        svc.packages = packages;
+                        svc.packages_serial = Some(serial);
+                        cx.emit(LogcatEvent::PackagesUpdated);
+                    }
+                    Err(err) => {
+                        // 补全数据源获取失败不影响日志主流程，只记日志
+                        tracing::warn!("拉取设备 {serial} 包名列表失败：{err}");
                     }
                 }
             });

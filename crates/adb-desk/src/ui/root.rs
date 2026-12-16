@@ -411,19 +411,29 @@ impl Root {
             if self.logcat_view.is_none() {
                 let serial = self.selected_device_serial(cx);
                 let service = self.logcat_service.clone();
+                let root = cx.weak_entity();
+                let cols = self.config.logcat_view.clone();
                 let view = cx.new(|cx| {
-                    crate::ui::pages::logcat::LogcatView::new(service, serial, window, cx)
+                    crate::ui::pages::logcat::LogcatView::new(service, root, serial, cols, window, cx)
                 });
                 self.logcat_view = Some(view);
             } else if let Some(view) = &self.logcat_view {
-                // 再次进入：重新启动会话（离开时已停止；start 幂等）
+                // 再次进入：重新启动会话 + 刷新包名补全数据（离开时已停止；start 幂等）
                 let serial = self.selected_device_serial(cx);
-                let service = self.logcat_service.clone();
-                service.update(cx, |svc, cx| svc.start(serial, cx));
-                view.update(cx, |_, cx| cx.notify());
+                view.update(cx, |view, cx| view.activate(serial, cx));
             }
         }
         cx.notify();
+    }
+
+    /// 保存 Logcat 列显示设置（LogcatView 事件回调调用；低频变更即写盘）。
+    pub fn save_logcat_view_config(
+        &mut self,
+        cols: crate::config::LogcatViewConfig,
+        _cx: &mut Context<Self>,
+    ) {
+        self.config.logcat_view = cols;
+        self.config.save();
     }
 
     /// 切换左侧导航栏折叠状态。状态变化即时持久化（点击频率低，无需防抖）。

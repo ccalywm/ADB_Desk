@@ -205,6 +205,14 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   服务 Drop 即 kill（应用退出零残留，WM_CLOSE 路径实测验证）。
 - 自动滚动：ListState 原生 FollowMode::Tail——跟随尾部、用户上滚自动暂停
   跟随、滚回底部自动恢复（gpui-pre 0.3.16 内建，无需手写滚动状态机）。
+- 列显示自定义（返工）：时间列宽随 LogcatTimeFormat（完整/仅时间/无毫秒/最短）
+  自适应，PID/TID/级别/Tag 列可开关，设置持久化到 config [logcat_view]；
+  续行缩进按可见列宽动态计算保持消息列对齐；格式只截取显示，导出/复制仍为
+  threadtime 完整原格式（约束 3.3-4）。
+- 进程名补全（返工）：进程名输入框挂 gpui-component Input::list 补全弹窗
+  （PackageDelegate: ListDelegate），数据源为进入页面时一次性
+  `adb shell pm list packages`（按设备缓存，切设备失效重拉，非轮询）；
+  输入即过滤、Down/点击选中、Enter 写回，再由 ps -A 解析 PID 集合过滤。
 
 ### 3.5 配置持久化（第四阶段实际实现）
 
@@ -215,6 +223,8 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   `adb_path`（手动指定的 adb，None=自动检测）、`selected_device`（全局当前设备序列号，
   离线时启动回退第一台在线设备）、`logcat_buffer_capacity`（Logcat 有界缓存容量，
   默认 100000，字段级 serde(default) 函数保证旧配置兼容）、
+  `[logcat_view]`（LogcatViewConfig 子表：time_format 时间显示格式 +
+  show_pid/show_tid/show_level/show_tag 列开关，返工新增，serde default 兼容）、
   `devices`（序列号 → {alias, favorite}）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏）；窗口位置在

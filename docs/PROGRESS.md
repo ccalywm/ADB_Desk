@@ -241,6 +241,47 @@ SHA-256 双侧对比 UI、10 万条目压测（留待第九阶段）。
 堆栈折叠 UI（识别已实现，折叠交互未做）、重复日志折叠、PID 变化跟踪、
 一键过滤当前应用（依赖模块 H 包名）、会话与过滤规则持久化保存。
 
+## 第四阶段返工记录（2026-12-16，响应用户验收反馈）
+
+用户反馈两点：① 时间列换行与后续列重叠完全看不清，且应支持自定义时间
+显示格式与各列（含 PID/TID）显示开关；② 进程名过滤输入框应提示当前设备
+有哪些 app 包名、支持补全。
+
+返工内容：
+
+- [x] G1 **时间列修复 + 列显示自定义**：根因是时间列固定 116px 装不下
+      18 字符完整 threadtime 时间戳（12px 等宽字体需约 136px），Label 默认
+      换行导致与相邻列重叠。修复：新增 `LogcatTimeFormat` 四种格式
+      （完整 MM-DD HH:MM:SS.mmm / 仅时间 HH:MM:SS.mmm / 无毫秒 / 最短
+      HH:MM:SS），**列宽随所选格式自适应**（136/94/114/66px）且全部列
+      truncate 兜底防溢出；主工具栏新增「列设置」下拉菜单——时间格式单选 +
+      PID/TID/级别/Tag 四个列开关（勾选态 ✓ 标记）；续行缩进随可见列宽
+      动态计算保持消息列对齐；设置持久化到配置 `[logcat_view]` 段
+      （LogcatViewConfig，serde default 兼容旧配置），重启后恢复。
+      格式只影响显示截取，原始数据不变（约束 3.3-4），导出/复制仍为
+      threadtime 完整原格式。
+- [x] G2 **进程名包名补全**：进程名输入框挂接 gpui-component `Input::list`
+      补全弹窗（PackageDelegate 实现 ListDelegate，官方 list_popup 测试
+      同款模式）——输入即过滤设备包名列表（不区分大小写子串），
+      Down/点击选中、Enter 写回输入框；数据源为进入页面时一次性
+      `adb shell pm list packages`（LogcatService::load_packages，
+      按设备缓存，切设备失效重拉，非轮询）；实测真机加载 120 个包名，
+      输入 settings 弹出 com.android.providers.settings /
+      com.android.settings 等候选，选中写回后「应用过滤」经
+      ps -A 解析 PID 生效（接收 26878 → 显示 278）。
+
+返工真机实测（2026-12-16，debug 构建，172.16.14.7:5555 = Android 13，
+全程 KI-011 验证纪律零 panic）：
+
+1. 时间列单行完整显示不再重叠（OCR 确认 12-15 14:35:11.594 同行渲染）。
+2. 列设置菜单：四种时间格式 + 四个列开关正常弹出勾选；切「仅时间」后
+   列表即变 HH:MM:SS.mmm；勾 TID 列后 PID/TID 两列数字并排显示。
+3. 持久化：config.toml 出现 [logcat_view] time_format="time_only" /
+   show_tid=true；正常关闭重启后设置恢复（仅时间 + TID 列仍生效）。
+4. 包名补全：输入触发弹窗过滤、Down+Enter 写回完整包名、
+   应用过滤后 PID 集合解析生效（显示行数骤减为匹配进程日志）。
+5. 退出零 adb logcat 残留（WM_CLOSE 正常关闭路径复验）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
