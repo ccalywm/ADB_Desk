@@ -123,13 +123,17 @@ pub fn render(
 ) -> AnyElement {
     match active {
         ModulePage::Devices => devices::render(ctx, window, cx),
-        // FileManager 由 Root::render 懒创建 FileBrowser 实体后直接渲染（不经过此分发）
+        // FileManager/Logcat 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
         ModulePage::FileManager => placeholder::placeholder(
             "文件管理",
             "第三阶段",
             &["双栏文件管理器加载中……"],
         ),
-        ModulePage::Logcat => logcat::render(),
+        ModulePage::Logcat => placeholder::placeholder(
+            "Logcat",
+            "第四阶段",
+            &["日志查看器加载中……"],
+        ),
         ModulePage::Apps => apps::render(),
         ModulePage::DeviceInfo => device_info::render(),
         ModulePage::Terminal => terminal::render(),

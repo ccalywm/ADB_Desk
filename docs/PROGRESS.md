@@ -4,10 +4,11 @@
 
 ## 当前状态
 
-- **当前阶段：第三阶段已验收通过（2026-12-16）；下一阶段：第四阶段 Logcat 日志查看器（待启动）**
+- **当前阶段：第四阶段 Logcat 开发完成、真机实测通过（2026-12-16），待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
-- 更新日期：2026-12-15
+- 第三阶段：已验收通过（2026-12-16，git d6570f9）
+- 更新日期：2026-12-16
 
 ## 第三阶段已完成任务
 
@@ -154,6 +155,92 @@
 OS 外部拖入待用户手动确认）。仍未实现：文件复制/移动 UI 入口、本地重命名 UI、
 SHA-256 双侧对比 UI、10 万条目压测（留待第九阶段）。
 
+## 第四阶段已完成任务（2026-12-16）
+
+- [x] 4.1 `domain/log.rs`：LogLevel（含 Unknown 保留原始字符）/LogEntry、
+      threadtime 表头解析（手动列位扫描，不用正则，热路径零分配）、
+      LogcatParser（无表头续行继承上一条表头——多行消息/堆栈归属）、
+      LineFramer（字节流→行分帧：\r\n 去除 KI-009 同款、UTF-8 跨块安全、
+      残余行兜底）、FATAL EXCEPTION / Caused by 识别、
+      parse_ps_pids（ps -A 进程名→PID 集合）、stack_block_range（堆栈块聚合）、
+      to_threadtime（导出/复制原格式重建）
+- [x] 4.2 `domain/log_filter.rs`：LogFilter（最低级别/PID/进程名 PID 集合/
+      Tag 子串/关键词子串/regex 可选，AND 关系）、contains_ci（大小写不敏感
+      无分配扫描，ASCII 快路径）、非法正则记录中文错误且不崩溃不放行
+- [x] 4.3 `services/logcat_service.rs`：LogcatService 实体——长驻
+      `adb -s <serial> logcat -v threadtime`（spawn_streaming，D-012）、
+      有界环形缓存（VecDeque<Arc<LogEntry>>，容量进 AppConfig 钳制 1k~1M，
+      溢出丢弃最旧+计数）、80ms 批量合并 flush（数据到达驱动，禁止逐条 notify）、
+      start/stop/pause/resume/clear、set_serial（切设备杀旧启新，会话隔离）、
+      apply_filter（对缓存重过滤不重拉，约束 3.2-7）、进程名解析
+      （一次性 ps -A，非轮询）、代际号防旧消费任务竞态、
+      Exit 断线清理（中文状态+stderr 原文保留）、Drop 即 kill
+- [x] 4.4 `ui/pages/logcat.rs`：LogcatView 实体页面（D-014 形态）——
+      ListState 虚拟列表（22px 等高、splice 增量更新+Rebuilt 全量 reset 双路径）、
+      FollowMode::Tail 自动跟随尾部（上滚自动暂停、回底自动恢复，gpui 原生）、
+      级别着色（V/D/I/W/E/F 各主题语义色）、FATAL 红底、Caused by 危险色、
+      关键词高亮分段、暂停/继续/清空/停止、导出 TXT（prompt_for_new_path
+      系统保存对话框，拼接+写盘全在后台执行器）、复制单条/复制完整堆栈、
+      级别下拉+PID/进程名/Tag/关键词/正则输入（回车或「应用过滤」触发）、
+      状态栏（接收/显示/缓存上限/溢出丢弃计数）
+- [x] 4.5 Root 接线：logcat_service 长驻实体 + logcat_view 懒创建
+      （set_module 事件上下文，KI-012）；进入 Logcat 页自动启动、
+      **离开页面自动停止**（约束 3.4-9 未激活模块不留后台任务）；
+      observe DeviceService / select_device 回调同步目标序列号（D-015 跟随）
+- [x] 4.6 `config.rs`：`logcat_buffer_capacity` 字段
+      （字段级 #[serde(default = ...)] 默认 100000，旧配置兼容）；
+      `Cargo.toml` 显式声明 regex = "1"（1.13.2 已在依赖树，D-017）
+
+## 第四阶段真机实测记录（2026-12-16，Windows，Release 构建，
+真机 172.16.14.9:5555 = rk3568/Android 11 + 172.16.14.7:5555 = Android 13，
+全程 KI-011 验证纪律：每次交互后 Get-Process 确认存活 + grep panic，零 panic）
+
+1. **进入页面自动启动**：侧栏点 Logcat → 懒创建 + `Logcat 启动：设备
+   172.16.14.7:5555（代际 1，缓存容量 100000）`，任务管理器确认
+   `adb.exe -s 172.16.14.7:5555 logcat -v threadtime` 子进程存在。
+2. **流式实时显示（数据到达驱动）**：设备端 `log -t ADBDeskTest` 写入标记日志，
+   80ms 批量窗口内即上屏；PID 列 19238→19257 连续递增（OCR 逐帧确认），
+   无任何定时器轮询 adb（全程只有一条长驻 logcat 进程，无周期性 adb 调用）。
+3. **过滤实时生效（缓存重过滤）**：关键词 ADBDeskTest → 状态栏
+   「接收 240 ｜ 显示 1」精确过滤出唯一标记行；清空后恢复全量。
+4. **10 万条压测（Release）**：设备端多路并行 `log` 灌入，状态栏
+   「接收 119519 ｜ 显示 100000 ｜ 缓存上限 100000 ｜ 溢出丢弃 19519」
+   ——数字精确闭合（119519−19519=100000），有界缓存+丢弃计数验证通过；
+   压测全程 WorkingSet 118→126MB（10 万条 Arc<LogEntry>），内存可控；
+   虚拟列表滚动流畅、上滚查看历史不崩溃、跟随尾部正常。
+5. **导出 TXT 与显示一致**：导出 77445 行；受控比对——写入 150 条唯一标记，
+   应用导出含全部 150 条（其中 19 条设备自身环形缓冲已驱逐，应用缓存更全），
+   设备现存 131 条与导出文件**逐行 grep -F 比对 131 命中 / 0 未命中**
+   （threadtime 重建逐字节一致）。
+6. **复制完整堆栈**：设备端写入真实形态多行崩溃（FATAL EXCEPTION +
+   Process + NPE + \tat + Caused by + \tat，同 PID 同 Tag 连续 6 行）→
+   点击 FATAL 行 → 「复制堆栈」→ 剪贴板内容为完整 6 行块，与设备
+   `logcat -d` 输出逐字节一致；「复制单条」输出单行 threadtime。
+7. **停止按钮**：点击停止 → adb logcat 进程（PID 27788）立即终止
+   （任务管理器确认无残留），日志「Logcat 停止（累计 30953 行）」，
+   已接收数据保留可导出。
+8. **切设备杀旧启新**：标题栏下拉切 172.16.14.7→172.16.14.9 →
+   旧 logcat 进程（PID 10752）终止、新进程（PID 17324）面向新设备
+   （日志「切换当前设备」→「Logcat 启动：设备 172.16.14.9:5555（代际 3）」），
+   缓存清空、会话隔离。
+9. **离开页面自动停止**：切到设备管理页 → logcat 进程（PID 17324）终止，
+   日志「Logcat 停止（累计 12783 行）」；再回 Logcat 页自动重启（代际 4）。
+10. **断线清理**：`adb disconnect 172.16.14.9:5555` → DeviceService 感知
+    离线 → Logcat 自动切到仍在线的 172.16.14.7（代际 5），旧进程（PID 7948）
+    终止确认；logcat 进程自身异常退出路径同样覆盖（日志「Logcat 进程退出：
+    code=Some(1)」→ 中文状态提示）。
+11. **应用正常退出零残留**：WM_CLOSE 关闭窗口 → 应用干净退出 →
+    adb logcat 进程（PID 1808）被 Drop kill（任务管理器确认无 adb 残留）。
+    注：Stop-Process -Force 强杀应用会绕过 Drop 留下孤儿 logcat 进程，
+    属外部强杀的预期行为（与阶段二 track-devices 相同边界），正常关闭无残留。
+12. 编译：debug/release 零警告；单元测试 46/46 通过（第四阶段新增 21 个：
+    log 域 12 + log_filter 域 9）；配置新增字段旧文件兼容实测（重启后
+    selected_device/logcat_buffer_capacity 均正确读回）。
+
+第四阶段未实现项（按计划留待后续）：多设备标签页、本地文件回放、
+堆栈折叠 UI（识别已实现，折叠交互未做）、重复日志折叠、PID 变化跟踪、
+一键过滤当前应用（依赖模块 H 包名）、会话与过滤规则持久化保存。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -162,7 +249,6 @@ KI-012（主线程栈溢出）/ KI-013（h_flex 高度塌缩）为第三阶段�
 
 ## 下一步（唯一）
 
-**第三阶段已验收通过（2026-12-16），进入第四阶段：Logcat 日志查看器。**
-第四阶段首要任务：LogEntry 解析（threadtime 格式）→ 有界环形缓存 →
-流式消费任务（复用 spawn_streaming，架构见 ARCHITECTURE.md 3.4）→
-过滤引擎 → 虚拟列表 UI。严格遵守 AGENTS.md 3.2（真实流式、数据到达驱动、禁止定时轮询）。
+**第四阶段已开发完成并真机实测通过（2026-12-16），等待用户验收。**
+验收通过后进入第五阶段：APK 和应用管理（安装/卸载/列表/启动/清除数据等，
+详见 DEVELOPMENT_PLAN.md 第五阶段）。未经用户确认不得跨阶段实现。

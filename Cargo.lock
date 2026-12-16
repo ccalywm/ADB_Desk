@@ -171,6 +171,7 @@ dependencies = [
  "futures",
  "futures-lite",
  "gpui-kit",
+ "regex",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",

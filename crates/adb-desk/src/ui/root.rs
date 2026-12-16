@@ -17,6 +17,7 @@ use crate::services::adb::locator::parse_adb_version;
 use crate::services::adb::{AdbLocator, AdbService};
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::file_service::FileManagerService;
+use crate::services::logcat_service::LogcatService;
 use crate::services::transfer::TransferCenter;
 use crate::ui::pages::{self, ModulePage, PageContext, RootSnapshot};
 use crate::ui::{bottom_panel, sidebar, theme, title_bar};
@@ -66,6 +67,10 @@ pub struct Root {
     transfer_center: Entity<TransferCenter>,
     /// 文件管理器页面实体（首次进入文件管理页时在 set_module 中懒创建）。
     file_browser: Option<Entity<crate::ui::pages::file_manager::FileBrowser>>,
+    /// Logcat 会话服务（阶段四，长驻：进程生命周期由服务管理）。
+    logcat_service: Entity<LogcatService>,
+    /// Logcat 页面实体（首次进入 Logcat 页时在 set_module 中懒创建）。
+    logcat_view: Option<Entity<crate::ui::pages::logcat::LogcatView>>,
     /// ADB 检测结果快照（UI 展示用）。
     adb_info: AdbInfo,
     /// 事件订阅（持有防止提前释放，字段本身不读取）。
@@ -78,16 +83,25 @@ impl Root {
         let adb = AdbService::new(cx.background_executor().clone());
         let device_service = cx.new(|_| DeviceService::new(adb.clone()));
         let file_service = FileManagerService::new(adb.clone());
-        let file_service_for_center = FileManagerService::new(adb);
+        let file_service_for_center = FileManagerService::new(adb.clone());
         let transfer_center = cx.new(|_| TransferCenter::new(file_service_for_center));
+        // Logcat 服务长驻（进程句柄由服务持有，Drop/停止即 kill，约束 3.4-5）；
+        // 缓存容量来自配置（约束 3.2-5，服务内部再钳制到 1k~1M）。
+        let logcat_capacity = config.logcat_buffer_capacity;
+        let logcat_service =
+            cx.new(|_| LogcatService::new(adb, logcat_capacity));
 
         // 设备服务 notify → 刷新界面（数据到达驱动，无轮询）。
         // observe 回调处于事件上下文（非渲染期），可安全 update 子实体：
-        // 目标设备变化时同步给已懒创建的文件管理器（KI-012：禁止在 render 中 update 实体）。
+        // 目标设备变化时同步给已懒创建的文件管理器与 Logcat 页（KI-012：禁止在 render 中 update 实体）。
         let observe_sub = cx.observe(&device_service, |root, _device_service, cx| {
+            let serial = root.selected_device_serial(cx);
             if let Some(browser) = &root.file_browser {
-                let serial = root.selected_device_serial(cx);
-                browser.update(cx, |browser, cx| browser.sync(serial, cx));
+                browser.update(cx, |browser, cx| browser.sync(serial.clone(), cx));
+            }
+            // Logcat 跟随全局设备切换：运行中会杀旧进程、清缓存、按新设备重启（会话隔离）
+            if let Some(view) = &root.logcat_view {
+                view.update(cx, |view, cx| view.sync_serial(serial, cx));
             }
             cx.notify();
         });
@@ -110,6 +124,8 @@ impl Root {
             file_service,
             transfer_center,
             file_browser: None,
+            logcat_service,
+            logcat_view: None,
             adb_info: AdbInfo::default(),
             _subscriptions: vec![observe_sub, event_sub, transfer_sub],
         };
@@ -149,13 +165,16 @@ impl Root {
             .map(|d| d.serial.clone())
     }
 
-    /// 切换全局当前设备（顶栏下拉选择；持久化并同步到文件管理页）。
+    /// 切换全局当前设备（顶栏下拉选择；持久化并同步到文件管理/Logcat 页）。
     pub fn select_device(&mut self, serial: String, cx: &mut Context<Self>) {
         self.config.selected_device = Some(serial.clone());
         self.config.save();
         tracing::info!("切换当前设备：{serial}");
         if let Some(browser) = &self.file_browser {
-            browser.update(cx, |browser, cx| browser.sync(Some(serial), cx));
+            browser.update(cx, |browser, cx| browser.sync(Some(serial.clone()), cx));
+        }
+        if let Some(view) = &self.logcat_view {
+            view.update(cx, |view, cx| view.sync_serial(Some(serial), cx));
         }
         cx.notify();
     }
@@ -355,7 +374,8 @@ impl Root {
     }
 
     /// 切换当前模块页面。
-    /// 文件管理页实体在首次进入时懒创建（事件上下文，有 window；约束 3.4-10）。
+    /// 文件管理/Logcat 页实体在首次进入时懒创建（事件上下文，有 window；约束 3.4-10）。
+    /// 离开 Logcat 页时停止日志进程（约束 3.4-9：未激活模块不留后台任务）。
     /// 注意：不得在 render 中创建/update 实体——渲染期修改实体会重入递归导致栈溢出（KI-012）。
     pub fn set_module(
         &mut self,
@@ -367,6 +387,10 @@ impl Root {
             return;
         }
         tracing::info!("切换页面到：{:?}", module);
+        // 离开 Logcat 页：停止日志进程（已接收数据保留，回来可导出；stop 幂等）
+        if self.active_module == ModulePage::Logcat && module != ModulePage::Logcat {
+            self.logcat_service.update(cx, |svc, cx| svc.stop(cx));
+        }
         self.active_module = module;
         if module == ModulePage::FileManager && self.file_browser.is_none() {
             let serial = self.selected_device_serial(cx);
@@ -382,6 +406,22 @@ impl Root {
                 )
             });
             self.file_browser = Some(browser);
+        }
+        if module == ModulePage::Logcat {
+            if self.logcat_view.is_none() {
+                let serial = self.selected_device_serial(cx);
+                let service = self.logcat_service.clone();
+                let view = cx.new(|cx| {
+                    crate::ui::pages::logcat::LogcatView::new(service, serial, window, cx)
+                });
+                self.logcat_view = Some(view);
+            } else if let Some(view) = &self.logcat_view {
+                // 再次进入：重新启动会话（离开时已停止；start 幂等）
+                let serial = self.selected_device_serial(cx);
+                let service = self.logcat_service.clone();
+                service.update(cx, |svc, cx| svc.start(serial, cx));
+                view.update(cx, |_, cx| cx.notify());
+            }
         }
         cx.notify();
     }
@@ -485,18 +525,20 @@ impl Render for Root {
         // 中间内容区：仅渲染当前模块页面（未激活模块不创建视图、不启动后台任务）。
         // 注意：必须用 v_flex/h_flex（= display:flex + 方向）；
         // gpui 的 flex_col()/flex_row() 只设方向不设 display，单独使用无效（KI-005）。
-        // 文件管理页是实体，已在 set_module（事件上下文）懒创建；
+        // 文件管理/Logcat 页是实体，已在 set_module（事件上下文）懒创建；
         // render 中只读句柄渲染，禁止创建/update 实体（渲染期副作用会重入递归栈溢出，KI-012）。
-        let content_element: gpui::AnyElement =
-            if self.active_module == ModulePage::FileManager {
-                match &self.file_browser {
-                    Some(browser) => browser.clone().into_any_element(),
-                    // 防御分支：正常流程 set_module 已创建；未创建时显示占位页
-                    None => pages::render(self.active_module, &ctx, window, cx),
-                }
-            } else {
-                pages::render(self.active_module, &ctx, window, cx)
-            };
+        let content_element: gpui::AnyElement = match self.active_module {
+            ModulePage::FileManager => match &self.file_browser {
+                Some(browser) => browser.clone().into_any_element(),
+                // 防御分支：正常流程 set_module 已创建；未创建时显示占位页
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::Logcat => match &self.logcat_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            _ => pages::render(self.active_module, &ctx, window, cx),
+        };
 
         let content = div()
             .flex_1()

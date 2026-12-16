@@ -35,7 +35,7 @@
 4. 长任务（logcat、track-devices、push/pull、screenrecord、scrcpy）必须有句柄可取消，
    设备断开时由对应 Service 清理。
 
-## 2. 目录结构（第三阶段的实际落地）
+## 2. 目录结构（第四阶段的实际落地）
 
 ```
 ADB_Desk/
@@ -64,10 +64,11 @@ ADB_Desk/
             │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
+            │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser 懒创建
+                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView 懒创建
                 ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（任务进度 Tab 接 TransferCenter；终端/事件/错误占位）
@@ -77,7 +78,7 @@ ADB_Desk/
                     ├── placeholder.rs   # 占位页公共构建（明确标注未实现）
                     ├── devices.rs       # 模块A（第二阶段：真实设备列表/无线连接/配对/重启Server）
                     ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
-                    ├── logcat.rs        # 模块C（第四阶段）
+                    ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
                     ├── apps.rs          # 模块D（第五阶段）
                     ├── device_info.rs   # 模块E（第六阶段）
                     ├── terminal.rs      # 模块F（第六阶段）
@@ -88,7 +89,7 @@ ADB_Desk/
 
 ## 3. 关键设计
 
-### 3.1 状态管理（第三阶段实际实现）
+### 3.1 状态管理（第四阶段实际实现）
 
 - `Root`（根视图实体）集中持有 UI 状态、配置与服务句柄：
   - `active_module: ModulePage`、`sidebar_collapsed`、`bottom_panel_open`、`bottom_panel_tab`
@@ -96,8 +97,10 @@ ADB_Desk/
   - `device_service: Entity<DeviceService>`（设备发现与状态唯一来源）
   - `file_service: FileManagerService` + `transfer_center: Entity<TransferCenter>`（阶段三，传输中心长驻：切走页面后传输继续）
   - `file_browser: Option<Entity<FileBrowser>>`（阶段三，懒创建：首次进入文件管理页时在 set_module 事件上下文创建，约束 3.4-10）
+  - `logcat_service: Entity<LogcatService>`（阶段四，长驻：进程生命周期由服务管理）
+    + `logcat_view: Option<Entity<LogcatView>>`（懒创建；进入页自动 start、离开页自动 stop，约束 3.4-9）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
-  - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步 FileBrowser 的设备序列号；持有防释放）
+  - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步 FileBrowser/LogcatView 的设备序列号；持有防释放）
 - 两种页面形态：
   - **无状态渲染函数**（devices/settings/占位页）：通过 `PageContext { root, device_service, snapshot }`
     渲染，数据来自 Root::render 组装的快照；
@@ -174,33 +177,51 @@ walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超
   重试。仅覆盖 shell 命令；adb push/pull 不经 shell，其权限失败如实报错。
 
 
-### 3.4 Logcat 数据流（阶段四实现，架构先行约定）
+### 3.4 Logcat 数据流（第四阶段已实现，与先行约定一致）
 
 ```
-adb logcat 子进程(长驻，spawn_streaming)
-  → 后台异步任务持续读 stdout 字节块（async-process，无专用线程）
-  → mpsc channel
-  → gpui 异步任务：分帧解析(LogEntry) → 过滤(FilterEngine) → 写入有界缓存(VecDeque, 容量可配)
-  → 到达驱动 + 短批量合并(约 50–100ms) notify UI
-  → 虚拟列表只渲染可视区
+adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
+  启动先转储设备环形缓冲历史，随后持续流式，与 Android Studio 一致）
+  → mpsc 字节块（infra::process，无专用线程）
+  → gpui 消费任务：LineFramer 行分帧（\r\n 去除 KI-009 同款、UTF-8 跨块安全）
+  → LogcatParser 解析 LogEntry（无表头续行继承上一条表头：多行消息/堆栈归属）
+  → 有界缓存 VecDeque<Arc<LogEntry>>（容量 AppConfig.logcat_buffer_capacity，
+    服务内钳制 1k~1M；溢出丢弃最旧 + dropped 计数）
+  → LogFilter 过滤通过的进 pending 队列
+  → 80ms 批量合并 flush（合并窗口内多次到达只安排一次定时器；
+    定时器只合并已到达数据，绝不轮询 adb）→ visible 追加
+  → emit Appended{trim_front, appended} → LogcatView 用 ListState::splice
+    增量更新（保留滚动位置）；Rebuilt 事件（清空/过滤变更/切设备）全量 reset
+  → 虚拟列表只渲染可视区（22px 等高行）
 ```
 
-禁止定时器轮询 adb；暂停显示时丢弃或仅计数（可配置），不得无限积累。
+- 暂停语义：暂停期间流仍消费、缓存仍写入（有界，内存不涨），不追加 visible
+  不刷 UI；恢复时对缓存重过滤重建 visible（暂停期间日志不丢）。
+- 过滤变更：对缓存重过滤（约束 3.2-7），不重新拉取设备日志；
+  进程名过滤经一次性 `adb shell ps -A` 解析 PID 集合（回车/应用过滤触发，非轮询）。
+- 生命周期：start/stop 显式；切设备（set_serial）杀旧启新 + 清缓存（会话隔离）；
+  进程 Exit（断线/崩溃）→ 中文状态 + stderr 原文保留，不自动重连；
+  代际号（generation）防旧消费任务竞态写入；页面离开自动 stop（约束 3.4-9）；
+  服务 Drop 即 kill（应用退出零残留，WM_CLOSE 路径实测验证）。
+- 自动滚动：ListState 原生 FollowMode::Tail——跟随尾部、用户上滚自动暂停
+  跟随、滚回底部自动恢复（gpui-pre 0.3.16 内建，无需手写滚动状态机）。
 
-### 3.5 配置持久化（第三阶段实际实现）
+### 3.5 配置持久化（第四阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
   - macOS: `~/Library/Application Support/adb-desk/config/config.toml`
 - 当前字段：theme_mode、window_bounds、sidebar_collapsed、bottom_panel_open、
   `adb_path`（手动指定的 adb，None=自动检测）、`selected_device`（全局当前设备序列号，
-  离线时启动回退第一台在线设备）、`devices`（序列号 → {alias, favorite}）。
-  后续阶段追加 Logcat 缓存容量与过滤规则等（新增字段必须 `#[serde(default)]`）。
+  离线时启动回退第一台在线设备）、`logcat_buffer_capacity`（Logcat 有界缓存容量，
+  默认 100000，字段级 serde(default) 函数保证旧配置兼容）、
+  `devices`（序列号 → {alias, favorite}）。
+  后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏）；窗口位置在
   `on_window_should_close` 同步回调中保存（见 D-009，on_app_quit 不可靠）。
 - 不引入 SQLite（除非后续确有需求，需记录决策）。
 
-### 3.6 线程与进程模型（第三阶段已验证）
+### 3.6 线程与进程模型（第四阶段已验证）
 
 - UI 线程：gpui 主线程，只做渲染与轻状态更新；禁止任何阻塞 IO。
 - gpui 前台执行器：`cx.spawn(async move |this, cx| ...)`，回投主线程更新实体。
@@ -248,6 +269,19 @@ pub struct FileEntry {          // 设备端条目（toybox ls -la 解析）
 }
 pub struct LocalEntry { name, kind, size, modified_unix, path }  // 本地条目
 pub enum DeviceFileErrorKind { PermissionDenied, NotFound, Other }
+
+// domain/log.rs（第四阶段）
+pub enum LogLevel { Verbose, Debug, Info, Warn, Error, Fatal, Unknown(char) }  // 保留原始字符
+pub struct LogEntry {
+    pub timestamp: String,      // threadtime 原文 "MM-DD HH:MM:SS.mmm"（不含年份）
+    pub pid: u32, pub tid: u32,
+    pub level: LogLevel, pub tag: String, pub message: String,
+    pub is_continuation: bool,      // 无表头续行（多行消息/堆栈），继承上一条表头
+    pub is_fatal_exception: bool,   // FATAL 级别或消息含 "FATAL EXCEPTION"
+    pub is_caused_by: bool,         // 消息以 "Caused by" 开头
+}
+// domain/log_filter.rs（第四阶段）
+pub struct LogFilter { min_level, pid, process, pid_set, tag, keyword, regex, regex_text, regex_error }
 ```
 
 解析/工具函数（均有单元测试，domain 层不依赖 gpui）：
@@ -256,7 +290,11 @@ pub enum DeviceFileErrorKind { PermissionDenied, NotFound, Other }
 `apply_props`（getprop 键值合并）、`parse_ls_output`（toybox ls -la，
 前 7 列固定 + 剩余为文件名，多空格对齐安全）、`classify_device_error`
 （权限/不存在分类 + 中文解释）、`device_path_join`/`device_path_parent`/
-`normalize_device_path`、`human_size`、`format_unix_time`。
+`normalize_device_path`、`human_size`、`format_unix_time`、
+`LogcatParser::feed_line`（threadtime 表头解析 + 续行归属）、
+`LineFramer::push`（字节流分帧）、`parse_ps_pids`（ps -A → PID 集合）、
+`stack_block_range`（堆栈块聚合范围）、`LogEntry::to_threadtime`（原格式重建）、
+`LogFilter::matches`（多维 AND 过滤，无分配大小写不敏感子串匹配）。
 
 ## 5. 服务依赖关系
 
@@ -264,14 +302,18 @@ pub enum DeviceFileErrorKind { PermissionDenied, NotFound, Other }
 UI pages ──► DeviceService ──► AdbService ──► infra::process
 FileBrowser(实体页) ──► FileManagerService ──► AdbService
         └────────────► TransferCenter(Entity, Root 长驻) ──► FileManagerService
+LogcatView(实体页) ──► LogcatService(Entity, Root 长驻) ──► AdbService
 ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
-  所有克隆（DeviceService/FileManagerService/TransferCenter 各自持有）共享同一路径，
-  ADB 检测完成后设置一次全局生效。
-- DeviceService 是设备信息唯一来源；FileBrowser 的目标设备序列号由 Root 在
-  DeviceService observe 回调中同步（事件上下文，非渲染期）。
+  所有克隆（DeviceService/FileManagerService/TransferCenter/LogcatService 各自持有）
+  共享同一路径，ADB 检测完成后设置一次全局生效。
+- DeviceService 是设备信息唯一来源；FileBrowser/LogcatView 的目标设备序列号由
+  Root 在 DeviceService observe 回调与 select_device 中同步（事件上下文，非渲染期）。
 - TransferCenter 由 Root 长驻持有：切离文件管理页传输不中断；底部面板任务 Tab
   直接渲染该实体（Entity 渲染天然规避 KI-011 反向读取问题）。
+- LogcatService 由 Root 长驻持有，但**会话随页面激活**：进入 Logcat 页 start、
+  离开 stop（约束 3.4-9：未激活模块不留后台任务）；LogcatView 是其唯一订阅者
+  （Appended/Rebuilt/StatusChanged 事件驱动虚拟列表增量更新）。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

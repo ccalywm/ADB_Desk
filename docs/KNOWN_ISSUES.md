@@ -232,3 +232,20 @@
   （file_manager.rs 的 device-file-list-area / local-file-list-area）。
   验证方式：应用内行拖拽用慢速合成 Drag 实测通过（传输任务#3/#4）；
   OS 外部拖入与应用内共用同一 drop 区域，无法用合成鼠标事件模拟，待用户手动确认。
+
+## KI-016 强杀应用进程会绕过 Drop 留下孤儿 adb 子进程（已知边界，非缺陷）
+
+- **记录日期：** 2026-12-16（第四阶段实测发现）
+- **问题描述：** 用 `Stop-Process -Force`（TerminateProcess）强杀 adb-desk 后，
+  其拉起的 `adb logcat` 子进程仍存活。原因：Rust 的 Drop（ProcessHandle 释放
+  即 kill）在进程被外部强杀时不会执行。track-devices 进程同理（阶段二已存在，
+  未显式记录）。
+- **复现条件：** 任务管理器"结束任务"/Stop-Process -Force 强杀应用。
+- **影响范围：** 仅外部强杀场景；正常关闭窗口（WM_CLOSE → on_window_should_close
+  → 实体释放 → Drop kill）实测零残留（第四阶段验收项 11 实测确认）。
+- **当前状态：** 已规避（接受为平台边界：Windows 无进程树自动清理机制；
+  用户级缓解——孤儿 logcat 进程会因设备端无消费者自然保持低开销，重启应用
+  前手动结束 adb.exe 或在设备管理页重启 ADB Server 可清理）。
+- **解决方案/后续计划：** 若后续需要彻底解决，可用 Windows Job Object
+  （CREATE_BREAKAWAY_FROM_JOB 反向：把子进程挂到应用 Job，应用退出内核自动
+  清理），属跨平台差异较大的增强，留待第九阶段评估（届时记录决策）。

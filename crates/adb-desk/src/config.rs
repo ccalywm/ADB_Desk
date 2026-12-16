@@ -36,9 +36,14 @@ pub struct DeviceEntry {
     pub favorite: bool,
 }
 
-/// 应用配置根结构。后续阶段在此追加字段（Logcat 缓存容量等），
+/// Logcat 缓存容量默认值（10 万条，性能验收目标量级）。
+fn default_logcat_buffer_capacity() -> usize {
+    100_000
+}
+
+/// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// 主题模式
@@ -53,8 +58,26 @@ pub struct AppConfig {
     pub adb_path: Option<String>,
     /// 全局当前设备序列号（顶栏下拉选择，文件管理/Logcat 等模块共用；None = 自动取第一台在线设备）
     pub selected_device: Option<String>,
+    /// Logcat 有界缓存容量（条数；溢出丢弃最旧并计数，约束 3.2-5）
+    #[serde(default = "default_logcat_buffer_capacity")]
+    pub logcat_buffer_capacity: usize,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeModeChoice::default(),
+            window_bounds: None,
+            sidebar_collapsed: false,
+            bottom_panel_open: false,
+            adb_path: None,
+            selected_device: None,
+            logcat_buffer_capacity: default_logcat_buffer_capacity(),
+            devices: HashMap::new(),
+        }
+    }
 }
 
 impl AppConfig {

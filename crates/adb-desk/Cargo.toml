@@ -20,3 +20,6 @@ futures-lite = "2"
 thiserror = "2"
 # 文件 SHA-256 校验（第三阶段文件管理器）
 sha2 = "0.10"
+# Logcat 关键词正则过滤（第四阶段；regex 1.13.2 已在 Cargo.lock 依赖树中，
+# 由 gpui-component 传递引入，显式声明不增加编译量，见 DECISIONS D-017）
+regex = "1"
