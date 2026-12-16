@@ -41,7 +41,7 @@ use crate::domain::file::{
     format_unix_time, human_size, normalize_device_path, FileEntry, FileKind, LocalEntry,
 };
 use crate::services::file_service::{self, FileManagerService};
-use crate::services::transfer::TransferCenter;
+use crate::services::transfer::{TransferCenter, TransferDirection, TransferEvent};
 
 /// 设备端预设快捷路径。
 const DEVICE_SHORTCUTS: [&str; 4] = [
@@ -290,9 +290,31 @@ impl FileBrowser {
                 }
             },
         ));
-        // 传输任务变化 → 刷新状态显示
-        let transfers_for_observe = browser.transfers.clone();
-        browser._subs.push(cx.observe(&transfers_for_observe, |_, _, cx| cx.notify()));
+        // 传输任务变化 → 刷新状态显示；任务成功结束 → 刷新对应一侧列表
+        // （上传成功刷新设备目录、下载成功刷新本地目录，事件驱动不靠定时器）
+        let transfers_for_sub = browser.transfers.clone();
+        browser._subs.push(cx.subscribe_in(
+            &transfers_for_sub,
+            window,
+            |this, _, ev: &TransferEvent, _, cx| {
+                match ev {
+                    TransferEvent::Changed => cx.notify(),
+                    TransferEvent::TaskFinished {
+                        serial,
+                        direction,
+                        succeeded,
+                    } => {
+                        if *succeeded && this.serial.as_deref() == Some(serial.as_str()) {
+                            match direction {
+                                TransferDirection::Upload => this.reload_device(cx),
+                                TransferDirection::Download => this.reload_local(),
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        ));
 
         browser.reload_local();
         browser.reload_device(cx);
@@ -723,24 +745,9 @@ impl FileBrowser {
                 Notification::info(format!("拖放下载：已加入 {count} 个任务")),
                 cx,
             );
-            // 传输完成后本地列表需要刷新，延迟刷新一次
-            self.schedule_local_reload(cx);
+            // 完成后本地列表由 TransferEvent::TaskFinished 订阅自动刷新
         }
         cx.notify();
-    }
-
-    /// 传输完成后延迟刷新本地目录（让新文件出现在列表中）。
-    fn schedule_local_reload(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1500))
-                .await;
-            let _ = this.update(cx, |browser, cx| {
-                browser.reload_local();
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn notify_warn(&mut self, window: &mut Window, message: &str, cx: &mut Context<Self>) {

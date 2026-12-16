@@ -241,3 +241,23 @@
   可避免各页面各自维护设备状态导致不一致。
 - **影响：** 阶段四 Logcat 直接复用该机制；配置新增字段带 `#[serde(default)]`
   向后兼容。
+
+## D-016 设备端权限拒绝时的 root(su) 自动回退
+
+- **日期：** 2026-12-16（第三阶段二次返工）
+- **问题：** Android 11+ 限制 adb shell 用户（uid=2000）访问
+  /sdcard/Android/data/<包名>、/sdcard/Android/obb 等目录（实测 permission
+  denied）；用户的交互 adb shell 会话常是 root，造成"手动能进、工具不能进"
+  的落差。
+- **决定：** FileManagerService 所有设备端 shell 命令统一走 `run_shell`：
+  失败且为 permission denied 时，探测一次 `su -c id`（结果按设备缓存，
+  Arc<Mutex<HashMap>> 随 Clone 共享），可用则以 `su -c '<原命令>'` 重试一次；
+  探测不可用则按原路径返回中文权限错误。
+- **边界：** 仅用于**只读与用户显式发起**的操作（ls/stat/du/cat/sha256sum/
+  mkdir/mv/rm——rm 仍受 UI 二次确认约束）；adb push/pull 本身不走 shell，
+  其权限失败无法用 su 回退（adbd 进程权限），如实报错。绝不静默常驻 root
+  shell，绝不调用 adb root 改变 adbd 状态。
+- **原因：** "设备已 root 时用户预期工具等价于自己的 root shell"；不假设
+  root 存在的约束仍满足——未 root 设备行为完全不变。
+- **影响：** 172.16.14.9（Magisk）实测通过；后续 ADB 终端/文件模块如需
+  root 语义可复用 su_state 缓存。

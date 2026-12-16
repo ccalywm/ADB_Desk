@@ -84,6 +84,14 @@ impl TransferTask {
 pub enum TransferEvent {
     /// 列表或进度发生变化
     Changed,
+    /// 某个任务进入终态（完成/失败/取消）。
+    /// 文件浏览器据此刷新对应一侧列表：上传成功 → 刷新设备目录，
+    /// 下载成功 → 刷新本地目录（不靠定时器猜测，事件驱动）。
+    TaskFinished {
+        serial: String,
+        direction: TransferDirection,
+        succeeded: bool,
+    },
 }
 
 impl EventEmitter<TransferEvent> for TransferCenter {}
@@ -480,6 +488,12 @@ impl TransferCenter {
                         TransferStatus::Running => unreachable!(),
                     };
                     tracing::info!("传输任务#{task_id} {status_desc}");
+                    // 终态事件：文件浏览器按方向刷新对应列表（成功才刷新）
+                    cx.emit(TransferEvent::TaskFinished {
+                        serial: task.serial.clone(),
+                        direction: task.direction,
+                        succeeded: matches!(task.status, TransferStatus::Completed),
+                    });
                     cx.emit(TransferEvent::Changed);
                     cx.notify();
                 }

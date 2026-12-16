@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第三阶段（文件管理器）—— 返工完成（自由导航/全局设备选择/拖拽/文件夹传输），真机实测通过，待用户再次验收**
+- **当前阶段：第三阶段（文件管理器）—— 返工+二次返工完成（自由导航/全局设备/拖拽/文件夹传输/自动刷新/su回退），真机实测通过，待用户再次验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 更新日期：2026-12-15
@@ -104,6 +104,51 @@
 
 待用户手动确认项：从 Windows 资源管理器拖文件到应用窗口（OS 级 ExternalPaths
 路径无法用合成鼠标事件自动化，但应用内拖拽已实测通过，两者共用同一 drop 目标区域）。
+
+## 第三阶段二次返工（2026-12-16，响应用户第二轮反馈）
+
+用户反馈两点：① PC 拖文件到设备后设备列表不自动刷新（反方向会刷新）；
+② 打开 /sdcard/Android/data/<包名> 报 permission denied，但用户 adb shell 手动可以访问。
+
+问题定位（真机复核）：
+
+- ① 根因：下载方向靠拖拽时的 1.5s 定时刷新（schedule_local_reload）碰巧生效，
+  上传方向完全没有刷新逻辑。定时猜测本身也不可靠（大文件传输远超 1.5s）。
+- ② 根因：用户的 adb shell 会话是 root（rk3562_t:/ # 提示符，id uid=0），
+  而应用走 adb 非交互 shell（uid=2000 shell 用户）。Android 11+（172.16.14.9
+  实测）限制 shell 用户读 /sdcard/Android/data/<包名>（drwx--S---）；该设备装有
+  Magisk，`su -c id` 返回 uid=0，故可用 su 提权访问。
+
+修复内容：
+
+- [x] F1 **传输完成自动刷新（事件驱动）**：TransferEvent 新增
+      `TaskFinished { serial, direction, succeeded }`，流监视任务落终态时发出；
+      FileBrowser 由 observe 改为 subscribe——上传成功且序列号匹配时刷新设备列表，
+      下载成功刷新本地列表。删除 schedule_local_reload 定时猜测方案。
+- [x] F2 **root(su) 自动回退**：FileManagerService 新增 `run_shell`
+      （所有设备端 shell 命令统一入口）：命令失败且 stderr 含 permission denied 时，
+      探测一次 `su -c id`（结果按设备缓存于 Arc<Mutex<HashMap>>，克隆共享），
+      可用则以 `su -c '<原命令>'` 重试（外层 quote_device_arg 整体引用，内层引号安全）。
+      覆盖 list_dir/create_dir/delete/move/stat/du/cat/sha256sum。
+      未 root 设备行为不变：探测失败即返回原权限错误（中文提示已更新，
+      说明"已 root 会自动尝试 su 提权重试"）。
+
+二次返工真机实测（2026-12-16，172.16.14.9:5555 = Android 11 + Magisk，
+即用户报告的失败设备；全程 KI-011 验证纪律，零 panic）：
+
+1. **su 回退**：路径输入跳转 /sdcard/Android/data/com.itc.visitationsystem →
+   日志「root(su) 可用性探测：true」→「已通过 root(su) 回退访问设备路径：
+   ls -la '/sdcard/Android/data/com.itc.visitationsystem/'」→ 加载成功 3 个条目
+   （修复前该目录必然 permission denied）。父目录 /sdcard/Android/data 用普通
+   shell 即可列出（10 条目），未触发 su——按需回退，不滥用 root。
+2. **上传自动刷新**：上传 refresh_probe 文件夹到 /sdcard → 不做任何手动操作
+   等待 8s → 日志「传输任务#1 完成」后 0.3s 内出现「设备目录 /sdcard 加载成功：
+   24 个条目」（此前 23），设备列表自动出现新目录，adb shell cat 确认内容一致。
+3. **下载自动刷新**：设备端 p.txt 下载到本地 refresh_dl → 无手动操作等待 8s →
+   本地列表自动显示 p.txt（1 项，6B，OCR 像素级确认）。
+4. 单测 25/25 通过（权限错误分类断言随中文文案更新为 su 提示）。
+5. 测试产物已清理（设备 /sdcard/refresh_probe、本地 refresh_probe/refresh_dl）。
+
 
 原「未实现项」更新：目录上传/下载 ✅（本次返工）、拖放上传 ✅（本次返工，
 OS 外部拖入待用户手动确认）。仍未实现：文件复制/移动 UI 入口、本地重命名 UI、

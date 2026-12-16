@@ -89,9 +89,9 @@ pub fn classify_device_error(stderr: &str) -> (DeviceFileErrorKind, String) {
     if lower.contains("permission denied") {
         (
             DeviceFileErrorKind::PermissionDenied,
-            "没有访问权限。普通 ADB Shell（shell 用户）无法访问该目录：\
-             /data/data/<包名> 仅 debuggable 应用可通过 run-as 访问，\
-             其他系统目录需要 root 权限。本工具不会假设设备拥有 root。"
+            "没有访问权限。Android 11+ 限制普通 ADB Shell（shell 用户）访问 \
+             /sdcard/Android/data 等目录。若设备已 root，本工具会自动尝试 su 提权重试；\
+             仍失败说明设备未 root 或 su 被拒绝（部分设备需在 Magisk 中授权 shell）。"
                 .to_string(),
         )
     } else if lower.contains("no such file or directory") {
@@ -403,7 +403,7 @@ mod tests {
     fn 权限错误分类() {
         let (kind, msg) = classify_device_error("ls: /data/data: Permission denied");
         assert_eq!(kind, DeviceFileErrorKind::PermissionDenied);
-        assert!(msg.contains("run-as"));
+        assert!(msg.contains("su"));
 
         let (kind2, msg2) = classify_device_error("ls: /nonexistent: No such file or directory");
         assert_eq!(kind2, DeviceFileErrorKind::NotFound);

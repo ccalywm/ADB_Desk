@@ -141,6 +141,8 @@ ADB_Desk/
      b) 进度轮询任务：500ms 间隔，上传查设备端 stat -c %s、下载查本地文件长度；
         任务离开 Running 状态即自动退出（不留常驻定时器）
   → 状态变化 emit Changed + notify → 底部面板任务 Tab 刷新（进度条/取消/重试按钮）
+  → 落终态时另 emit TaskFinished{serial, direction, succeeded}
+     → 文件浏览器刷新对应一侧列表（上传→设备栏，下载→本地栏，见 3.3a）
 ```
 
 任务记录保留在完成/失败后供查看与重试；「清空已完成」只清除终态任务。
@@ -161,7 +163,15 @@ walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超
   on_drop（ExternalPaths → 外部文件上传；LocalDragPayload → 应用内上传）；
   `local-file-list-area` 挂 DeviceDragPayload → 下载。行级 `.on_drag(payload)`，
   payload 实体在 drag 回调里 `cx.new(|_| payload.clone())` 创建并渲染拖拽预览 chip。
-  下载落地后 1.5s 延迟刷新本地列表（`schedule_local_reload`，等待 adb 文件落盘可见）。
+- **传输后自动刷新（事件驱动，二次返工）**：TransferCenter 落终态时
+  `cx.emit(TransferEvent::TaskFinished { serial, direction, succeeded })`；
+  FileBrowser `subscribe_in` 该事件——上传成功且序列号匹配 → `reload_device`，
+  下载成功 → `reload_local`。取代原先"拖拽下载后 1.5s 定时刷新"的猜测方案
+  （定时方案无法覆盖大文件与非拖拽入口，且上传方向完全漏刷）。
+- **root(su) 权限回退（D-016）**：所有设备端 shell 命令统一经
+  `FileManagerService::run_shell`；permission denied 时探测一次 `su -c id`
+  （按设备缓存于 `Arc<Mutex<HashMap>>`，随 Clone 共享），可用则以 `su -c '<原命令>'`
+  重试。仅覆盖 shell 命令；adb push/pull 不经 shell，其权限失败如实报错。
 
 
 ### 3.4 Logcat 数据流（阶段四实现，架构先行约定）

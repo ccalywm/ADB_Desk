@@ -7,12 +7,14 @@
 // - 危险操作（删除）由 UI 层二次确认后才会调用到这里（约束 3.5-2）。
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::domain::file::{
     DeviceFileErrorKind, FileEntry, LocalEntry, classify_device_error, device_path_join,
     device_path_parent, is_valid_local_path, normalize_device_path, parse_ls_output,
 };
-use crate::infra::process::quote_device_arg;
+use crate::infra::process::{CommandOutput, quote_device_arg};
 use crate::services::adb::{AdbError, AdbService};
 
 /// 文件操作错误（用户可见，中文提示 + 保留原始输出）。
@@ -60,15 +62,73 @@ impl FileError {
     }
 }
 
-/// 设备端文件操作服务。持有 AdbService，无状态（可 Clone）。
+/// 设备端文件操作服务。持有 AdbService，无状态可 Clone
+/// （su 可用性探测结果经 Arc 在所有克隆间共享，每台设备只探测一次）。
 #[derive(Clone)]
 pub struct FileManagerService {
     adb: AdbService,
+    /// 每台设备的 root(su) 可用性缓存：首次权限拒绝时探测一次。
+    su_state: Arc<Mutex<std::collections::HashMap<String, bool>>>,
 }
 
 impl FileManagerService {
     pub fn new(adb: AdbService) -> Self {
-        Self { adb }
+        Self {
+            adb,
+            su_state: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// 探测设备 root（su -c）是否可用。Android 11+ 限制 shell 用户访问
+    /// /sdcard/Android/data 等目录（真机实测 permission denied），
+    /// 已 root 设备（如 Magisk）可用 su 绕过。结果按设备缓存。
+    async fn su_available(&self, serial: &str) -> bool {
+        if let Some(available) = self.su_state.lock().unwrap().get(serial).copied() {
+            return available;
+        }
+        let probe = self
+            .adb
+            .run_with(Some(serial), &["shell", "su -c id"], Duration::from_secs(10))
+            .await;
+        let available = matches!(&probe, Ok(out) if out.stdout.contains("uid=0"));
+        tracing::info!("设备 {serial} root(su) 可用性探测：{available}");
+        self.su_state
+            .lock()
+            .unwrap()
+            .insert(serial.to_string(), available);
+        available
+    }
+
+    /// 执行设备 shell 命令；权限拒绝且设备可用 root 时自动用 `su -c` 重试一次。
+    async fn run_shell(
+        &self,
+        serial: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, FileError> {
+        let first = self
+            .adb
+            .run_with(Some(serial), &["shell", command], timeout)
+            .await;
+        match first {
+            Ok(out) => Ok(out),
+            Err(AdbError::CommandFailed { raw, .. })
+                if raw.to_lowercase().contains("permission denied") =>
+            {
+                if self.su_available(serial).await {
+                    let su_command = format!("su -c {}", quote_device_arg(command));
+                    let out = self
+                        .adb
+                        .run_with(Some(serial), &["shell", &su_command], timeout)
+                        .await?;
+                    tracing::info!("已通过 root(su) 回退访问设备路径：{command}");
+                    return Ok(out);
+                }
+                Err(FileError::device(&raw, ""))
+            }
+            Err(AdbError::CommandFailed { raw, .. }) => Err(FileError::device(&raw, "")),
+            Err(e) => Err(FileError::Adb(e)),
+        }
     }
 
 
@@ -87,10 +147,11 @@ impl FileManagerService {
             format!("{path}/")
         };
         let command = format!("ls -la {}", quote_device_arg(&ls_target));
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        // Android 11+ 限制 shell 用户读取 /sdcard/Android/data 等目录，
+        // run_shell 在权限拒绝时自动以 su -c 回退（设备已 root 才生效）
+        let output = self
+            .run_shell(serial, &command, Duration::from_secs(15))
+            .await?;
         Ok(parse_ls_output(&output.stdout))
     }
 
@@ -98,10 +159,8 @@ impl FileManagerService {
     pub async fn create_dir(&self, serial: &str, path: &str) -> Result<(), FileError> {
         let path = normalize_device_path(path);
         let command = format!("mkdir -p {}", quote_device_arg(&path));
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        self.run_shell(serial, &command, Duration::from_secs(15))
+            .await?;
         Ok(())
     }
 
@@ -113,10 +172,8 @@ impl FileManagerService {
             return Err(FileError::InvalidPath { path });
         }
         let command = format!("rm -rf {}", quote_device_arg(&path));
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        self.run_shell(serial, &command, Duration::from_secs(15))
+            .await?;
         Ok(())
     }
 
@@ -155,10 +212,8 @@ impl FileManagerService {
             quote_device_arg(&from),
             quote_device_arg(&to)
         );
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        self.run_shell(serial, &command, Duration::from_secs(15))
+            .await?;
         Ok(())
     }
 
@@ -166,13 +221,9 @@ impl FileManagerService {
     pub async fn remote_file_size(&self, serial: &str, path: &str) -> Option<u64> {
         let command = format!("stat -c {} {}", quote_device_arg("%s"), quote_device_arg(path));
         let output = self
-            .adb
-            .run_for_device(serial, &["shell", &command])
+            .run_shell(serial, &command, Duration::from_secs(15))
             .await
             .ok()?;
-        if !output.success() {
-            return None;
-        }
         output.stdout.trim().parse::<u64>().ok()
     }
 
@@ -182,17 +233,9 @@ impl FileManagerService {
         let path = normalize_device_path(path);
         let command = format!("du -sk {}", quote_device_arg(&path));
         let output = self
-            .adb
-            .run_with(
-                Some(serial),
-                &["shell", &command],
-                std::time::Duration::from_secs(60),
-            )
+            .run_shell(serial, &command, Duration::from_secs(60))
             .await
             .ok()?;
-        if !output.success() {
-            return None;
-        }
         crate::domain::file::parse_du_sk_bytes(&output.stdout)
     }
 
@@ -201,10 +244,9 @@ impl FileManagerService {
     pub async fn read_remote_text(&self, serial: &str, path: &str) -> Result<String, FileError> {
         let path = normalize_device_path(path);
         let command = format!("cat {}", quote_device_arg(&path));
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        let output = self
+            .run_shell(serial, &command, Duration::from_secs(15))
+            .await?;
         Ok(output.stdout)
     }
 
@@ -235,10 +277,9 @@ impl FileManagerService {
     pub async fn remote_sha256(&self, serial: &str, path: &str) -> Result<String, FileError> {
         let path = normalize_device_path(path);
         let command = format!("sha256sum {}", quote_device_arg(&path));
-        let output = self.adb.run_for_device(serial, &["shell", &command]).await?;
-        if !output.success() {
-            return Err(FileError::device(&output.stderr, &output.stdout));
-        }
+        let output = self
+            .run_shell(serial, &command, Duration::from_secs(60))
+            .await?;
         // 输出格式：<hash>  <path>
         output
             .stdout
