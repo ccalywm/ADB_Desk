@@ -113,13 +113,28 @@ impl ListDelegate for PackageDelegate {
         &mut self,
         ix: IndexPath,
         _window: &mut Window,
-        _cx: &mut Context<PopupListState<Self>>,
+        cx: &mut Context<PopupListState<Self>>,
     ) -> Option<ListItem> {
         let item = self.items.get(ix.row)?;
+        let selected = self.selected == Some(ix);
+        // 候选行必须单行：ListItem 默认 text_base 大字 + 允许换行，长包名在窄
+        // 弹窗内折行后被行高裁剪（KI-017 同源问题）。text_xs + truncate 保证
+        // 一行省略号收尾。
+        // 选中态：ListItem 的背景由主题在 refine_style 之后覆盖（浅色主题下
+        // list_active 与背景几乎同色，肉眼难辨），故另用主色 + 加粗标识当前
+        // 高亮行，保证键盘上下移动时选中项明确可见。
+        let primary = cx.theme().primary;
+        let muted = cx.theme().muted_foreground;
         Some(
             ListItem::new(ix.row)
-                .selected(self.selected == Some(ix))
-                .child(item.clone()),
+                .selected(selected)
+                .child(
+                    Label::new(item.clone())
+                        .text_xs()
+                        .truncate()
+                        .text_color(if selected { primary } else { muted })
+                        .when(selected, |l| l.font_semibold()),
+                ),
         )
     }
 
@@ -1103,9 +1118,10 @@ impl Render for LogcatView {
             .child(level_menu)
             .child(div().w(px(70.)).child(Input::new(&self.pid_input).xsmall()))
             .child(
-                div().w(px(180.)).child(
+                div().w(px(240.)).child(
                     // 进程名输入框挂包名补全弹窗：输入即过滤设备包名列表，
-                    // 回车/点击选中写回（Input::list，HTML <input list> 等价物）
+                    // 回车/点击选中写回（Input::list，HTML <input list> 等价物）。
+                    // 弹窗宽度跟随输入框，240px 尽量多显示长包名。
                     Input::new(&self.process_input)
                         .xsmall()
                         .list(&self.package_list),
