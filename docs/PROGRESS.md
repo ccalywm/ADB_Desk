@@ -282,6 +282,33 @@ SHA-256 双侧对比 UI、10 万条目压测（留待第九阶段）。
    应用过滤后 PID 集合解析生效（显示行数骤减为匹配进程日志）。
 5. 退出零 adb logcat 残留（WM_CLOSE 正常关闭路径复验）。
 
+## 第四阶段二次返工（2026-12-16，git b9fdb1d，响应用户第三轮反馈）
+
+用户反馈：补全弹窗候选文字太大、长包名折行被固定行高裁剪挤压显示不全、
+选中没有效果。
+
+修复内容（ui/pages/logcat.rs PackageDelegate::render_item）：
+
+- [x] H1 **候选行单行小字**：根因是 ListItem 直接 child(裸字符串) 时走默认
+      text_base 大字号且允许换行，长包名在窄弹窗内折行后被行高裁剪
+      （KI-017 同源问题）。改为 `Label.text_xs().truncate()` 单行省略号收尾。
+- [x] H2 **选中态增强**：ListItem 背景高亮由主题 list_active 决定，浅色主题
+      下几乎与背景同色（实测仅 rgb(255,255,255)→(242,248,255)）肉眼难辨；
+      叠加主题主色 + 加粗文字标识当前高亮行。键盘导航经
+      select_item → set_selected_index 回调同步 delegate.selected（已核对
+      组件源码确认链路）。
+- [x] H3 进程名输入框加宽 180→240px（弹窗宽度跟随输入框，长包名可见更多）。
+
+二次返工真机实测（2026-12-16，debug，172.16.14.7:5555，KI-011 纪律零 panic）：
+
+1. 候选单行显示不裁剪（com.android.providers.settings 等完整可读，行距 28px）。
+2. Down×2 像素级验证：第二行背景 rgb(242,248,255) + 文字深色主色加粗
+   rgb(70,23,23)（未选中行灰字 rgb(137,115,115) 白底），选中行明确可辨。
+3. Enter 写回 `com.android.settings` → 回车应用过滤 → 日志
+   「进程 com.android.settings 解析到 PID：{875}」，过滤生效。
+4. WM_CLOSE 退出无 adb logcat 残留；测试 48/48、编译零警告。
+
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
