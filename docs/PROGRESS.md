@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第四阶段已验收通过（2026-12-16，git 5fcbf37）；下一阶段：第五阶段 APK 和应用管理（进行中）**
+- **当前阶段：第五阶段 APK 和应用管理开发完成、真机实测通过（2026-12-16），待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -309,6 +309,82 @@ SHA-256 双侧对比 UI、10 万条目压测（留待第九阶段）。
    「进程 com.android.settings 解析到 PID：{875}」，过滤生效。
 4. WM_CLOSE 退出无 adb logcat 残留；测试 48/48、编译零警告。
 
+## 第五阶段已完成任务（2026-12-16）
+
+- [x] 5.1 `domain/apk.rs`：PackageInfo/AppDetail/PackageScope 模型；
+      `parse_pm_list_packages`（`pm list packages [-3|-s] -U --show-versioncode`
+      组合输出：包名+versionCode+uid，Android 11/13 真机形态一致）、
+      `parse_ps_app_pids`（ps -A 全表一次解析，含 :push 子进程名）、
+      `parse_pm_path`（split APK 多行）、`parse_dumpsys_package`
+      （版本/UID/minSdk/targetSdk/codePath/dataDir/ABI/安装时间/pkgFlags，
+      同行多字段 `versionCode=26 minSdk=23 targetSdk=34` 与含空格时间值均支持，
+      primaryCpuAbi=null 归一）、`parse_dumpsys_permissions`
+      （requested/install/runtime 三段合并，granted 状态）、
+      `parse_launcher_component`（resolve-activity --brief 组件行提取）
+- [x] 5.2 `services/app_service.rs`：ApkManagerService（无状态 Clone，
+      同 FileManagerService 形态）——list_packages/fill_pids/app_detail/pid_of/
+      launch（resolve-activity + am start，monkey 仅兜底：真机实测 monkey 在
+      rk3562/Android 13 不注入事件不可靠，见 D-020）/force_stop/clear_data/
+      uninstall/install（单文件 install -r、多文件 install-multiple -r，
+      600s 超时）/apk_paths；INSTALL_FAILED_* 与 DELETE_FAILED_* 错误码
+      中文解释（存储不足/签名不一致/降级/USB安装限制/test-only 等，
+      原始英文输出保留，约束 3.3-5）
+- [x] 5.3 `ui/pages/apps.rs`：AppsView 实体页（D-014 形态）——
+      虚拟列表（30px 等高：图标/包名/versionCode/UID/PID 运行态着色）、
+      口径切换（第三方/系统/全部，一次命令加载 120 个全量不卡顿）、
+      搜索框子串过滤（渲染时应用，不重查设备）、右侧详情面板
+      （徽标：系统应用/DEBUGGABLE/SPLIT×N/运行中 PID；信息表；
+      APK 路径列表；请求权限 + 已授予状态着色列表，可滚动区 flex_1+min_h_0，
+      KI-014）、操作按钮：启动/停止/导出/清数据/卸载；
+      **卸载与清数据 AlertDialog 二次确认**（约束 3.5-2，系统分区应用
+      额外风险提示）；导出走 TransferCenter.download（统一进度/取消/
+      底部任务面板，每应用独立子目录防 base.apk 同名冲突）；
+      安装走系统文件选择框（可多选 = split，非 .apk 拒绝并提示）
+- [x] 5.4 Root 接线：app_service 持有 + apps_view 懒创建（set_module
+      事件上下文，KI-012）+ observe/select_device 设备跟随（D-015）；
+      pages/mod.rs Apps 分支改占位（实体由 Root 渲染）
+
+## 第五阶段真机实测记录（2026-12-16，Windows，debug 构建，
+172.16.14.7:5555 = rk3562/Android 13，全程 KI-011 验证纪律零 panic）
+
+1. **列表真实数据**：进入页面加载第三方应用 7 个（versionCode/UID/运行 PID
+   三列齐全）；切换「全部应用」口径 120 个秒级加载；搜索 "itc" 过滤为 3 个。
+2. **详情懒加载**：点选应用 → dumpsys+pm path 聚合渲染——版本 3.0.4(code 26)、
+   UID 1000、SDK min23/target34、ABI arm64-v8a、安装/更新时间、codePath、
+   dataDir、APK 路径、DEBUGGABLE 徽标、运行中 PID 徽标、
+   请求权限 24 项/已授予 19 项（授予状态着色）。
+3. **启动**：am start 方案实测成功（日志「已启动应用：com.android.vending
+   （组件 com.android.vending/.AssetBrowserActivity）」）；
+   monkey 方案在真机不注入事件（无 Events injected 输出、应用不启动），
+   已弃用改为 resolve-activity + am start（D-020）。
+4. **强制停止**：点击停止 → 日志「已强制停止」→ 设备端 pidof 为空确认。
+5. **卸载二次确认 + 取消无副作用**（约束 3.5-2）：点卸载 → AlertDialog 弹出
+   （遮罩像素 diff 7198，标题「卸载应用：com.google.android.gms?」+
+   不可撤销警告）→ Escape 取消 → diff 归零、**adb 确认 gms 仍在设备上**。
+6. **卸载确认执行**：安装测试包 li.songe.gkd → UI 选中 → 卸载对话框 →
+   Enter 确认 → 日志「已卸载应用：li.songe.gkd」→ **adb 确认设备端已删除**，
+   列表自动刷新（8→7）。
+7. **清除数据二次确认**：对话框弹出（diff 7777）→ Escape 取消 → 无清除日志、
+   diff 归零（取消路径零副作用）。
+8. **导出 APK**：导出 com.itc.visitationsystem → TransferCenter 任务#1 →
+   本地 Downloads\com.itc.visitationsystem\base.apk 57554544 字节，
+   与设备端 stat 大小逐字节一致。
+9. **安装**：`adb install -r` / `install-multiple` 链路预采样验证 Success
+   （gkd-v1.13.2.apk 全新/覆盖/多文件三形态）；UI 入口走系统文件选择框，
+   安装成功后列表自动刷新（实测 7→8 个）。
+10. **错误分类单测**：INSTALL_FAILED_INSUFFICIENT_STORAGE/UPDATE_INCOMPATIBLE/
+    VERSION_CODE_DOWNGRADE/OLDER_SDK/failed to stat、DELETE_FAILED_INTERNAL_ERROR/
+    DEVICE_POLICY_MANAGER 全部映射中文提示（原始输出保留）。
+11. 编译：debug/release 零警告；单元测试 61/61（第五阶段新增 13 个：
+    apk 域 9 + 服务错误分类 3 + launcher 组件解析 1）。
+12. split APK 说明：两台真机全部 120 个应用均无天然 split 样本（遍历 pm path
+    确认）；多 APK 导出循环与 install-multiple 参数组装由单测覆盖，
+    install-multiple 命令链路真机验证 Success（单 base.apk）。
+
+第五阶段未实现项：应用图标显示（需 pull 图标或 pm dump 解析，暂用类型图标）、
+停用/启用（pm disable-user，系统应用管理留待需求明确）、批量卸载、
+APK 文件本地拖入安装（可经文件管理页拖拽后手动选择安装，暂不重复入口）。
+
 
 ## 已知问题
 
@@ -318,11 +394,6 @@ KI-012（主线程栈溢出）/ KI-013（h_flex 高度塌缩）为第三阶段�
 
 ## 下一步（唯一）
 
-**第四阶段已验收通过（2026-12-16），进入第五阶段：APK 和应用管理。**
-任务范围（DEVELOPMENT_PLAN 第五阶段）：安装（adb install / install-multiple
-支持 Split APK）、覆盖安装、卸载（二次确认）、已安装应用列表
-（`pm list packages` + dumpsys 补充版本信息，按需加载）、搜索、
-启动（monkey/am start）、强制停止、清除数据（二次确认）、
-PID/UID/debuggable 查看、权限查看、导出 APK（pm path + pull）。
-严格遵守：危险操作二次确认（约束 3.5-2）、列表按需加载不卡顿、
-应用信息真实来自设备（禁止模拟数据）。
+**第五阶段已开发完成并真机实测通过（2026-12-16），等待用户验收。**
+验收通过后进入第六阶段：设备信息和 ADB 终端（详见 DEVELOPMENT_PLAN.md 第六阶段）。
+未经用户确认不得跨阶段实现。

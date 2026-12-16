@@ -267,3 +267,17 @@
   3. 行容器加 `.overflow_hidden()` 作为最后一道防线。
 - **教训：** 给文本列设固定宽度时必须同时考虑"内容超宽时的行为"——
   gpui 默认是换行而不是裁剪，与 HTML 表格单元格直觉不同。
+
+## KI-018 monkey 启动应用在部分设备静默失败（已规避）
+
+- **记录日期：** 2026-12-16（第五阶段真机实测发现）
+- **问题描述：** `monkey -p <pkg> -c android.intent.category.LAUNCHER 1` 在
+  rk3562（Android 13）上输出停在 `** SYS_KEYS has no physical keys but with
+  factor 2.0%.`，**不注入事件、不启动应用，却返回退出码 0**——无 Events injected
+  行、无报错。用户点击"启动"后应用毫无反应且无从判断失败，属静默失败。
+- **复现条件：** 该机型/ROM 上通过 adb shell 调 monkey 拉起 LAUNCHER。
+- **影响范围：** 应用管理「启动」功能。
+- **当前状态：** 已规避（改用 `cmd package resolve-activity --brief` 解析组件
+  + `am start -n` 启动，真机稳定；monkey 仅在解析不到组件时兜底。详见 D-020）。
+- **解决方案/后续计划：** 启动能力不依赖 monkey；成败以 resolve-activity 是否
+  返回组件、am start 输出是否含 Error 判定，无 LAUNCHER 入口的应用给出中文提示。

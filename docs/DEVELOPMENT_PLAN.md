@@ -134,15 +134,29 @@ KI-017）、PID/TID/级别/Tag 列显示开关（持久化到配置 [logcat_view
 停止/切设备/断线后进程正确清理；过滤实时生效；导出文件内容与显示一致。
 （五项已全部真机实测通过，实测记录见 PROGRESS.md 第四阶段章节。）
 
-### 第五阶段：APK 和应用管理（进行中）
+### 第五阶段：APK 和应用管理（开发完成，真机实测通过，待用户验收）
 
 任务：安装（adb install / install-multiple 支持 Split APK）、覆盖安装、卸载（二次确认）、
 已安装应用列表（`pm list packages` + dumpsys 补充版本信息，按需加载）、搜索、
 启动（monkey/am start）、强制停止、清除数据（二次确认）、PID/UID/debuggable 查看、
 权限查看、导出 APK（pm path + pull）。
 
+**实际完成范围（2026-12-16，详见 PROGRESS.md）：** 应用列表（第三方/系统/全部
+三口径，versionCode/UID/运行 PID 真实数据）、包名搜索过滤、详情懒加载
+（dumpsys package + pm path：版本/UID/SDK/ABI/安装时间/codePath/dataDir/
+pkgFlags 派生 DEBUGGABLE/SPLIT 徽标、请求权限与授予状态）、启动
+（resolve-activity + am start，monkey 真机不可靠已弃用，D-020）、强制停止、
+清除数据（AlertDialog 二次确认）、卸载（二次确认 + 系统分区额外风险提示）、
+安装（系统文件选择框，单文件 install -r / 多选 install-multiple -r 覆盖安装）、
+导出 APK（pm path → TransferCenter 统一传输通道，逐字节一致实测）；
+INSTALL_FAILED_*/DELETE_FAILED_* 错误码中文解释。
+未实现项：应用图标显示、停用/启用（pm disable-user）、批量卸载、拖入安装。
+
 **验收标准：** 真机可安装/卸载测试 APK；split APK 安装成功；列表按需加载不卡顿；
 危险操作均有二次确认；应用信息真实来自设备。
+（实测：gkd 测试包 UI 内安装→卸载全流程通过；120 个全量列表秒级加载；
+卸载/清数据确认对话框弹出与取消零副作用均验证；两台真机 120 应用无天然
+split 样本，install-multiple 命令链路真机验证 + 多 APK 导出循环单测覆盖。）
 
 ### 第六阶段：设备信息和 ADB 终端
 

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig};
 use crate::services::adb::locator::parse_adb_version;
 use crate::services::adb::{AdbLocator, AdbService};
+use crate::services::app_service::ApkManagerService;
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::file_service::FileManagerService;
 use crate::services::logcat_service::LogcatService;
@@ -71,6 +72,10 @@ pub struct Root {
     logcat_service: Entity<LogcatService>,
     /// Logcat 页面实体（首次进入 Logcat 页时在 set_module 中懒创建）。
     logcat_view: Option<Entity<crate::ui::pages::logcat::LogcatView>>,
+    /// APK 管理服务（阶段五，无状态 Clone 共享 adb 路径）。
+    app_service: ApkManagerService,
+    /// 应用管理页面实体（首次进入应用管理页时在 set_module 中懒创建）。
+    apps_view: Option<Entity<crate::ui::pages::apps::AppsView>>,
     /// ADB 检测结果快照（UI 展示用）。
     adb_info: AdbInfo,
     /// 事件订阅（持有防止提前释放，字段本身不读取）。
@@ -89,11 +94,13 @@ impl Root {
         // 缓存容量来自配置（约束 3.2-5，服务内部再钳制到 1k~1M）。
         let logcat_capacity = config.logcat_buffer_capacity;
         let logcat_service =
-            cx.new(|_| LogcatService::new(adb, logcat_capacity));
+            cx.new(|_| LogcatService::new(adb.clone(), logcat_capacity));
+        // APK 管理服务（阶段五，无状态 Clone，共享 adb 路径）。
+        let app_service = ApkManagerService::new(adb);
 
         // 设备服务 notify → 刷新界面（数据到达驱动，无轮询）。
         // observe 回调处于事件上下文（非渲染期），可安全 update 子实体：
-        // 目标设备变化时同步给已懒创建的文件管理器与 Logcat 页（KI-012：禁止在 render 中 update 实体）。
+        // 目标设备变化时同步给已懒创建的文件管理器/Logcat/应用管理页（KI-012）。
         let observe_sub = cx.observe(&device_service, |root, _device_service, cx| {
             let serial = root.selected_device_serial(cx);
             if let Some(browser) = &root.file_browser {
@@ -101,7 +108,11 @@ impl Root {
             }
             // Logcat 跟随全局设备切换：运行中会杀旧进程、清缓存、按新设备重启（会话隔离）
             if let Some(view) = &root.logcat_view {
-                view.update(cx, |view, cx| view.sync_serial(serial, cx));
+                view.update(cx, |view, cx| view.sync_serial(serial.clone(), cx));
+            }
+            // 应用管理跟随全局设备切换：重新加载应用列表
+            if let Some(view) = &root.apps_view {
+                view.update(cx, |view, cx| view.sync(serial, cx));
             }
             cx.notify();
         });
@@ -126,6 +137,8 @@ impl Root {
             file_browser: None,
             logcat_service,
             logcat_view: None,
+            app_service,
+            apps_view: None,
             adb_info: AdbInfo::default(),
             _subscriptions: vec![observe_sub, event_sub, transfer_sub],
         };
@@ -165,7 +178,7 @@ impl Root {
             .map(|d| d.serial.clone())
     }
 
-    /// 切换全局当前设备（顶栏下拉选择；持久化并同步到文件管理/Logcat 页）。
+    /// 切换全局当前设备（顶栏下拉选择；持久化并同步到文件管理/Logcat/应用管理页）。
     pub fn select_device(&mut self, serial: String, cx: &mut Context<Self>) {
         self.config.selected_device = Some(serial.clone());
         self.config.save();
@@ -174,7 +187,10 @@ impl Root {
             browser.update(cx, |browser, cx| browser.sync(Some(serial.clone()), cx));
         }
         if let Some(view) = &self.logcat_view {
-            view.update(cx, |view, cx| view.sync_serial(Some(serial), cx));
+            view.update(cx, |view, cx| view.sync_serial(Some(serial.clone()), cx));
+        }
+        if let Some(view) = &self.apps_view {
+            view.update(cx, |view, cx| view.sync(Some(serial), cx));
         }
         cx.notify();
     }
@@ -423,6 +439,15 @@ impl Root {
                 view.update(cx, |view, cx| view.activate(serial, cx));
             }
         }
+        if module == ModulePage::Apps && self.apps_view.is_none() {
+            let serial = self.selected_device_serial(cx);
+            let app_service = self.app_service.clone();
+            let transfers = self.transfer_center.clone();
+            let view = cx.new(|cx| {
+                crate::ui::pages::apps::AppsView::new(app_service, transfers, serial, window, cx)
+            });
+            self.apps_view = Some(view);
+        }
         cx.notify();
     }
 
@@ -544,6 +569,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Logcat => match &self.logcat_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::Apps => match &self.apps_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

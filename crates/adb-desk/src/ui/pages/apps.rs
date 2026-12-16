@@ -1,19 +1,1354 @@
-// 模块 D：APK 与应用管理（占位页面，第五阶段实现）。
-use gpui::AnyElement;
+// 模块 D：APK 与应用管理（第五阶段）。
+//
+// 形态与文件管理/Logcat 一致（D-014）：实体页面 + ListState 虚拟列表，
+// Root 在 set_module 事件上下文懒创建（KI-012：禁止渲染期创建实体）。
+//
+// 数据来源全部为设备真实查询（禁止模拟数据）：
+// - 列表 `pm list packages [-3|-s] -U --show-versioncode` + 一次 `ps -A` 填 PID；
+// - 详情 `dumpsys package` + `pm path`（选中时懒加载，不预取全部应用）；
+// - 导出 APK 走 TransferCenter.download（统一进度/取消/底部任务面板）。
+//
+// 危险操作二次确认（约束 3.5-2）：卸载、清除数据均弹 AlertDialog，
+// 用户确认后才调用服务；取消路径不产生任何设备副作用。
+//
+// 渲染纪律（KI-011/012/013/014）：
+// - 渲染期只读其他实体（service 不在当前实体链上），禁止 read_with Root；
+// - 行数据在 render 中克隆快照传入行闭包；
+// - 布局只用 v_flex/h_flex；需要全高子元素的 h_flex 行加 items_stretch；
+// - overflow_y_scrollbar 的容器必须 flex_1 + min_h_0（权限列表区）。
 
-use crate::ui::pages::placeholder::placeholder;
+use gpui::{
+    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, list, px,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::AlertDialog;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 
-pub fn render() -> AnyElement {
-    placeholder(
-        "应用管理",
-        "第五阶段",
-        &[
-            "安装 APK（含覆盖安装与 Split APK / install-multiple）",
-            "卸载应用（危险操作二次确认）",
-            "已安装应用列表：应用名、包名、版本名、版本号、安装时间",
-            "启动应用、强制停止、清除数据（二次确认）",
-            "查看 PID / UID / debuggable 状态 / 权限",
-            "导出设备上的 APK 文件",
-        ],
-    )
+use crate::domain::apk::{AppDetail, PackageInfo, PackageScope};
+use crate::services::app_service::{default_export_dir, is_apk_file, ApkManagerService};
+use crate::services::transfer::TransferCenter;
+
+/// 行高（虚拟列表统一行高，与文件管理器一致）。
+const ROW_HEIGHT: f32 = 30.0;
+
+/// 详情面板宽度。
+const DETAIL_WIDTH: f32 = 420.0;
+
+/// 页面实体：APK 与应用管理。
+pub struct AppsView {
+    service: ApkManagerService,
+    transfers: Entity<TransferCenter>,
+
+    /// 目标设备（跟随全局选择，D-015）
+    serial: Option<String>,
+    /// 列表查询口径（第三方/系统/全部）
+    scope: PackageScope,
+    /// 全部条目（当前口径，真实设备数据）
+    packages: Vec<PackageInfo>,
+    /// 加载状态与错误（中文）
+    loading: bool,
+    error: Option<SharedString>,
+    /// 列表虚拟滚动状态
+    list_state: ListState,
+    /// 搜索框（包名子串过滤，渲染时应用，不重新查询设备）
+    search: Entity<InputState>,
+
+    /// 选中包名
+    selected: Option<String>,
+    /// 选中应用的详情（懒加载：dumpsys + pm path）
+    detail: Option<AppDetail>,
+    detail_loading: bool,
+    detail_error: Option<SharedString>,
+
+    /// 进行中的操作描述（状态栏显示，如"正在安装…"）
+    busy_text: Option<SharedString>,
+
+    _subs: Vec<Subscription>,
+}
+
+impl AppsView {
+    /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
+    pub fn new(
+        service: ApkManagerService,
+        transfers: Entity<TransferCenter>,
+        serial: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        tracing::info!("应用管理页创建：目标设备={serial:?}");
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索包名…"));
+
+        let mut view = Self {
+            service,
+            transfers,
+            serial,
+            scope: PackageScope::ThirdParty,
+            packages: Vec::new(),
+            loading: false,
+            error: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            search: search.clone(),
+            selected: None,
+            detail: None,
+            detail_loading: false,
+            detail_error: None,
+            busy_text: None,
+            _subs: Vec::new(),
+        };
+
+        // 搜索输入 → 重渲染（过滤在渲染时应用，不重新请求设备）
+        view._subs.push(cx.subscribe_in(
+            &search,
+            window,
+            |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        view.reload(cx);
+        view
+    }
+
+    /// 同步目标设备（Root 的 observe/select_device 回调调用，非渲染期）。
+    pub fn sync(&mut self, serial: Option<String>, cx: &mut Context<Self>) {
+        if self.serial != serial {
+            self.serial = serial;
+            self.selected = None;
+            self.detail = None;
+            self.reload(cx);
+        }
+    }
+
+    // ---- 数据加载 ----
+
+    /// 重新加载应用列表（一次 pm list + 一次 ps -A 填 PID；按需加载不轮询）。
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            self.error = Some("没有可用的在线设备，请先在设备管理页连接设备。".into());
+            self.packages.clear();
+            self.sync_list_count(cx);
+            return;
+        };
+        let scope = self.scope;
+        let service = self.service.clone();
+        self.loading = true;
+        self.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut packages = match service.list_packages(&serial, scope).await {
+                Ok(list) => list,
+                Err(err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.loading = false;
+                        view.packages.clear();
+                        view.error = Some(err.to_string().into());
+                        view.sync_list_count(cx);
+                    });
+                    return;
+                }
+            };
+            // PID 填充失败不阻塞列表展示（ps 可能因设备繁忙失败）
+            if let Err(err) = service.fill_pids(&serial, &mut packages).await {
+                tracing::warn!("填充应用 PID 失败（列表仍显示）：{err}");
+            }
+            let count = packages.len();
+            let _ = this.update(cx, |view, cx| {
+                view.loading = false;
+                view.packages = packages;
+                tracing::info!("应用列表加载成功：{count} 个（{}）", scope.label());
+                // 选中项可能已不在新列表（卸载后）
+                if let Some(selected) = &view.selected {
+                    if !view.packages.iter().any(|p| &p.package == selected) {
+                        view.selected = None;
+                        view.detail = None;
+                    }
+                }
+                view.sync_list_count(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 同步行数（搜索过滤后的数量）并刷新。
+    fn sync_list_count(&mut self, cx: &mut Context<Self>) {
+        let count = self.filtered_packages(cx).len();
+        if self.list_state.item_count() != count {
+            self.list_state
+                .reset_with_uniform_height(count, px(ROW_HEIGHT));
+        }
+        cx.notify();
+    }
+
+    /// 搜索过滤后的条目（渲染与行闭包共用；子串匹配不区分大小写）。
+    fn filtered_packages(&self, cx: &App) -> Vec<PackageInfo> {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let mut list: Vec<PackageInfo> = if query.is_empty() {
+            self.packages.clone()
+        } else {
+            self.packages
+                .iter()
+                .filter(|p| p.package.to_lowercase().contains(&query))
+                .cloned()
+                .collect()
+        };
+        list.sort_by(|a, b| a.package.cmp(&b.package));
+        list
+    }
+
+    /// 加载选中应用详情（dumpsys + pm path，懒加载；结果过期即丢弃）。
+    fn load_detail(&mut self, package: String, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        let service = self.service.clone();
+        self.detail_loading = true;
+        self.detail_error = None;
+        self.detail = None;
+        cx.notify();
+
+        let wanted = package.clone();
+        cx.spawn(async move |this, cx| {
+            let result = service.app_detail(&serial, &package).await;
+            let _ = this.update(cx, |view, cx| {
+                view.detail_loading = false;
+                // 选中项已切换则丢弃过期结果（防止旧查询覆盖新选择）
+                if view.selected.as_deref() != Some(wanted.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(detail) => view.detail = Some(detail),
+                    Err(err) => view.detail_error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 列表交互 ----
+
+    fn select_package(&mut self, package: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(package.as_str()) {
+            return;
+        }
+        self.selected = Some(package.clone());
+        self.load_detail(package, cx);
+        cx.notify();
+    }
+
+    fn set_scope(&mut self, scope: PackageScope, cx: &mut Context<Self>) {
+        if self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        self.selected = None;
+        self.detail = None;
+        self.reload(cx);
+    }
+
+    // ---- 操作（全部异步；危险操作由二次确认对话框进入） ----
+
+    /// 启动应用。
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        self.busy_text = Some(format!("正在启动 {package}…").into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service.launch(&serial, &package).await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        tracing::info!("已启动应用：{package}");
+                        view.refresh_pid(cx);
+                        return;
+                    }
+                    Err(err) => view.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 强制停止应用。
+    fn force_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        self.busy_text = Some(format!("正在停止 {package}…").into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service.force_stop(&serial, &package).await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        tracing::info!("已强制停止：{package}");
+                        view.refresh_pid(cx);
+                        return;
+                    }
+                    Err(err) => view.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 清除应用数据（AlertDialog 确认后调用，约束 3.5-2）。
+    fn clear_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        self.busy_text = Some(format!("正在清除 {package} 数据…").into());
+        cx.notify();
+        // 回调里需要 window 弹通知：用 update_in（禁止捕获方法参数 &mut Window）
+        cx.spawn(async move |this, cx| {
+            let result = service.clear_data(&serial, &package).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        tracing::info!("已清除应用数据：{package}");
+                        window.push_notification(
+                            Notification::success(format!("已清除 {package} 的数据")),
+                            cx,
+                        );
+                    }
+                    Err(err) => view.error = Some(err.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 卸载应用（AlertDialog 确认后调用，约束 3.5-2）。
+    fn uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        self.busy_text = Some(format!("正在卸载 {package}…").into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service.uninstall(&serial, &package).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        tracing::info!("已卸载应用：{package}");
+                        window.push_notification(
+                            Notification::success(format!("已卸载 {package}")),
+                            cx,
+                        );
+                        view.selected = None;
+                        view.detail = None;
+                        view.reload(cx);
+                    }
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 刷新选中应用的 PID（启动/停止后更新运行状态显示）。
+    fn refresh_pid(&mut self, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            return;
+        };
+        let service = self.service.clone();
+        cx.spawn(async move |this, cx| {
+            let pid = service.pid_of(&serial, &package).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(pkg) = view.packages.iter_mut().find(|p| p.package == package) {
+                    pkg.pid = pid;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 导出选中应用的 APK（split 应用逐个入传输队列，进度见底部任务面板）。
+    fn export_apk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        let transfers = self.transfers.clone();
+        self.busy_text = Some(format!("正在查询 {package} 的 APK 路径…").into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = service.apk_paths(&serial, &package).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                let paths = match result {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                // 每个应用导出到独立子目录（不同应用的 base.apk 同名不冲突）
+                let target_dir = default_export_dir().join(&package);
+                if let Err(err) = std::fs::create_dir_all(&target_dir) {
+                    view.error = Some(format!("创建导出目录失败：{err}").into());
+                    cx.notify();
+                    return;
+                }
+                let count = paths.len();
+                for remote in paths {
+                    transfers.update(cx, |center, cx| {
+                        center.download(serial.clone(), remote, target_dir.clone(), false, cx);
+                    });
+                }
+                tracing::info!(
+                    "导出 APK：{package}（{count} 个文件 → {}）",
+                    target_dir.display()
+                );
+                window.push_notification(
+                    Notification::info(format!(
+                        "已加入 {count} 个导出任务，进度见底部「任务进度」，目标：{}",
+                        target_dir.display()
+                    )),
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 安装 APK：系统文件选择框（可多选；多选即 split 安装，-r 覆盖安装保留数据）。
+    fn pick_and_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            self.notify_warn(window, "没有可用的在线设备，无法安装", cx);
+            return;
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要安装的 APK（可多选，多选按 Split APK 安装）".into()),
+        });
+        let service = self.service.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return, // 用户取消或对话框失败：无任何副作用
+            };
+            if picked.is_empty() {
+                return;
+            }
+            // 校验全部为 .apk 文件（本地路径经 argv 直传 adb，不经 shell）
+            let invalid: Vec<String> = picked
+                .iter()
+                .filter(|p| !is_apk_file(p))
+                .map(|p| p.display().to_string())
+                .collect();
+            if !invalid.is_empty() {
+                let _ = this.update(cx, |view, cx| {
+                    view.error = Some(
+                        format!("以下文件不是 APK，已取消安装：{}", invalid.join("、")).into(),
+                    );
+                    cx.notify();
+                });
+                return;
+            }
+            let names: Vec<String> = picked
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect();
+            let label = names.join(", ");
+            let _ = this.update(cx, |view, cx| {
+                view.busy_text = Some(format!("正在安装 {label}…").into());
+                view.error = None;
+                cx.notify();
+            });
+            let result = service.install(&serial, &picked).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(format!("安装成功：{label}")),
+                            cx,
+                        );
+                        view.reload(cx);
+                    }
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- 二次确认对话框（约束 3.5-2） ----
+
+    /// 卸载确认对话框。
+    fn confirm_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(package) = self.selected.clone() else {
+            self.notify_warn(window, "请先选择要卸载的应用", cx);
+            return;
+        };
+        // 系统分区应用给出额外风险提示（真实数据判断，不假设可卸载）
+        let system_warning = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.code_path.clone())
+            .filter(|path| path.starts_with("/system") || path.starts_with("/vendor")
+                || path.starts_with("/product") || path.starts_with("/odm"))
+            .map(|_| "该应用位于系统分区，卸载可能失败或影响系统功能。");
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let this = this.clone();
+            let package = package.clone();
+            alert
+                .title(format!("卸载应用：{package}？"))
+                .width(px(460.))
+                .when_some(system_warning, |a, text| {
+                    a.description(text.to_string())
+                })
+                .description("卸载将删除该应用及其全部数据，此操作不可撤销。")
+                .show_cancel(true)
+                .ok_text("卸载")
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| view.uninstall(window, cx));
+                    true
+                })
+        });
+    }
+
+    /// 清除数据确认对话框。
+    fn confirm_clear_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(package) = self.selected.clone() else {
+            self.notify_warn(window, "请先选择要清除数据的应用", cx);
+            return;
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let this = this.clone();
+            let package = package.clone();
+            alert
+                .title(format!("清除应用数据：{package}？"))
+                .width(px(460.))
+                .description("将删除该应用的全部本地数据、缓存与登录状态，等同首次安装，此操作不可撤销。")
+                .show_cancel(true)
+                .ok_text("清除数据")
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| view.clear_data(window, cx));
+                    true
+                })
+        });
+    }
+
+    // ---- 辅助 ----
+
+    /// 当前操作目标（设备 + 选中包名）。
+    fn target(&self) -> Option<(String, String)> {
+        Some((self.serial.clone()?, self.selected.clone()?))
+    }
+
+    fn notify_warn(&mut self, window: &mut Window, message: &str, cx: &mut Context<Self>) {
+        window.push_notification(Notification::warning(message), cx);
+        cx.notify();
+    }
+}
+
+impl Render for AppsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+
+        let rows = self.filtered_packages(cx);
+        if self.list_state.item_count() != rows.len() {
+            self.list_state
+                .reset_with_uniform_height(rows.len(), px(ROW_HEIGHT));
+        }
+
+        let weak = cx.weak_entity();
+        let selected = self.selected.clone();
+        let scope = self.scope;
+        let serial_text = self.serial.clone().unwrap_or_else(|| "无设备".to_string());
+        let loading = self.loading;
+        let error = self.error.clone();
+        let busy = self.busy_text.clone();
+        let total = self.packages.len();
+        let shown = rows.len();
+        let empty = !loading && self.packages.is_empty();
+        let no_device = self.serial.is_none();
+
+        // ---------- 左侧：应用列表 ----------
+        let list_pane = {
+            let weak_rows = weak.clone();
+            let app_list = list(self.list_state.clone(), move |ix, _window, _cx| {
+                let Some(pkg) = rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                let name = pkg.package.clone();
+                let is_selected = selected.as_deref() == Some(name.as_str());
+                let click_weak = weak_rows.clone();
+                let click_name = name.clone();
+
+                let version = pkg
+                    .version_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                let uid_text = pkg
+                    .uid
+                    .map(|u| format!("{u}"))
+                    .unwrap_or_else(|| "—".to_string());
+                let running = pkg.pid.is_some();
+                let pid_text = pkg
+                    .pid
+                    .map(|p| format!("{p}"))
+                    .unwrap_or_else(|| "未运行".to_string());
+
+                h_flex()
+                    .id(SharedString::from(format!("app-row-{name}")))
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(is_selected, |this| this.bg(accent))
+                    .on_click(move |_, _, cx| {
+                        let _ = click_weak.update(cx, |view, cx| {
+                            view.select_package(click_name.clone(), cx)
+                        });
+                    })
+                    .child(
+                        Icon::new(if pkg.is_system {
+                            IconName::Shield
+                        } else {
+                            IconName::AppWindow
+                        })
+                        .xsmall()
+                        .text_color(if pkg.is_system { muted_fg } else { success }),
+                    )
+                    .child(
+                        Label::new(name)
+                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        Label::new(version)
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w(px(120.))
+                            .flex_none(),
+                    )
+                    .child(
+                        Label::new(uid_text)
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w(px(60.))
+                            .flex_none(),
+                    )
+                    .child(
+                        Label::new(pid_text)
+                            .text_xs()
+                            .text_color(if running { success } else { muted_fg })
+                            .w(px(70.))
+                            .flex_none(),
+                    )
+                    .into_any_element()
+            });
+
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .border_1()
+                .border_color(border)
+                .rounded_lg()
+                .overflow_hidden()
+                .bg(theme_bg)
+                // 列标题行
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(Icon::new(IconName::AppWindow).xsmall().text_color(muted_fg))
+                        .child(
+                            Label::new("包名")
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(Label::new("版本").text_xs().text_color(muted_fg).w(px(120.)).flex_none())
+                        .child(Label::new("UID").text_xs().text_color(muted_fg).w(px(60.)).flex_none())
+                        .child(Label::new("进程").text_xs().text_color(muted_fg).w(px(70.)).flex_none()),
+                )
+                // 列表区（空态时显示居中提示）
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .child(app_list.size_full())
+                        .when(empty, |this| {
+                            this.child(
+                                v_flex()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(IconName::AppWindow)
+                                            .large()
+                                            .text_color(muted_fg),
+                                    )
+                                    .child(
+                                        Label::new(if no_device {
+                                            "没有可用的在线设备，请先连接设备"
+                                        } else {
+                                            "当前口径下没有应用，可切换口径或点击刷新"
+                                        })
+                                        .text_sm()
+                                        .text_color(muted_fg),
+                                    ),
+                            )
+                        }),
+                )
+        };
+
+        // ---------- 右侧：详情面板 ----------
+        let detail_pane = self.render_detail(&weak, cx);
+
+        // ---------- 工具栏 ----------
+        let weak_refresh = weak.clone();
+        let weak_scope = weak.clone();
+        let weak_install = weak.clone();
+        let scope_label = scope.label();
+
+        let toolbar = h_flex()
+            .w_full()
+            .h(px(34.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                Button::new("apps-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label("刷新")
+                    .disabled(loading)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_refresh.update(cx, |view, cx| view.reload(cx));
+                    }),
+            )
+            .child(
+                Button::new("apps-scope")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Funnel)
+                    .label(scope_label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                        let mut menu = menu.min_w(px(180.));
+                        for option in [
+                            PackageScope::ThirdParty,
+                            PackageScope::System,
+                            PackageScope::All,
+                        ] {
+                            let weak = weak_scope.clone();
+                            let is_current = option == scope;
+                            menu = menu.item(
+                                PopupMenuItem::new(format!(
+                                    "{}{}",
+                                    if is_current { "✓ " } else { "" },
+                                    option.label()
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| view.set_scope(option, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(200.))
+                    .child(Input::new(&self.search).xsmall().cleanable(true)),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("apps-install")
+                    .primary()
+                    .xsmall()
+                    .icon(IconName::Upload)
+                    .label("安装 APK")
+                    .tooltip("选择一个或多个 APK 安装（多选按 Split APK 处理，覆盖安装保留数据）")
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            weak_install.update(cx, |view, cx| view.pick_and_install(window, cx));
+                    }),
+            );
+
+        // ---------- 状态栏 ----------
+        let status_text = if loading {
+            format!("正在加载应用列表（{serial_text}）…")
+        } else {
+            format!("设备 {serial_text} ｜ {scope_label} {total} 个 ｜ 当前显示 {shown} 个")
+        };
+        let status_bar = h_flex()
+            .w_full()
+            .h(px(24.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .child(
+                Label::new(status_text)
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .flex_none(),
+            )
+            .when_some(busy, |this, text| {
+                this.child(
+                    Label::new(text.to_string())
+                        .text_xs()
+                        .text_color(warning)
+                        .flex_none(),
+                )
+            })
+            .when_some(error, |this, err| {
+                this.child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                        .child(
+                            Label::new(err.to_string())
+                                .text_xs()
+                                .text_color(danger)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        ),
+                )
+            });
+
+        // ---------- 主体 ----------
+        v_flex()
+            .size_full()
+            .bg(theme_bg)
+            .child(toolbar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .items_stretch()
+                    .child(list_pane)
+                    .child(detail_pane),
+            )
+            .child(status_bar)
+    }
+}
+
+impl AppsView {
+    /// 右侧详情面板（无选中时显示提示；选中时懒加载 dumpsys 结果）。
+    fn render_detail(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme_bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+
+        let Some(package) = self.selected.clone() else {
+            return v_flex()
+                .w(px(DETAIL_WIDTH))
+                .h_full()
+                .border_1()
+                .border_color(border)
+                .rounded_lg()
+                .overflow_hidden()
+                .bg(theme_bg)
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(Icon::new(IconName::Info).large().text_color(muted_fg))
+                .child(
+                    Label::new("选择左侧应用查看详情")
+                        .text_sm()
+                        .text_color(muted_fg),
+                )
+                .into_any_element();
+        };
+
+        // 运行状态取列表中的 PID（启动/停止后已刷新）
+        let running_pid = self
+            .packages
+            .iter()
+            .find(|p| p.package == package)
+            .and_then(|p| p.pid);
+        let is_system = self
+            .packages
+            .iter()
+            .find(|p| p.package == package)
+            .map(|p| p.is_system)
+            .unwrap_or(false);
+
+        let weak_launch = weak.clone();
+        let weak_stop = weak.clone();
+        let weak_clear = weak.clone();
+        let weak_uninstall = weak.clone();
+        let weak_export = weak.clone();
+
+        // 操作按钮行（卸载/清数据走二次确认对话框，约束 3.5-2）
+        let actions = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                Button::new("app-launch")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Play)
+                    .label("启动")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_launch.update(cx, |view, cx| view.launch(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("app-stop")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Square)
+                    .label("停止")
+                    .tooltip("am force-stop 强制停止应用进程")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_stop.update(cx, |view, cx| view.force_stop(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("app-export")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Download)
+                    .label("导出")
+                    .tooltip("导出 APK 到本地下载目录（split 应用逐个导出，进度见底部任务面板）")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_export.update(cx, |view, cx| view.export_apk(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("app-clear")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Eraser)
+                    .label("清数据")
+                    .tooltip("危险操作：需二次确认")
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            weak_clear.update(cx, |view, cx| view.confirm_clear_data(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("app-uninstall")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Trash)
+                    .label("卸载")
+                    .tooltip("危险操作：需二次确认")
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            weak_uninstall.update(cx, |view, cx| view.confirm_uninstall(window, cx));
+                    }),
+            );
+
+        // 徽标行：系统应用 / debuggable / split / 运行中
+        let badges = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .when(is_system, |this| this.child(badge("系统应用", muted_fg)))
+            .when(
+                self.detail.as_ref().map(|d| d.is_debuggable()).unwrap_or(false),
+                |this| this.child(badge("DEBUGGABLE", warning)),
+            )
+            .when(
+                self.detail.as_ref().map(|d| d.is_split()).unwrap_or(false),
+                |this| {
+                    this.child(badge(
+                        &format!(
+                            "SPLIT ×{}",
+                            self.detail.as_ref().map(|d| d.apk_paths.len()).unwrap_or(0)
+                        ),
+                        success,
+                    ))
+                },
+            )
+            .when_some(running_pid, |this, pid| {
+                this.child(badge(&format!("运行中 PID {pid}"), success))
+            });
+
+        // 详情内容（加载中/错误/成功三态）
+        let body: gpui::AnyElement = if self.detail_loading {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_3()
+                .gap_1()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::RefreshCw).large().text_color(muted_fg))
+                .child(Label::new("正在查询应用信息…").text_xs().text_color(muted_fg))
+                .into_any_element()
+        } else if let Some(err) = &self.detail_error {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_3()
+                .gap_1()
+                .items_start()
+                .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
+                .child(
+                    Label::new(err.to_string())
+                        .text_xs()
+                        .text_color(danger)
+                        .w_full(),
+                )
+                .into_any_element()
+        } else if let Some(detail) = &self.detail {
+            self.render_detail_body(detail, running_pid, cx)
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_3()
+                .items_center()
+                .justify_center()
+                .child(Label::new("暂无详情").text_xs().text_color(muted_fg))
+                .into_any_element()
+        };
+
+        v_flex()
+            .w(px(DETAIL_WIDTH))
+            .h_full()
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(theme_bg)
+            // 标题
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::Package).xsmall().text_color(muted_fg))
+                    .child(
+                        Label::new(package)
+                            .text_sm()
+                            .font_semibold()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(badges)
+            .child(actions)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 详情主体：信息表 + APK 路径 + 权限列表（权限区可滚动）。
+    fn render_detail_body(
+        &self,
+        detail: &AppDetail,
+        running_pid: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let muted_bg = cx.theme().muted;
+        let border = cx.theme().border;
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let rows: Vec<(&str, String)> = vec![
+            (
+                "版本",
+                match (detail.version_name.as_deref(), detail.version_code) {
+                    (Some(name), Some(code)) => format!("{name}（code {code}）"),
+                    (Some(name), None) => name.to_string(),
+                    (None, Some(code)) => format!("versionCode {code}"),
+                    (None, None) => "—".to_string(),
+                },
+            ),
+            (
+                "UID",
+                detail.uid.map(|u| u.to_string()).unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "PID",
+                running_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "未运行".into()),
+            ),
+            (
+                "SDK",
+                match (detail.min_sdk, detail.target_sdk) {
+                    (Some(min), Some(target)) => format!("min {min} / target {target}"),
+                    _ => "—".to_string(),
+                },
+            ),
+            (
+                "ABI",
+                detail.abi.clone().unwrap_or_else(|| "无原生库".into()),
+            ),
+            (
+                "首次安装",
+                detail.first_install_time.clone().unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "最后更新",
+                detail.last_update_time.clone().unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "安装路径",
+                detail.code_path.clone().unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "数据目录",
+                detail.data_dir.clone().unwrap_or_else(|| "—".into()),
+            ),
+        ];
+
+        let info_table = v_flex()
+            .w_full()
+            .gap_0p5()
+            .children(rows.into_iter().map(|(label, value)| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        Label::new(label)
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w(px(64.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Label::new(value)
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .w_full(),
+                            ),
+                    )
+            }));
+
+        // APK 路径列表（split 应用多条）
+        let apk_section = if detail.apk_paths.is_empty() {
+            None
+        } else {
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap_0p5()
+                    .child(
+                        Label::new(format!("APK 文件（{} 个）", detail.apk_paths.len()))
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .font_semibold(),
+                    )
+                    .children(detail.apk_paths.iter().map(|path| {
+                        div()
+                            .w_full()
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(muted_bg)
+                            .child(
+                                Label::new(path.clone())
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .truncate()
+                                    .w_full(),
+                            )
+                    })),
+            )
+        };
+
+        // 权限列表（granted 状态着色）
+        let granted_map: std::collections::HashMap<&str, bool> = detail
+            .granted
+            .iter()
+            .map(|(name, granted)| (name.as_str(), *granted))
+            .collect();
+        let granted_count = detail.granted.iter().filter(|(_, g)| *g).count();
+
+        let permission_rows = detail
+            .requested_permissions
+            .iter()
+            .map(|name| {
+                let state = granted_map.get(name.as_str()).copied();
+                let (icon, color, state_text) = match state {
+                    Some(true) => (IconName::ShieldCheck, success, "已授予"),
+                    Some(false) => (IconName::Shield, muted_fg, "未授予"),
+                    None => (IconName::Shield, warning, "未记录"),
+                };
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        Label::new(name.clone())
+                            .text_xs()
+                            .font_family(mono_font.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(Label::new(state_text).text_xs().text_color(color).flex_none())
+            })
+            .collect::<Vec<_>>();
+
+        let permission_section = v_flex()
+            .w_full()
+            .gap_0p5()
+            .child(
+                Label::new(format!(
+                    "请求权限（{} 项，已授予 {} 项）",
+                    detail.requested_permissions.len(),
+                    granted_count
+                ))
+                .text_xs()
+                .text_color(muted_fg)
+                .font_semibold(),
+            )
+            .when(permission_rows.is_empty(), |this| {
+                this.child(Label::new("无请求权限").text_xs().text_color(muted_fg))
+            })
+            .children(permission_rows);
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            // 信息表 + APK 路径（内容有限，随权限区一起滚动更稳妥：整体放入滚动容器）
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .p_2()
+                            .child(info_table)
+                            .when_some(apk_section, |this, section| this.child(section))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(permission_section),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// 小徽标（详情面板状态标识）。
+fn badge(text: &str, color: Hsla) -> gpui::AnyElement {
+    h_flex()
+        .px_1()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(color)
+        .child(Label::new(text.to_string()).text_xs().text_color(color))
+        .into_any_element()
 }

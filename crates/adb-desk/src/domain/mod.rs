@@ -1,4 +1,5 @@
 // Domain 层：纯业务模型与解析规则，不依赖 gpui，可独立单元测试。
+pub mod apk;
 pub mod device;
 pub mod file;
 pub mod log;

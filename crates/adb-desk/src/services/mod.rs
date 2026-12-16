@@ -4,3 +4,4 @@ pub mod device_service;
 pub mod file_service;
 pub mod transfer;
 pub mod logcat_service;
+pub mod app_service;

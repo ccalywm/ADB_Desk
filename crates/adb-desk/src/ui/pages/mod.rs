@@ -123,7 +123,7 @@ pub fn render(
 ) -> AnyElement {
     match active {
         ModulePage::Devices => devices::render(ctx, window, cx),
-        // FileManager/Logcat 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        // FileManager/Logcat/Apps 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
         ModulePage::FileManager => placeholder::placeholder(
             "文件管理",
             "第三阶段",
@@ -134,7 +134,11 @@ pub fn render(
             "第四阶段",
             &["日志查看器加载中……"],
         ),
-        ModulePage::Apps => apps::render(),
+        ModulePage::Apps => placeholder::placeholder(
+            "应用管理",
+            "第五阶段",
+            &["应用管理页加载中……"],
+        ),
         ModulePage::DeviceInfo => device_info::render(),
         ModulePage::Terminal => terminal::render(),
         ModulePage::Capture => capture::render(),

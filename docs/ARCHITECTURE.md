@@ -35,7 +35,7 @@
 4. 长任务（logcat、track-devices、push/pull、screenrecord、scrcpy）必须有句柄可取消，
    设备断开时由对应 Service 清理。
 
-## 2. 目录结构（第四阶段的实际落地）
+## 2. 目录结构（第五阶段的实际落地）
 
 ```
 ADB_Desk/
@@ -65,6 +65,7 @@ ADB_Desk/
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
+            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/安装（install[-multiple] -r）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
@@ -79,7 +80,7 @@ ADB_Desk/
                     ├── devices.rs       # 模块A（第二阶段：真实设备列表/无线连接/配对/重启Server）
                     ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
                     ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
-                    ├── apps.rs          # 模块D（第五阶段）
+                    ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出）
                     ├── device_info.rs   # 模块E（第六阶段）
                     ├── terminal.rs      # 模块F（第六阶段）
                     ├── capture.rs       # 模块G（第七阶段）
@@ -89,7 +90,7 @@ ADB_Desk/
 
 ## 3. 关键设计
 
-### 3.1 状态管理（第四阶段实际实现）
+### 3.1 状态管理（第五阶段实际实现）
 
 - `Root`（根视图实体）集中持有 UI 状态、配置与服务句柄：
   - `active_module: ModulePage`、`sidebar_collapsed`、`bottom_panel_open`、`bottom_panel_tab`
@@ -214,7 +215,30 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   `adb shell pm list packages`（按设备缓存，切设备失效重拉，非轮询）；
   输入即过滤、Down/点击选中、Enter 写回，再由 ps -A 解析 PID 集合过滤。
 
-### 3.5 配置持久化（第四阶段实际实现）
+### 3.4a 应用管理数据流（app_service.rs + apps.rs，第五阶段已实现）
+
+```
+进入应用管理页（Root 懒创建 AppsView，KI-012）
+  → 列表：一次 pm list packages [-3|-s] -U --show-versioncode（口径可切换）
+          + 一次 ps -A 填充运行 PID（按需，非轮询）
+  → 选中应用 → 懒加载详情：dumpsys package（版本/UID/SDK/路径/时间/flags/权限）
+          + pm path（APK 路径列表，多行即 split）
+  → 操作（全部一次性命令，经 ApkManagerService，UI 不直接执行 adb）：
+     启动 = cmd package resolve-activity --brief 解析 LAUNCHER 组件 → am start -n
+     停止 = am force-stop；清数据 = pm clear；卸载 = adb uninstall
+     安装 = adb install -r（单文件）/ install-multiple -r（多文件 split）
+  → 导出 APK = pm path 取设备路径 → TransferCenter.download（统一进度/取消/任务面板）
+  → 数据到达驱动 cx.notify 刷新（无定时器轮询，约束 3.4-6）
+```
+
+- 危险操作（卸载/清数据）必须经 AppsView 的 AlertDialog 二次确认后才调用服务
+  （约束 3.5-2）；取消路径零设备副作用（真机 Escape 取消验证）。
+- 启动应用用 resolve-activity + am start，不用 monkey——真机实测 monkey 在
+  rk3562/Android 13 上不注入事件也不报错（详见 D-020）。
+- 外部英文错误码（INSTALL_FAILED_*/DELETE_FAILED_*）映射中文解释，原文保留
+  （约束 3.3-5）；安装本地路径经 argv 直传 adb，不经 shell。
+
+### 3.5 配置持久化（第五阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
@@ -231,7 +255,7 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   `on_window_should_close` 同步回调中保存（见 D-009，on_app_quit 不可靠）。
 - 不引入 SQLite（除非后续确有需求，需记录决策）。
 
-### 3.6 线程与进程模型（第四阶段已验证）
+### 3.6 线程与进程模型（第五阶段已验证）
 
 - UI 线程：gpui 主线程，只做渲染与轻状态更新；禁止任何阻塞 IO。
 - gpui 前台执行器：`cx.spawn(async move |this, cx| ...)`，回投主线程更新实体。
@@ -313,17 +337,24 @@ UI pages ──► DeviceService ──► AdbService ──► infra::process
 FileBrowser(实体页) ──► FileManagerService ──► AdbService
         └────────────► TransferCenter(Entity, Root 长驻) ──► FileManagerService
 LogcatView(实体页) ──► LogcatService(Entity, Root 长驻) ──► AdbService
+AppsView(实体页) ──► ApkManagerService ──► AdbService
+        └──────────► TransferCenter(导出 APK 复用统一传输通道)
 ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
-  所有克隆（DeviceService/FileManagerService/TransferCenter/LogcatService 各自持有）
-  共享同一路径，ADB 检测完成后设置一次全局生效。
-- DeviceService 是设备信息唯一来源；FileBrowser/LogcatView 的目标设备序列号由
-  Root 在 DeviceService observe 回调与 select_device 中同步（事件上下文，非渲染期）。
+  所有克隆（DeviceService/FileManagerService/TransferCenter/LogcatService/
+  ApkManagerService 各自持有）共享同一路径，ADB 检测完成后设置一次全局生效。
+- DeviceService 是设备信息唯一来源；FileBrowser/LogcatView/AppsView 的目标设备
+  序列号由 Root 在 DeviceService observe 回调与 select_device 中同步
+  （事件上下文，非渲染期）。
 - TransferCenter 由 Root 长驻持有：切离文件管理页传输不中断；底部面板任务 Tab
   直接渲染该实体（Entity 渲染天然规避 KI-011 反向读取问题）。
+  AppsView 导出 APK 同样复用 TransferCenter.download（进度/取消/任务面板统一）。
 - LogcatService 由 Root 长驻持有，但**会话随页面激活**：进入 Logcat 页 start、
   离开 stop（约束 3.4-9：未激活模块不留后台任务）；LogcatView 是其唯一订阅者
   （Appended/Rebuilt/StatusChanged 事件驱动虚拟列表增量更新）。
+- ApkManagerService 无状态可 Clone（同 FileManagerService 形态）：全部为一次性
+  查询/操作命令，无长驻进程、无轮询（约束 3.4-6）；危险操作（卸载/清数据）由
+  AppsView 的 AlertDialog 二次确认后才调用服务（约束 3.5-2）。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

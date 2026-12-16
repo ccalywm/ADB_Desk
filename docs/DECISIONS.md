@@ -320,3 +320,22 @@
 - **影响：** 补全数据一次性拉取（实测 120 个包名，毫秒级），不常驻不轮询；
   选中写回后仍需回车/点「应用过滤」触发 ps -A 解析 PID（两步语义清晰：
   先确定名字，再解析过滤）。
+
+## D-020 启动应用：resolve-activity + am start，不用 monkey
+
+- **日期：** 2026-12-16（第五阶段）
+- **问题：** 应用管理「启动」需要一个从包名拉起前台 Activity 的方式。
+  常见两种：`monkey -p <pkg> -c LAUNCHER 1` 与
+  `cmd package resolve-activity` 解析入口后 `am start -n <组件>`。
+- **实测（2026-12-16，rk3562 / Android 13）：** monkey 在该设备上
+  输出停在 `** SYS_KEYS has no physical keys but with factor 2.0%.`，
+  **不注入任何事件、不启动应用、却以退出码 0 返回**（无 Events injected 行），
+  属于"静默失败"——用户点了启动但应用毫无反应且无从报错。
+  同机 resolve-activity 正常返回组件名，am start -n 稳定拉起（pidof 确认进程起来）。
+- **决定：** 主路径用 resolve-activity --brief 解析 LAUNCHER 组件 → am start -n；
+  monkey 仅在解析不到组件时作为兜底再试一次。组件名经 quote_device_arg 引用后
+  拼进设备端命令（约束 3.1-7：本地 argv 与设备端转义区分）。
+- **原因：** monkey 的行为依赖设备物理按键与厂商 ROM 实现，跨设备不可靠且
+  失败无信号；resolve-activity + am start 语义明确、可判定成败。
+- **影响：** 启动能力真机验证通过（com.android.vending / com.itc.visitationsystem）；
+  无 LAUNCHER 入口的应用（服务类/纯后台包）会给出中文提示"没有可启动的桌面入口"。
