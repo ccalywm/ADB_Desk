@@ -159,7 +159,7 @@ pub fn notify_info(
     message: impl Into<SharedString>,
 ) {
     let message = message.into();
-    push_log(window, cx, OpLogLevel::Info, message.clone());
+    push_log(cx, OpLogLevel::Info, message.clone());
     window.push_notification(Notification::info(message), cx);
 }
 
@@ -170,7 +170,7 @@ pub fn notify_success(
     message: impl Into<SharedString>,
 ) {
     let message = message.into();
-    push_log(window, cx, OpLogLevel::Success, message.clone());
+    push_log(cx, OpLogLevel::Success, message.clone());
     window.push_notification(Notification::success(message), cx);
 }
 
@@ -181,7 +181,7 @@ pub fn notify_warn(
     message: impl Into<SharedString>,
 ) {
     let message = message.into();
-    push_log(window, cx, OpLogLevel::Warning, message.clone());
+    push_log(cx, OpLogLevel::Warning, message.clone());
     window.push_notification(Notification::warning(message), cx);
 }
 
@@ -192,13 +192,19 @@ pub fn notify_error(
     message: impl Into<SharedString>,
 ) {
     let message = message.into();
-    push_log(window, cx, OpLogLevel::Error, message.clone());
+    push_log(cx, OpLogLevel::Error, message.clone());
     window.push_notification(Notification::error(message), cx);
+}
+
+/// 只写操作日志、不弹右上角通知（第三轮返工 #3）。
+/// 用于传输完成等后台自动事件：用户不需要被弹窗打扰，
+/// 但「操作事件」Tab 里要能看到完整记录（内容/来源→目标/耗时）。
+pub fn record(cx: &mut gpui::App, level: OpLogLevel, message: impl Into<SharedString>) {
+    push_log(cx, level, message.into());
 }
 
 /// 写日志（Global 未注册时静默跳过，如启动早期/测试环境）。
 fn push_log(
-    _window: &mut gpui::Window,
     cx: &mut gpui::App,
     level: OpLogLevel,
     message: SharedString,

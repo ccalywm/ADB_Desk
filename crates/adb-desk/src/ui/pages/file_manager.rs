@@ -594,18 +594,26 @@ impl FileBrowser {
             return;
         }
         let remote_dir = self.device_path.clone();
-        let mut count = 0usize;
+        let mut items: Vec<(String, bool)> = Vec::new();
         for name in self.local_selected.clone() {
             let Some(entry) = self.local_entries.iter().find(|e| e.name == name) else {
                 continue;
             };
             let path = entry.path.clone();
+            let is_dir = matches!(entry.kind, FileKind::Dir);
+            items.push((entry.name.clone(), is_dir));
             self.transfers.update(cx, |center, cx| {
                 center.upload(serial.clone(), path, remote_dir.clone(), cx);
             });
-            count += 1;
         }
-        self.report_transfer_started(window, count, "上传", cx);
+        self.report_transfer_started(
+            window,
+            "上传",
+            &items,
+            self.local_path.display().to_string(),
+            remote_dir,
+            cx,
+        );
     }
 
     /// 下载选中的设备条目（文件或目录）到本地当前目录。
@@ -620,32 +628,52 @@ impl FileBrowser {
             return;
         }
         let local_dir = self.local_path.clone();
-        let mut count = 0usize;
+        let device_dir = self.device_path.clone();
+        let mut items: Vec<(String, bool)> = Vec::new();
         for name in self.device_selected.clone() {
             let Some(entry) = self.device_entries.iter().find(|e| e.name == name) else {
                 continue;
             };
             let is_dir = matches!(entry.kind, FileKind::Dir);
             let remote = device_path_join(&self.device_path, &entry.name);
+            items.push((entry.name.clone(), is_dir));
             self.transfers.update(cx, |center, cx| {
                 center.download(serial.clone(), remote, local_dir.clone(), None, is_dir, cx);
             });
-            count += 1;
         }
-        self.report_transfer_started(window, count, "下载", cx);
+        self.report_transfer_started(
+            window,
+            "下载",
+            &items,
+            device_dir,
+            local_dir.display().to_string(),
+            cx,
+        );
     }
 
+    /// 入队通知（第三轮返工 #3：详细化——内容清单 + 来源 → 目标）。
+    /// source/target 为两端目录的显示文本（上传=本地→设备，下载=设备→本地）。
     fn report_transfer_started(
         &mut self,
         window: &mut Window,
-        count: usize,
         kind: &str,
+        items: &[(String, bool)],
+        source_dir: String,
+        target_dir: String,
         cx: &mut Context<Self>,
     ) {
-        if count == 0 {
+        if items.is_empty() {
             self.notify_warn(window, "选中项无法传输", cx);
         } else {
-            crate::services::operation_log::notify_info(window, cx, format!("已加入 {count} 个{kind}任务，进度见底部「任务进度」"));
+            let serial_text = self.serial.clone().unwrap_or_default();
+            // 设备端目录带 [序列号] 前缀区分本地与设备（约束 3.5-3）
+            let (source_text, target_text) = if kind.contains("上传") {
+                (source_dir, format!("[{serial_text}]:{target_dir}"))
+            } else {
+                (format!("[{serial_text}]:{source_dir}"), target_dir)
+            };
+            let message = transfer_queue_message(kind, items, &source_text, &target_text);
+            crate::services::operation_log::notify_info(window, cx, message);
         }
         cx.notify();
     }
@@ -662,19 +690,36 @@ impl FileBrowser {
             return;
         };
         let remote_dir = self.device_path.clone();
-        let mut count = 0usize;
+        let mut items: Vec<(String, bool)> = Vec::new();
         for path in paths.0.iter() {
             if !path.exists() {
                 continue;
             }
             let path = path.clone();
+            let is_dir = path.is_dir();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            items.push((name, is_dir));
             self.transfers.update(cx, |center, cx| {
                 center.upload(serial.clone(), path, remote_dir.clone(), cx);
             });
-            count += 1;
         }
-        if count > 0 {
-            crate::services::operation_log::notify_info(window, cx, format!("拖放上传：已加入 {count} 个任务"));
+        if !items.is_empty() {
+            let source_text = paths
+                .0
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "PC".to_string());
+            let target_text = format!(
+                "[{}]:{}",
+                serial,
+                remote_dir
+            );
+            let message = transfer_queue_message("拖放上传", &items, &source_text, &target_text);
+            crate::services::operation_log::notify_info(window, cx, message);
         }
         cx.notify();
     }
@@ -691,19 +736,28 @@ impl FileBrowser {
             return;
         };
         let remote_dir = self.device_path.clone();
-        let mut count = 0usize;
+        let local_dir = self.local_path.clone();
+        let mut items: Vec<(String, bool)> = Vec::new();
         for path in &payload.local_paths {
             if !path.exists() {
                 continue;
             }
             let path = path.clone();
+            let is_dir = path.is_dir();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            items.push((name, is_dir));
             self.transfers.update(cx, |center, cx| {
                 center.upload(serial.clone(), path, remote_dir.clone(), cx);
             });
-            count += 1;
         }
-        if count > 0 {
-            crate::services::operation_log::notify_info(window, cx, format!("拖放上传：已加入 {count} 个任务"));
+        if !items.is_empty() {
+            let source_text = local_dir.display().to_string();
+            let target_text = format!("[{serial}]:{remote_dir}");
+            let message = transfer_queue_message("拖放上传", &items, &source_text, &target_text);
+            crate::services::operation_log::notify_info(window, cx, message);
         }
         cx.notify();
     }
@@ -720,20 +774,25 @@ impl FileBrowser {
             return;
         };
         let local_dir = self.local_path.clone();
-        let mut count = 0usize;
+        let device_dir = self.device_path.clone();
+        let mut items: Vec<(String, bool)> = Vec::new();
         for (remote, is_dir) in payload
             .remote_paths
             .iter()
             .zip(payload.is_dirs.iter().copied())
         {
             let remote = remote.clone();
+            let name = device_path_file_name(&remote).to_string();
+            items.push((name, is_dir));
             self.transfers.update(cx, |center, cx| {
                 center.download(serial.clone(), remote, local_dir.clone(), None, is_dir, cx);
             });
-            count += 1;
         }
-        if count > 0 {
-            crate::services::operation_log::notify_info(window, cx, format!("拖放下载：已加入 {count} 个任务"));
+        if !items.is_empty() {
+            let source_text = format!("[{serial}]:{device_dir}");
+            let target_text = local_dir.display().to_string();
+            let message = transfer_queue_message("拖放下载", &items, &source_text, &target_text);
+            crate::services::operation_log::notify_info(window, cx, message);
             // 完成后本地列表由 TransferEvent::TaskFinished 订阅自动刷新
         }
         cx.notify();
@@ -1280,32 +1339,38 @@ impl FileBrowser {
     }
 }
 
-/// 收集本地常用位置：用户目录（桌面/文档/下载/主目录）+ Windows 盘符。
-/// 构造时一次性计算，避免渲染期做文件系统 IO。
+/// 收集本地常用位置：程序目录 + 用户目录（桌面/文档/下载/主目录）+ Windows 盘符。
+/// 与目录选择器共用 app_service::local_quick_roots（第三轮返工 #1：
+/// 单一收集逻辑，两处入口自动一致）；构造时一次性计算，避免渲染期做文件系统 IO。
 fn collect_local_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
-    if let Some(dirs) = directories::UserDirs::new() {
-        // directories v6：desktop_dir/document_dir/download_dir 均返回 Option
-        if let Some(desktop) = dirs.desktop_dir() {
-            roots.push(("桌面".to_string(), desktop.to_path_buf()));
-        }
-        if let Some(document) = dirs.document_dir() {
-            roots.push(("文档".to_string(), document.to_path_buf()));
-        }
-        if let Some(download) = dirs.download_dir() {
-            roots.push(("下载".to_string(), download.to_path_buf()));
-        }
-        roots.push(("主目录".to_string(), dirs.home_dir().to_path_buf()));
+    crate::services::app_service::local_quick_roots()
+}
+
+/// 入队消息组装（第三轮返工 #3）：动作 + 内容清单（目录标注）+ 来源 → 目标。
+/// 条目最多列 5 个，超出部分折叠为「等 N 项」；完成详情（大小/用时）由
+/// TransferCenter 落终态时写入操作日志，此处只报入队事实。
+pub(crate) fn transfer_queue_message(
+    kind: &str,
+    items: &[(String, bool)],
+    source: &str,
+    target: &str,
+) -> String {
+    const MAX_LISTED: usize = 5;
+    let mut names: Vec<String> = items
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(name, is_dir)| {
+            if *is_dir {
+                format!("{name}（目录）")
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
+    if items.len() > MAX_LISTED {
+        names.push(format!("…等共 {} 项", items.len()));
     }
-    // Windows 盘符（仅收集存在的）
-    #[cfg(windows)]
-    for letter in b'C'..=b'Z' {
-        let drive = PathBuf::from(format!("{}:\\", letter as char));
-        if drive.exists() {
-            roots.push((format!("{}: 盘", letter as char), drive));
-        }
-    }
-    roots
+    format!("{kind} {}：{source} → {target}", names.join("、"))
 }
 
 /// 本地路径面包屑：Windows 保留盘符前缀。
@@ -2435,5 +2500,35 @@ impl Render for FileBrowser {
                 ),
             None => div().size_full().child(page),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transfer_queue_message;
+
+    #[test]
+    fn 入队消息组装_常规() {
+        let msg = transfer_queue_message(
+            "上传",
+            &[("gkd.apk".to_string(), false), ("photos".to_string(), true)],
+            "D:/app",
+            "[172.16.14.7:5555]:/sdcard/Download",
+        );
+        assert_eq!(
+            msg,
+            "上传 gkd.apk、photos（目录）：D:/app → [172.16.14.7:5555]:/sdcard/Download"
+        );
+    }
+
+    #[test]
+    fn 入队消息组装_超量折叠() {
+        let items: Vec<(String, bool)> =
+            (1..=8).map(|i| (format!("f{i}.txt"), false)).collect();
+        let msg = transfer_queue_message("下载", &items, "[dev]:/sdcard", "D:/dl");
+        assert!(msg.contains("f1.txt"), "{msg}");
+        assert!(msg.contains("f5.txt"), "{msg}");
+        assert!(!msg.contains("f6.txt"), "超出 5 项应折叠：{msg}");
+        assert!(msg.contains("…等共 8 项"), "{msg}");
     }
 }

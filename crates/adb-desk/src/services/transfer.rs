@@ -11,13 +11,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui::{Context, EventEmitter, SharedString};
 
 use crate::infra::process::{ProcessHandle, StreamChunk};
 use crate::services::file_service::FileManagerService;
+use crate::services::operation_log::{self, OpLogLevel};
 
 /// 进度轮询间隔。仅任务活跃期间存在，任务结束即停止。
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -64,6 +65,29 @@ pub struct TransferTask {
     pub status: TransferStatus,
     /// 进程句柄（运行中）
     handle: Option<ProcessHandle>,
+    /// 任务开始时刻（第三轮返工 #4：用时显示与操作日志）
+    pub started_at: Instant,
+    /// 终态时刻与总用时（完成/失败/取消后固定；运行中为 None，
+    /// UI 用 started_at 实时算「已用」）
+    pub duration: Option<Duration>,
+}
+
+/// 用时友好格式化：1 小时内显示 分.秒/秒.毫秒，超过显示 时:分。
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 1.0 {
+        format!("{:.0} 毫秒", secs * 1000.0)
+    } else if secs < 60.0 {
+        format!("{secs:.1} 秒")
+    } else if secs < 3600.0 {
+        let m = (secs / 60.0).floor() as u64;
+        let s = secs - m as f64 * 60.0;
+        format!("{m} 分 {s:.0} 秒")
+    } else {
+        let h = (secs / 3600.0).floor() as u64;
+        let m = ((secs - h as f64 * 3600.0) / 60.0).floor() as u64;
+        format!("{h} 小时 {m} 分")
+    }
 }
 
 impl TransferTask {
@@ -76,6 +100,22 @@ impl TransferTask {
                 ((self.transferred as f64 / total as f64) as f32).clamp(0.0, 1.0)
             }
         })
+    }
+
+    /// 用时：终态返回记录的总用时，运行中返回至今时长。
+    pub fn elapsed(&self) -> Duration {
+        self.duration.unwrap_or_else(|| self.started_at.elapsed())
+    }
+
+    /// 「来源 → 目标」路径对（任务进度行第二行，第三轮返工 #4）。
+    /// 上传 = 本地路径 → [设备]:设备路径；下载 = [设备]:设备路径 → 本地路径。
+    pub fn source_target(&self) -> (String, String) {
+        let local_text = self.local.display().to_string();
+        let remote_text = format!("[{}]:{}", self.serial, self.remote);
+        match self.direction {
+            TransferDirection::Upload => (local_text, remote_text),
+            TransferDirection::Download => (remote_text, local_text),
+        }
     }
 }
 
@@ -165,6 +205,7 @@ impl TransferCenter {
 
         let started = self.file_service.start_push(&serial, &local, &push_target);
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
         match started {
             Ok((handle, receiver)) => {
                 self.tasks.insert(
@@ -181,6 +222,8 @@ impl TransferCenter {
                         transferred: 0,
                         status: TransferStatus::Running,
                         handle: Some(handle.clone()),
+                        started_at: now,
+                        duration: None,
                     },
                 );
                 cx.emit(TransferEvent::TaskCreated);
@@ -205,6 +248,8 @@ impl TransferCenter {
                         transferred: 0,
                         status: TransferStatus::Failed(err.to_string()),
                         handle: None,
+                        started_at: now,
+                        duration: Some(Duration::ZERO),
                     },
                 );
                 cx.emit(TransferEvent::TaskCreated);
@@ -233,6 +278,7 @@ impl TransferCenter {
         });
         let local = local_dir.join(&display_name);
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
 
         let started = self.file_service.start_pull(&serial, &remote_path, &local);
         match started {
@@ -251,6 +297,8 @@ impl TransferCenter {
                         transferred: 0,
                         status: TransferStatus::Running,
                         handle: Some(handle.clone()),
+                        started_at: now,
+                        duration: None,
                     },
                 );
                 cx.emit(TransferEvent::TaskCreated);
@@ -274,6 +322,8 @@ impl TransferCenter {
                         transferred: 0,
                         status: TransferStatus::Failed(err.to_string()),
                         handle: None,
+                        started_at: now,
+                        duration: Some(Duration::ZERO),
                     },
                 );
                 cx.emit(TransferEvent::TaskCreated);
@@ -476,6 +526,9 @@ impl TransferCenter {
                         return; // 已被取消等操作置为终态
                     }
                     task.handle = None;
+                    // 落终态即固化用时（第三轮返工 #4）
+                    let elapsed = task.started_at.elapsed();
+                    task.duration = Some(elapsed);
                     task.status = if killed {
                         TransferStatus::Cancelled
                     } else if exit_code == Some(0) {
@@ -503,6 +556,46 @@ impl TransferCenter {
                         TransferStatus::Running => unreachable!(),
                     };
                     tracing::info!("传输任务#{task_id} {status_desc}");
+                    // 写操作日志（不弹通知）：方向/内容/来源→目标/大小/用时
+                    // 完整记录（第三轮返工 #3；「操作事件」Tab 可回溯）
+                    let (source, target) = task.source_target();
+                    let kind = match task.direction {
+                        TransferDirection::Upload => "上传",
+                        TransferDirection::Download => "下载",
+                    };
+                    let name_suffix = if task.is_dir { "（目录）" } else { "" };
+                    let size_text = task
+                        .total_size
+                        .map(|total| format!("{}，", crate::domain::file::human_size(total)))
+                        .unwrap_or_default();
+                    let duration_text = format_duration(elapsed);
+                    let (level, message) = match &task.status {
+                        TransferStatus::Completed => (
+                            OpLogLevel::Success,
+                            format!(
+                                "{kind}完成：{}{name_suffix}（{source} → {target}，{size_text}用时 {duration_text}）",
+                                task.display_name
+                            ),
+                        ),
+                        TransferStatus::Failed(msg) => (
+                            OpLogLevel::Error,
+                            format!(
+                                "{kind}失败：{}{name_suffix}（{source} → {target}，已传 {}，用时 {duration_text}）：{msg}",
+                                task.display_name,
+                                crate::domain::file::human_size(task.transferred)
+                            ),
+                        ),
+                        TransferStatus::Cancelled => (
+                            OpLogLevel::Warning,
+                            format!(
+                                "{kind}已取消：{}{name_suffix}（{source} → {target}，已传 {}，用时 {duration_text}）",
+                                task.display_name,
+                                crate::domain::file::human_size(task.transferred)
+                            ),
+                        ),
+                        TransferStatus::Running => unreachable!(),
+                    };
+                    operation_log::record(cx, level, message);
                     // 终态事件：文件浏览器按方向刷新对应列表（成功才刷新）
                     cx.emit(TransferEvent::TaskFinished {
                         serial: task.serial.clone(),
@@ -536,5 +629,19 @@ pub fn status_label(status: &TransferStatus) -> SharedString {
         TransferStatus::Completed => "已完成".into(),
         TransferStatus::Failed(_) => "失败".into(),
         TransferStatus::Cancelled => "已取消".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 用时格式化分级() {
+        assert_eq!(format_duration(Duration::from_millis(350)), "350 毫秒");
+        assert_eq!(format_duration(Duration::from_millis(3200)), "3.2 秒");
+        assert_eq!(format_duration(Duration::from_secs(59)), "59.0 秒");
+        assert_eq!(format_duration(Duration::from_secs(90)), "1 分 30 秒");
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1 小时 0 分");
     }
 }

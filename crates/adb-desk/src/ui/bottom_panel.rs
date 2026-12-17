@@ -18,7 +18,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::file::human_size;
-use crate::services::transfer::{status_label, TransferCenter, TransferDirection, TransferStatus};
+use crate::services::transfer::{
+    format_duration, status_label, TransferCenter, TransferDirection, TransferStatus,
+};
 use crate::ui::root::Root;
 
 /// 底部面板标签页定义。
@@ -208,6 +210,15 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                 TransferStatus::Failed(_) => danger,
                 _ => muted_fg,
             };
+            // 来源 → 目标 与用时（第三轮返工 #4）：运行中显示「已用」，
+            // 终态显示「用时」（duration 在落终态时固化；运行中值随
+            // 进度轮询 notify 刷新，非定时器）。
+            let (source, target) = task.source_target();
+            let duration_text = if running {
+                format!("已用 {}", format_duration(task.elapsed()))
+            } else {
+                format!("用时 {}", format_duration(task.elapsed()))
+            };
 
             v_flex()
                 .w_full()
@@ -242,6 +253,12 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                             .text_xs()
                             .text_color(status_color),
                         )
+                        .child(
+                            Label::new(duration_text)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_none(),
+                        )
                         .when(running, |this| {
                             this.child(
                                 Button::new(SharedStringId::cancel(task_id))
@@ -270,6 +287,32 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                                     }),
                             )
                         }),
+                )
+                // 来源 → 目标 路径行（上传=本地→设备，下载=设备→本地；
+                // 两端各自 truncate，中段箭头固定宽度）
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_center()
+                        .pl(px(22.))
+                        .child(
+                            Label::new(source)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(Icon::new(IconName::ArrowRight).xsmall().text_color(muted_fg).flex_none())
+                        .child(
+                            Label::new(target)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        ),
                 )
                 // 运行中显示进度条（Progress::value 取值 0..100，非 0..1，整改⑦）
                 .when(running, |this| {
@@ -356,8 +399,10 @@ fn render_operation_log(
                 OpLogLevel::Warning => (IconName::TriangleAlert, warning),
                 OpLogLevel::Error => (IconName::CircleX, danger),
             };
-            // 错误消息保留完整原文（可换行展示，不截断——整改 #4）
             let is_error = entry.level == OpLogLevel::Error;
+            // 时间戳与级别标签拆成两个固定宽度列并 truncate（KI-017 同源：
+            // 150px 单 Label 装不下 19 字符时间戳+空格+级别词，默认换行挤压）。
+            // 消息列允许换行展示全文（入队/完成详情含路径，第三轮返工 #3）。
             h_flex()
                 .w_full()
                 .px_2()
@@ -365,20 +410,29 @@ fn render_operation_log(
                 .gap_2()
                 .items_start()
                 .child(
-                    div().w(px(150.)).flex_none().child(
-                        Label::new(format!("{} {}", entry.time, level_label(entry.level)))
-                            .text_xs()
-                            .text_color(color)
-                            .font_family(mono_font.clone()),
-                    ),
+                    Label::new(entry.time.clone())
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .font_family(mono_font.clone())
+                        .w(px(128.))
+                        .flex_none()
+                        .truncate(),
                 )
-                .child(Icon::new(icon).xsmall().text_color(color).mt(px(2.)))
+                .child(Icon::new(icon).xsmall().text_color(color).mt(px(2.)).flex_none())
+                .child(
+                    Label::new(level_label(entry.level))
+                        .text_xs()
+                        .text_color(color)
+                        .w(px(34.))
+                        .flex_none()
+                        .truncate(),
+                )
                 .child(
                     div().flex_1().min_w_0().child(
                         Label::new(entry.message.clone())
                             .text_xs()
                             .text_color(if is_error { danger } else { cx.theme().foreground })
-                            .when(!is_error, |l| l.truncate()),
+                            .w_full(),
                     ),
                 )
                 .into_any_element()

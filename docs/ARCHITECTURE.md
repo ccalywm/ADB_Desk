@@ -65,9 +65,9 @@ ADB_Desk/
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
-            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/安装（install[-multiple] -r -t）
-            │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，有界500条）
-            │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空，EventEmitter）
+            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）
+            │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，record=只记录不弹通知，有界500条）
+            │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
                 ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView 懒创建 + DirPickerView/OperationLog 长驻
@@ -162,12 +162,22 @@ walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超
 分级间隔（文件 500ms / 目录下载 1s / 目录上传 2s）；目录 push 的目标是**父目录**
 （避免 adb 已存在同名目录时的嵌套语义），目录 pull 直接落地为本地子目录。
 
+**计时与终态操作日志（第五阶段第三轮返工）**：`TransferTask` 记录 `started_at`
+（Instant）与终态固化的 `duration`；`elapsed()` 运行中返回至今时长、终态返回记录值。
+流监视任务落终态时经 `operation_log::record`（只写日志、**不弹右上角通知**——后台
+自动事件不打扰用户）写入完整记录：方向/内容名/「来源 → 目标」（`source_target()`：
+上传=本地路径→[序列号]:设备路径，下载相反）/大小/用时（`format_duration` 分级
+毫秒/秒/分秒/时分）。失败与取消同样记录（含已传字节与失败原文）。底部面板
+「任务进度」行第二行渲染 `source_target()`、第一行渲染用时；「操作事件」Tab 可
+回溯这些终态记录。
+
 ### 3.3a 文件管理器导航与拖拽（返工新增）
 
 - **自由导航**：双栏面包屑（`device_path_breadcrumbs` / `local_breadcrumbs`，每段可点，
   横向滚动行**必须显式限高**，KI-014）；路径输入框回车跳转（PressEnter 订阅，事件上下文
-  set_value 同步）；设备「快捷路径」下拉 + 本地「常用位置」下拉（`collect_local_roots`：
-  构造期一次性收集用户目录与 Windows 盘符，渲染期零 IO）。
+  set_value 同步）；设备「快捷路径」下拉 + 本地「常用位置」下拉（`local_quick_roots`：
+  程序目录 current_exe 父目录 + 用户目录 + Windows 盘符，构造期一次性收集，渲染期零 IO；
+  文件管理器与目录选择器共用同一收集函数，第三轮返工 #1）。
 - **拖拽**：drop 目标容器必须 `.id()`（KI-015）。`device-file-list-area` 挂两个
   on_drop（ExternalPaths → 外部文件上传；LocalDragPayload → 应用内上传）；
   `local-file-list-area` 挂 DeviceDragPayload → 下载。行级 `.on_drag(payload)`，
@@ -225,19 +235,25 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 ```
 进入应用管理页（Root 懒创建 AppsView，KI-012）
   → 列表：一次 pm list packages [-3|-s] -U --show-versioncode（口径可切换）
-          + 一次 ps -A 填充运行 PID（按需，非轮询）
+          + 一次 ps -A 填充运行 PID + 一次 pm list packages -d 标记停用（均按需，非轮询）
   → 选中应用 → 懒加载详情：dumpsys package（版本/UID/SDK/路径/时间/flags/权限）
           + pm path（APK 路径列表，多行即 split）
   → 操作（全部一次性命令，经 ApkManagerService，UI 不直接执行 adb）：
      启动 = cmd package resolve-activity --brief 解析 LAUNCHER 组件 → am start -n
      停止 = am force-stop；清数据 = pm clear；卸载 = adb uninstall
+     停用 = pm disable-user --user 0；启用 = pm enable（输出含 new state: 判成功）
      安装 = adb install -r（单文件）/ install-multiple -r（多文件 split）
+  → 批量卸载：行复选框多选 → 确认对话框列出全部包名 → 逐个 adb uninstall 顺序执行
   → 导出 APK = pm path 取设备路径 → TransferCenter.download（统一进度/取消/任务面板）
   → 数据到达驱动 cx.notify 刷新（无定时器轮询，约束 3.4-6）
 ```
 
-- 危险操作（卸载/清数据）必须经 AppsView 的 AlertDialog 二次确认后才调用服务
-  （约束 3.5-2）；取消路径零设备副作用（真机 Escape 取消验证）。
+- 危险操作（卸载/清数据/停用）必须经 AppsView 的 AlertDialog 二次确认后才调用服务
+  （约束 3.5-2；启用是恢复性操作免确认）；批量卸载确认对话框列出全部待卸载包名；
+  取消路径零设备副作用（真机 Escape 取消验证）。
+- 停用状态（`PackageInfo.disabled`）由列表加载时一次 `pm list packages -d` 标记；
+  停用/启用成功后列表内状态即时翻转，不整表重查。已停用应用行置灰、PID 列显示
+  「已停用」，详情徽标「已停用」，停用时禁用启动/停止按钮。
 - 启动应用用 resolve-activity + am start，不用 monkey——真机实测 monkey 在
   rk3562/Android 13 上不注入事件也不报错（详见 D-020）。
 - 外部英文错误码（INSTALL_FAILED_*/DELETE_FAILED_*）映射中文解释，原文保留
@@ -253,10 +269,13 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 - 安装参数：`install -r -t` / `install-multiple -r -t`——`-t` 必需：
   从设备导出的 debug 应用带 TEST_ONLY 标志，不加 -t 重装必失败
   （INSTALL_FAILED_TEST_ONLY，第二轮返工 G1）；-t 对 release 包无副作用。
-- 操作日志（第二轮返工 G2/G3）：所有用户可见通知统一经
+- 操作日志（第二轮返工 G2/G3，第三轮 T4 增强）：所有用户可见通知统一经
   operation_log::notify_{info,success,warn,error} 封装（弹通知 + 写
-  OperationLog 实体，Global 注册供任意调用点访问）；底部面板「操作事件」
-  Tab 渲染该实体（本地时间戳、级别着色、错误完整原文、有界 500 条）。
+  OperationLog 实体，Global 注册供任意调用点访问）；`record` 只写日志不弹通知
+  （传输终态等后台自动事件用）；底部面板「操作事件」Tab 渲染该实体（时间戳与
+  级别标签拆固定宽度 truncate 列——KI-017 修复「信息」换行、消息列允许换行展示
+  含路径全文、级别着色、错误完整原文、有界 500 条）。入队消息带内容清单与
+  来源→目标（transfer_queue_message），安装/导出/停用/启用消息统一带设备序列号。
 - 进度条量纲（第二轮返工 G7）：gpui-component Progress::value() 取值
   **0..100**（非 0..1），TransferTask::progress() 返回 0..1 需乘 100。
 

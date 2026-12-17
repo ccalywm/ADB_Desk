@@ -23,6 +23,8 @@ pub struct PackageInfo {
     pub is_system: bool,
     /// 运行中 PID（来自一次 ps -A 解析，未运行为 None；按需刷新非轮询）
     pub pid: Option<u32>,
+    /// 是否已被停用（来自一次 `pm list packages -d`；第三轮返工 #2）
+    pub disabled: bool,
 }
 
 /// 应用详情（`dumpsys package` + `pm path` 聚合，选中时懒加载）。
@@ -124,6 +126,7 @@ pub fn parse_pm_list_packages(output: &str, is_system: bool) -> Vec<PackageInfo>
             uid,
             is_system,
             pid: None,
+            disabled: false,
         });
     }
     packages

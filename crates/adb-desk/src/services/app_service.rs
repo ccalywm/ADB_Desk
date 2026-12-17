@@ -333,6 +333,53 @@ impl ApkManagerService {
         Ok(())
     }
 
+    /// 查询已停用应用名单（一次 `pm list packages -d`，按需调用非轮询；
+    /// 第三轮返工 #2）。查询失败不阻塞列表展示（返回空集，仅缺停用标记）。
+    pub async fn disabled_packages(
+        &self,
+        serial: &str,
+    ) -> Result<std::collections::HashSet<String>, AppError> {
+        let output = self
+            .adb
+            .run_with(Some(serial), &["shell", "pm", "list", "packages", "-d"], QUERY_TIMEOUT)
+            .await?;
+        Ok(parse_pm_list_packages(&output.stdout, false)
+            .into_iter()
+            .map(|p| p.package)
+            .collect())
+    }
+
+    /// 停用/启用应用（第三轮返工 #2）。
+    /// 停用 = `pm disable-user --user 0 <包名>`（应用保留但不可运行、
+    /// 桌面入口消失，可用「启用」恢复；非卸载，数据保留）。
+    /// 启用 = `pm enable <包名>`。两者输出均含 `new state: ...` 表示成功
+    /// （真机 Android 11/13 形态确认）。
+    /// 停用属改变应用可用性的敏感操作：调用前 UI 必须已二次确认（约束 3.5-2）。
+    pub async fn set_enabled(
+        &self,
+        serial: &str,
+        package: &str,
+        enable: bool,
+    ) -> Result<(), AppError> {
+        let args: Vec<&str> = if enable {
+            vec!["shell", "pm", "enable", package]
+        } else {
+            vec!["shell", "pm", "disable-user", "--user", "0", package]
+        };
+        let output = self.adb.run_with(Some(serial), &args, QUERY_TIMEOUT).await?;
+        let combined = format!("{}{}", output.stdout, output.stderr);
+        if !combined.contains("new state:") {
+            let action = if enable { "启用" } else { "停用" };
+            return Err(AppError::OperationFailed {
+                explain: format!(
+                    "{action} {package} 失败（可能是系统受限应用或权限不足）"
+                ),
+                raw: combined.trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// 查询应用的 APK 设备路径列表（导出 APK：调用方经 TransferCenter 拉取）。
     pub async fn apk_paths(&self, serial: &str, package: &str) -> Result<Vec<String>, AppError> {
         let output = self
@@ -395,7 +442,7 @@ fn explain_install_failure(name: &str, raw: &str) -> String {
         return "设备安装被限制：请在开发者选项中开启「USB 安装」".to_string();
     }
     if raw.contains("INSTALL_FAILED_TEST_ONLY") {
-        return format!("{name} 是 test-only 包，需要 adb install -t 参数（暂未开放）");
+        return format!("{name} 是 test-only 包且带 -t 参数仍被拒绝（检查设备策略或重签名）");
     }
     format!("安装 {name} 失败")
 }
@@ -409,9 +456,18 @@ pub fn is_apk_file(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// 本地常用位置（自绘目录选择器的快捷入口；构造期一次性收集）。
+/// 本地常用位置（自绘目录选择器与文件管理器「常用位置」共用；构造期一次性收集）。
 pub fn local_quick_roots() -> Vec<(String, PathBuf)> {
     let mut roots = Vec::new();
+    // 程序所在目录（第三轮返工 #1）：当前 exe 所在文件夹，
+    // 取安装包/导出物最顺手的位置，放在首位
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.is_dir() {
+                roots.push(("程序目录".to_string(), dir.to_path_buf()));
+            }
+        }
+    }
     if let Some(dirs) = directories::UserDirs::new() {
         // directories v6：desktop_dir/document_dir/download_dir 均返回 Option
         if let Some(desktop) = dirs.desktop_dir() {

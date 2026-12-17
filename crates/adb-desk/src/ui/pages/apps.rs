@@ -27,6 +27,7 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -72,6 +73,8 @@ pub struct AppsView {
 
     /// 选中包名
     selected: Option<String>,
+    /// 勾选的包名集合（批量卸载用，第三轮返工 #2）
+    checked: std::collections::HashSet<String>,
     /// 选中应用的详情（懒加载：dumpsys + pm path）
     detail: Option<AppDetail>,
     detail_loading: bool,
@@ -112,6 +115,7 @@ impl AppsView {
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             search: search.clone(),
             selected: None,
+            checked: std::collections::HashSet::new(),
             detail: None,
             detail_loading: false,
             detail_error: None,
@@ -188,6 +192,15 @@ impl AppsView {
             if let Err(err) = service.fill_pids(&serial, &mut packages).await {
                 tracing::warn!("填充应用 PID 失败（列表仍显示）：{err}");
             }
+            // 停用状态（一次 pm list packages -d；失败仅缺标记不阻塞，第三轮返工 #2）
+            match service.disabled_packages(&serial).await {
+                Ok(disabled) => {
+                    for pkg in &mut packages {
+                        pkg.disabled = disabled.contains(&pkg.package);
+                    }
+                }
+                Err(err) => tracing::warn!("查询停用应用名单失败（列表仍显示）：{err}"),
+            }
             let count = packages.len();
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
@@ -200,6 +213,9 @@ impl AppsView {
                         view.detail = None;
                     }
                 }
+                // 勾选项同步清理（卸载/刷新后不存在的包名移除）
+                view.checked
+                    .retain(|name| view.packages.iter().any(|p| &p.package == name));
                 view.sync_list_count(cx);
             });
         })
@@ -419,7 +435,7 @@ impl AppsView {
                         crate::services::operation_log::notify_success(
                             window,
                             cx,
-                            format!("已卸载 {package}"),
+                            format!("已卸载 {package}（设备 {serial}）"),
                         );
                         view.selected = None;
                         view.detail = None;
@@ -438,6 +454,185 @@ impl AppsView {
             });
         })
         .detach();
+    }
+
+    /// 停用应用（pm disable-user；AlertDialog 确认后调用，第三轮返工 #2）。
+    /// 停用不删数据、可用「启用」恢复，但属改变应用可用性的操作，同样二次确认。
+    fn set_enabled(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((serial, package)) = self.target() else {
+            self.notify_warn(window, "请先选择一个应用", cx);
+            return;
+        };
+        let service = self.service.clone();
+        let action = if enable { "启用" } else { "停用" };
+        self.busy_text = Some(format!("正在{action} {package}…").into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service.set_enabled(&serial, &package, enable).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                match result {
+                    Ok(()) => {
+                        tracing::info!("已{action}应用：{package}");
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("已{action} {package}（设备 {serial}）"),
+                        );
+                        // 列表内该包状态即时翻转，无需整表重查
+                        if let Some(pkg) =
+                            view.packages.iter_mut().find(|p| p.package == package)
+                        {
+                            pkg.disabled = !enable;
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("{action} {package} 失败：{err}"),
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 批量卸载确认对话框（第三轮返工 #2；约束 3.5-2：列出全部包名二次确认）。
+    fn confirm_uninstall_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checked.is_empty() {
+            self.notify_warn(window, "请先勾选要卸载的应用", cx);
+            return;
+        }
+        // 稳定顺序（按包名排序），与列表展示一致
+        let mut packages: Vec<String> = self.checked.iter().cloned().collect();
+        packages.sort();
+        let count = packages.len();
+        let list_text = packages.join("\n");
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            // build 闭包是 Fn（可能多次调用）：每次调用时克隆出新所有权
+            // 交给 on_ok（move 语义），与 packages 捕获不冲突
+            let this = this.clone();
+            let packages = packages.clone();
+            alert
+                .title(format!("批量卸载 {count} 个应用？"))
+                .width(px(520.))
+                .description(format!(
+                    "以下应用将被卸载，数据一并删除，此操作不可撤销：\n{list_text}"
+                ))
+                .show_cancel(true)
+                .ok_text("全部卸载")
+                .on_ok(move |_, window, cx| {
+                    // on_ok 也是 Fn：克隆出新所有权再传入执行函数
+                    let packages = packages.clone();
+                    let _ = this.update(cx, |view, cx| {
+                        view.uninstall_checked(packages, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 批量卸载执行：逐个 adb uninstall（顺序执行，busy 显示进度 i/N），
+    /// 完成后汇总通知（成功数/失败清单）并刷新列表。
+    fn uninstall_checked(
+        &mut self,
+        packages: Vec<String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(serial) = self.serial.clone() else {
+            return;
+        };
+        let service = self.service.clone();
+        let total = packages.len();
+        self.checked.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut succeeded: Vec<String> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (ix, package) in packages.iter().enumerate() {
+                let _ = this.update(cx, |view, cx| {
+                    view.busy_text = Some(
+                        format!("正在卸载（{}/{}）：{package}…", ix + 1, total).into(),
+                    );
+                    cx.notify();
+                });
+                match service.uninstall(&serial, package).await {
+                    Ok(()) => {
+                        tracing::info!("批量卸载成功：{package}");
+                        succeeded.push(package.clone());
+                    }
+                    Err(err) => {
+                        tracing::warn!("批量卸载失败：{package}：{err}");
+                        failed.push((package.clone(), err.to_string()));
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_text = None;
+                let ok_count = succeeded.len();
+                let fail_count = failed.len();
+                if fail_count == 0 {
+                    crate::services::operation_log::notify_success(
+                        window,
+                        cx,
+                        format!(
+                            "批量卸载完成：成功 {ok_count} 个（{}）",
+                            succeeded.join("、")
+                        ),
+                    );
+                } else {
+                    // 失败逐个记录完整原文（错误进右上角，整改 #4 口径）
+                    for (package, err) in &failed {
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("卸载 {package} 失败：{err}"),
+                        );
+                    }
+                    if ok_count > 0 {
+                        crate::services::operation_log::record(
+                            cx,
+                            crate::services::operation_log::OpLogLevel::Warning,
+                            format!("批量卸载部分成功：成功 {ok_count} 个、失败 {fail_count} 个"),
+                        );
+                    }
+                    view.error = Some(format!("批量卸载有 {fail_count} 个失败").into());
+                }
+                view.selected = None;
+                view.detail = None;
+                view.reload(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 勾选/取消勾选一个包（批量卸载多选，第三轮返工 #2）。
+    fn toggle_check(&mut self, package: String, checked: bool, cx: &mut Context<Self>) {
+        if checked {
+            self.checked.insert(package);
+        } else {
+            self.checked.remove(&package);
+        }
+        cx.notify();
+    }
+
+    /// 全选/清空当前过滤视图（工具栏批量操作）。
+    fn set_checked_all(&mut self, rows: &[PackageInfo], select_all: bool, cx: &mut Context<Self>) {
+        if select_all {
+            for pkg in rows {
+                self.checked.insert(pkg.package.clone());
+            }
+        } else {
+            self.checked.clear();
+        }
+        cx.notify();
     }
 
     /// 刷新选中应用的 PID（启动/停止后更新运行状态显示）。
@@ -596,7 +791,21 @@ impl AppsView {
                     "导出 APK：{package}（{count} 个文件 → {}，命名 {pkg_for_name}.apk）",
                     target_dir.display()
                 );
-                crate::services::operation_log::notify_info(window, cx, format!( "已加入 {count} 个导出任务（{pkg_for_name}.apk），进度见底部「任务进度」" ));
+                // 入队消息详细化（第三轮返工 #3）：内容 + 设备来源 → 本地目标；
+                // 大小/用时由 TransferCenter 落终态时写入操作日志
+                let split_text = if count > 1 {
+                    format!("（split ×{count}：{pkg_for_name}.apk + {} 个附加 APK）", count - 1)
+                } else {
+                    format!("（{pkg_for_name}.apk）")
+                };
+                crate::services::operation_log::notify_info(
+                    window,
+                    cx,
+                    format!(
+                        "导出 {package} 的 APK{split_text}：[{serial}] → {}，进度见底部「任务进度」",
+                        target_dir.display()
+                    ),
+                );
                 cx.notify();
             });
         })
@@ -660,17 +869,37 @@ impl AppsView {
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         let label = names.join(", ");
+        // 完整来源路径与总大小（成功消息用，第三轮返工 #3）
+        let source_paths: Vec<String> =
+            picked.iter().map(|p| p.display().to_string()).collect();
+        let total_size: u64 = picked
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let size_text = crate::domain::file::human_size(total_size);
         let service = self.service.clone();
         self.busy_text = Some(format!("正在安装 {label}…").into());
         self.error = None;
         cx.notify();
+        let install_serial = serial.clone();
         cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
             let result = service.install(&serial, &picked).await;
+            let elapsed_text =
+                crate::services::transfer::format_duration(started.elapsed());
             let _ = this.update_in(cx, |view, window, cx| {
                 view.busy_text = None;
                 match result {
                     Ok(()) => {
-                        crate::services::operation_log::notify_success(window, cx, format!("安装成功：{label}"));
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!(
+                                "安装成功：{label}（{}，来源 {} → 设备 [{install_serial}]，用时 {elapsed_text}）",
+                                size_text,
+                                source_paths.join("、")
+                            ),
+                        );
                         view.reload(cx);
                     }
                     Err(err) => {
@@ -680,7 +909,10 @@ impl AppsView {
                         crate::services::operation_log::notify_error(
                             window,
                             cx,
-                            format!("安装失败：{err}"),
+                            format!(
+                                "安装失败：{label}（来源 {} → 设备 [{install_serial}]，用时 {elapsed_text}）：{err}",
+                                source_paths.join("、")
+                            ),
                         );
                         cx.notify();
                     }
@@ -772,6 +1004,30 @@ impl AppsView {
         });
     }
 
+    /// 停用确认对话框（第三轮返工 #2；启用是恢复性操作不需确认）。
+    fn confirm_disable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(package) = self.selected.clone() else {
+            self.notify_warn(window, "请先选择要停用的应用", cx);
+            return;
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let this = this.clone();
+            alert
+                .title(format!("停用应用：{package}？"))
+                .width(px(460.))
+                .description(
+                    "停用后该应用不可运行、桌面入口消失（pm disable-user），数据保留，可随时启用恢复。部分系统核心应用停用可能影响系统功能。",
+                )
+                .show_cancel(true)
+                .ok_text("停用")
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| view.set_enabled(false, window, cx));
+                    true
+                })
+        });
+    }
+
     // ---- 辅助 ----
 
     /// 当前操作目标（设备 + 选中包名）。
@@ -794,6 +1050,7 @@ impl Render for AppsView {
         let success = cx.theme().success;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
+        let fg = cx.theme().foreground;
 
         let rows = self.filtered_packages(cx);
         if self.list_state.item_count() != rows.len() {
@@ -812,18 +1069,26 @@ impl Render for AppsView {
         let shown = rows.len();
         let empty = !loading && self.packages.is_empty();
         let no_device = self.serial.is_none();
+        // 批量操作所需快照（rows 随后被列表闭包 move，先在此算好——KI-011：渲染期只读）
+        let checked_count = self.checked.len();
+        let rows_snapshot = rows.clone();
+        let all_checked = !rows.is_empty() && rows.iter().all(|p| self.checked.contains(&p.package));
 
         // ---------- 左侧：应用列表 ----------
         let list_pane = {
             let weak_rows = weak.clone();
+            let checked = self.checked.clone();
             let app_list = list(self.list_state.clone(), move |ix, _window, _cx| {
                 let Some(pkg) = rows.get(ix) else {
                     return div().into_any_element();
                 };
                 let name = pkg.package.clone();
                 let is_selected = selected.as_deref() == Some(name.as_str());
+                let is_checked = checked.contains(&name);
                 let click_weak = weak_rows.clone();
                 let click_name = name.clone();
+                let check_weak = weak_rows.clone();
+                let check_name = name.clone();
 
                 let version = pkg
                     .version_code
@@ -834,10 +1099,15 @@ impl Render for AppsView {
                     .map(|u| format!("{u}"))
                     .unwrap_or_else(|| "—".to_string());
                 let running = pkg.pid.is_some();
-                let pid_text = pkg
-                    .pid
-                    .map(|p| format!("{p}"))
-                    .unwrap_or_else(|| "未运行".to_string());
+                // 已停用应用：PID 列显示「已停用」（第三轮返工 #2）
+                let (pid_text, pid_color) = if pkg.disabled {
+                    ("已停用".to_string(), warning)
+                } else if running {
+                    (pkg.pid.map(|p| p.to_string()).unwrap_or_default(), success)
+                } else {
+                    ("未运行".to_string(), muted_fg)
+                };
+                let name_color = if pkg.disabled { muted_fg } else { fg };
 
                 h_flex()
                     .id(SharedString::from(format!("app-row-{name}")))
@@ -853,18 +1123,36 @@ impl Render for AppsView {
                             view.select_package(click_name.clone(), cx)
                         });
                     })
+                    // 批量卸载勾选框（点击勾选也会经行 on_click 选中该行，无副作用）
                     .child(
-                        Icon::new(if pkg.is_system {
+                        Checkbox::new(SharedString::from(format!("app-check-{name}")))
+                            .xsmall()
+                            .checked(is_checked)
+                            .on_change(move |value, _, cx| {
+                                let _ = check_weak.update(cx, |view, cx| {
+                                    view.toggle_check(check_name.clone(), *value, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Icon::new(if pkg.disabled {
+                            IconName::Ban
+                        } else if pkg.is_system {
                             IconName::Shield
                         } else {
                             IconName::AppWindow
                         })
                         .xsmall()
-                        .text_color(if pkg.is_system { muted_fg } else { success }),
+                        .text_color(if pkg.disabled || pkg.is_system {
+                            muted_fg
+                        } else {
+                            success
+                        }),
                     )
                     .child(
                         Label::new(name)
                             .text_sm()
+                            .text_color(name_color)
                             .flex_1()
                             .min_w_0()
                             .truncate(),
@@ -886,7 +1174,7 @@ impl Render for AppsView {
                     .child(
                         Label::new(pid_text)
                             .text_xs()
-                            .text_color(if running { success } else { muted_fg })
+                            .text_color(pid_color)
                             .w(px(70.))
                             .flex_none(),
                     )
@@ -912,6 +1200,8 @@ impl Render for AppsView {
                         .items_center()
                         .border_b_1()
                         .border_color(border)
+                        // 勾选列占位（与行内 Checkbox 宽度对齐）
+                        .child(div().w(px(16.)).flex_none())
                         .child(Icon::new(IconName::AppWindow).xsmall().text_color(muted_fg))
                         .child(
                             Label::new("包名")
@@ -977,6 +1267,9 @@ impl Render for AppsView {
         let weak_refresh = weak.clone();
         let weak_scope = weak.clone();
         let weak_install = weak.clone();
+        let weak_check_all = weak.clone();
+        let weak_check_clear = weak.clone();
+        let weak_batch_uninstall = weak.clone();
         let scope_label = scope.label();
 
         let toolbar = h_flex()
@@ -1033,6 +1326,56 @@ impl Render for AppsView {
                     .w(px(200.))
                     .child(Input::new(&self.search).xsmall().cleanable(true)),
             )
+            .when(checked_count > 0, |this| {
+                this.child(div().w(px(8.)))
+                    .child(
+                        Button::new("apps-check-all")
+                            .ghost()
+                            .xsmall()
+                            .icon(if all_checked {
+                                IconName::SquareCheck
+                            } else {
+                                IconName::Square
+                            })
+                            .label(if all_checked { "取消全选" } else { "全选本页" })
+                            .on_click(move |_, _, cx| {
+                                let select = !all_checked;
+                                let rows = rows_snapshot.clone();
+                                let _ = weak_check_all.update(cx, |view, cx| {
+                                    view.set_checked_all(&rows, select, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Label::new(format!("已选 {checked_count}"))
+                            .text_xs()
+                            .text_color(fg),
+                    )
+                    .child(
+                        Button::new("apps-check-clear")
+                            .ghost()
+                            .xsmall()
+                            .label("清空勾选")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_check_clear.update(cx, |view, cx| {
+                                    view.set_checked_all(&[], false, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("apps-batch-uninstall")
+                            .danger()
+                            .xsmall()
+                            .icon(IconName::Trash)
+                            .label(format!("卸载选中（{checked_count}）"))
+                            .tooltip("批量卸载勾选的应用（二次确认后逐个执行）")
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_batch_uninstall.update(cx, |view, cx| {
+                                    view.confirm_uninstall_checked(window, cx)
+                                });
+                            }),
+                    )
+            })
             .child(div().flex_1())
             .child(
                 Button::new("apps-install")
@@ -1159,14 +1502,21 @@ impl AppsView {
             .find(|p| p.package == package)
             .map(|p| p.is_system)
             .unwrap_or(false);
+        let is_disabled = self
+            .packages
+            .iter()
+            .find(|p| p.package == package)
+            .map(|p| p.disabled)
+            .unwrap_or(false);
 
         let weak_launch = weak.clone();
         let weak_stop = weak.clone();
         let weak_clear = weak.clone();
         let weak_uninstall = weak.clone();
         let weak_export = weak.clone();
+        let weak_toggle_enabled = weak.clone();
 
-        // 操作按钮行（卸载/清数据走二次确认对话框，约束 3.5-2）
+        // 操作按钮行（卸载/清数据/停用走二次确认对话框，约束 3.5-2）
         let actions = h_flex()
             .w_full()
             .px_2()
@@ -1181,6 +1531,7 @@ impl AppsView {
                     .xsmall()
                     .icon(IconName::Play)
                     .label("启动")
+                    .disabled(is_disabled)
                     .on_click(move |_, window, cx| {
                         let _ = weak_launch.update(cx, |view, cx| view.launch(window, cx));
                     }),
@@ -1192,6 +1543,7 @@ impl AppsView {
                     .icon(IconName::Square)
                     .label("停止")
                     .tooltip("am force-stop 强制停止应用进程")
+                    .disabled(is_disabled)
                     .on_click(move |_, window, cx| {
                         let _ = weak_stop.update(cx, |view, cx| view.force_stop(window, cx));
                     }),
@@ -1207,6 +1559,32 @@ impl AppsView {
                         let _ = weak_export.update(cx, |view, cx| view.export_apk(window, cx));
                     }),
             )
+            // 停用/启用（第三轮返工 #2）：按当前状态二选一；停用二次确认
+            .child(if is_disabled {
+                Button::new("app-enable")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::CirclePower)
+                    .label("启用")
+                    .tooltip("pm enable 恢复应用（数据保留）")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_toggle_enabled.update(cx, |view, cx| {
+                            view.set_enabled(true, window, cx)
+                        });
+                    })
+            } else {
+                Button::new("app-disable")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ban)
+                    .label("停用")
+                    .tooltip("pm disable-user 停用应用（数据保留，可启用恢复）：需二次确认")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_toggle_enabled.update(cx, |view, cx| {
+                            view.confirm_disable(window, cx)
+                        });
+                    })
+            })
             .child(
                 Button::new("app-clear")
                     .ghost()
@@ -1232,7 +1610,7 @@ impl AppsView {
                     }),
             );
 
-        // 徽标行：系统应用 / debuggable / split / 运行中
+        // 徽标行：系统应用 / 已停用 / debuggable / split / 运行中
         let badges = h_flex()
             .w_full()
             .px_2()
@@ -1241,6 +1619,7 @@ impl AppsView {
             .items_center()
             .flex_wrap()
             .when(is_system, |this| this.child(badge("系统应用", muted_fg)))
+            .when(is_disabled, |this| this.child(badge("已停用", warning)))
             .when(
                 self.detail.as_ref().map(|d| d.is_debuggable()).unwrap_or(false),
                 |this| this.child(badge("DEBUGGABLE", warning)),
