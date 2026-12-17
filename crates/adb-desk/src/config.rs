@@ -75,6 +75,57 @@ fn default_bottom_panel_height() -> f32 {
     220.0
 }
 
+/// 终端命令历史上限（持久化条数；超出丢弃最旧，约束 3.4-7 有界）。
+fn default_terminal_history_limit() -> usize {
+    100
+}
+
+/// 设备信息自动刷新默认间隔（秒；服务层钳制下限 5 秒防频繁 dumpsys）。
+fn default_device_info_refresh_secs() -> u32 {
+    10
+}
+
+/// ADB 终端视图设置（第六阶段）：命令历史与收藏（持久化）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// 命令历史（新→旧；上限 terminal_history_limit）
+    pub history: Vec<String>,
+    /// 收藏命令（用户手动添加，无上限但 UI 建议精简）
+    pub favorites: Vec<String>,
+    /// 历史持久化上限
+    pub history_limit: usize,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            history: Vec::new(),
+            favorites: Vec::new(),
+            history_limit: default_terminal_history_limit(),
+        }
+    }
+}
+
+/// 设备信息页设置（第六阶段）：自动刷新开关与间隔。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceInfoConfig {
+    /// 是否开启自动刷新（默认关闭：按需采集纪律，约束 3.4-6）
+    pub auto_refresh: bool,
+    /// 自动刷新间隔（秒；服务层钳制 ≥5）
+    pub refresh_secs: u32,
+}
+
+impl Default for DeviceInfoConfig {
+    fn default() -> Self {
+        Self {
+            auto_refresh: false,
+            refresh_secs: default_device_info_refresh_secs(),
+        }
+    }
+}
+
 /// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +153,10 @@ pub struct AppConfig {
     pub logcat_buffer_capacity: usize,
     /// Logcat 视图列设置（时间格式/PID/TID/级别/Tag 显示开关）
     pub logcat_view: LogcatViewConfig,
+    /// ADB 终端设置（命令历史/收藏，第六阶段）
+    pub terminal: TerminalConfig,
+    /// 设备信息页设置（自动刷新开关与间隔，第六阶段）
+    pub device_info: DeviceInfoConfig,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }
@@ -119,6 +174,8 @@ impl Default for AppConfig {
             export_dir: None,
             logcat_buffer_capacity: default_logcat_buffer_capacity(),
             logcat_view: LogcatViewConfig::default(),
+            terminal: TerminalConfig::default(),
+            device_info: DeviceInfoConfig::default(),
             devices: HashMap::new(),
         }
     }

@@ -141,8 +141,17 @@ pub fn render(
             "第五阶段",
             &["应用管理页加载中……"],
         ),
-        ModulePage::DeviceInfo => device_info::render(),
-        ModulePage::Terminal => terminal::render(),
+        // DeviceInfo/Terminal 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::DeviceInfo => placeholder::placeholder(
+            "设备信息",
+            "第六阶段",
+            &["设备信息页加载中……"],
+        ),
+        ModulePage::Terminal => placeholder::placeholder(
+            "ADB 终端",
+            "第六阶段",
+            &["终端页加载中……"],
+        ),
         ModulePage::Capture => capture::render(),
         ModulePage::Scrcpy => scrcpy::render(),
         ModulePage::Settings => settings::render(ctx, window, cx),

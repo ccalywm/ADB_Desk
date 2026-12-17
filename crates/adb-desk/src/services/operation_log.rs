@@ -88,7 +88,7 @@ impl Global for OperationLogGlobal {}
 /// 本地时间戳 "YYYY-MM-DD HH:MM:SS"。
 /// Windows 用 GetLocalTime（kernel32，自带本地时区）；
 /// 其他平台用 libc 的 localtime_r（extern 自声明，不新增 crate 依赖）。
-fn local_timestamp() -> String {
+pub fn local_timestamp() -> String {
     #[cfg(windows)]
     {
         #[repr(C)]

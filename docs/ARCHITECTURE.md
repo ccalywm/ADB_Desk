@@ -52,7 +52,11 @@ ADB_Desk/
             ├── domain/          # Domain 层：纯模型与解析，不依赖 gpui，可独立单测
             │   ├── mod.rs
             │   ├── device.rs        # Device/DeviceState/ConnectionType + track-devices/devices-l/getprop 解析
-            │   └── file.rs          # FileEntry/LocalEntry/FileKind + ls -l 解析 + 权限分类 + 设备路径工具
+            │   ├── file.rs          # FileEntry/LocalEntry/FileKind + ls -l 解析 + 权限分类 + 设备路径工具
+            │   ├── log.rs           # LogEntry/LogLevel + threadtime 解析 + LineFramer（终端页复用）+ ps 解析
+            │   ├── log_filter.rs    # LogFilter 多维过滤（regex 可选，D-017）
+            │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
+            │   └── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程解析（第六阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
@@ -61,16 +65,18 @@ ADB_Desk/
             │   ├── adb/
             │   │   ├── mod.rs
             │   │   ├── locator.rs   # AdbLocator：多候选路径收集 + 版本解析（KI-002）
-            │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server
+            │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server/executor
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
-            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）
+            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）+ local_quick_roots（程序目录，两处共用）
+            │   ├── device_info_service.rs # DeviceInfoService：静态/动态信息采集 + kill_process（am force-stop 回退，返工 F1）
+            │   ├── command_service.rs # CommandService：终端命令拆分/变量替换/危险识别/流式执行（第六阶段）
             │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，record=只记录不弹通知，有界500条）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView 懒创建 + DirPickerView/OperationLog 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView 懒创建 + DirPickerView/OperationLog 长驻
                 ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
@@ -82,9 +88,9 @@ ADB_Desk/
                     ├── devices.rs       # 模块A（第二阶段：真实设备列表/无线连接/配对/重启Server）
                     ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
                     ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
-                    ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出）
-                    ├── device_info.rs   # 模块E（第六阶段）
-                    ├── terminal.rs      # 模块F（第六阶段）
+                    ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
+                    ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+进程列表+网络+自动刷新）
+                    ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
                     ├── capture.rs       # 模块G（第七阶段）
                     ├── scrcpy.rs        # 模块I（第八阶段）
                     └── settings.rs      # 设置页（主题 + ADB 路径管理 + 后台任务演示）
@@ -279,7 +285,54 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 - 进度条量纲（第二轮返工 G7）：gpui-component Progress::value() 取值
   **0..100**（非 0..1），TransferTask::progress() 返回 0..1 需乘 100。
 
-### 3.5 配置持久化（第五阶段实际实现）
+### 3.4b 设备信息数据流（device_info_service.rs + device_info.rs，第六阶段已实现）
+
+```
+进入设备信息页（Root 懒创建 DeviceInfoView，KI-012）
+  → 静态信息（一次采集 + 页面缓存，切设备才重查）：
+     getprop 全表（型号/品牌/厂商/版本/SDK/ABI/build/序列号/平台）
+     + cat /proc/cpuinfo（核数）+ cpufreq sysfs（最大频率，无权限降级 None）
+     + wm size / wm density + dumpsys SurfaceFlinger | grep refresh
+       （设备端 grep 过滤，回传体积从数百 KB 降到一行）
+  → 动态信息（手动刷新 / 用户开启的自动刷新）：
+     cat /proc/meminfo + stat -f /data + df -k（白名单分区，返工 F2）
+     + dumpsys battery + ip -4 addr + cat /proc/net/dev + /proc/uptime + ps -A
+     单项失败进 partial_errors（工控板缺电池/无权限时其余照常展示）
+  → 结束进程：应用进程（名含点号）走 am force-stop <包名>（返工 F1：
+     shell 用户 kill 应用进程必 Operation not permitted）；
+     非应用进程走 kill，权限不足返回中文解释 + 原始输出保留
+  → 自动刷新：用户显式开启的监控语义（非无条件轮询），间隔下拉 5/10/30/60 秒
+     钳制 ≥5 秒（MIN_AUTO_REFRESH_SECS，防频繁 dumpsys）；代际号防旧任务竞态；
+     离开页面 deactivate（递增代际号）停止采集（约束 3.4-9）；
+     上一轮未完成时跳过本轮（防命令堆积）
+```
+
+### 3.4c ADB 终端数据流（command_service.rs + terminal.rs，第六阶段已实现）
+
+```
+输入命令行（回车 / 执行按钮，PressEnter 同步事件回调）
+  → 变量替换 ${device_serial}（全局设备）/ ${package_name}（终端变量输入框）
+    / ${output_directory}（默认导出目录，随设置页联动）
+  → split_args：双引号感知拆分为 argv 数组（引号未闭合中文报错）；
+    前导 adb/adb.exe 自动剥离；**绝不拼接本地 Shell**（约束 3.1-5/3.5-1）
+  → assess_risk 词元级危险识别（引号包裹的设备端命令整体再拆一层防漏判）：
+     kill-server → Forbidden 直接拒绝（约束 3.1-9，引导设备管理页）；
+     rm/dd/reboot/uninstall/mkfs/wipe/flash/format/pm clear/disable-user
+     等 → Destructive，AlertDialog 列出替换后完整命令二次确认（约束 3.5-2）
+  → spawn_streaming 流式执行 adb <argv>（终端不设硬超时——长任务由用户取消，
+    约束 3.4-2 生命周期明确）
+  → stdout/stderr 各自 LineFramer 行分帧（\r\n 兼容 KI-009、UTF-8 跨块安全）
+  → 80ms 批量合并 flush → ListState splice 增量上屏（FollowMode::Tail
+    自动跟随，用户上滚暂停跟随；有界 5000 行溢出丢最旧，约束 3.4-7）
+  → Exit：残余行兜底 + 收尾行（退出码/用时/取消标记），代际号防旧任务竞态
+  → 取消 = ProcessHandle.kill（Drop 即 kill，退出零残留进程）
+```
+
+- 单命令模型：运行中拒绝第二条命令（notify_warn），取消/结束后放行。
+- 历史（100 条）/收藏（toggle）持久化到 config [terminal]（低频写盘，D-009）；
+  模板 11 条内置（变量占位，点击填充输入框不直接执行）。
+
+### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
@@ -293,9 +346,14 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   默认 100000，字段级 serde(default) 函数保证旧配置兼容）、
   `[logcat_view]`（LogcatViewConfig 子表：time_format 时间显示格式 +
   show_pid/show_tid/show_level/show_tag 列开关，返工新增，serde default 兼容）、
+  `[terminal]`（TerminalConfig 子表：history 命令历史 100 条上限 +
+  favorites 收藏 + history_limit，第六阶段新增）、
+  `[device_info]`（DeviceInfoConfig 子表：auto_refresh 默认关闭 +
+  refresh_secs 默认 10 秒、服务层钳制 ≥5，第六阶段新增）、
   `devices`（序列号 → {alias, favorite}）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
-- 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏）；窗口位置在
+- 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/
+  终端历史收藏/信息页刷新设置）；窗口位置在
   `on_window_should_close` 同步回调中保存（见 D-009，on_app_quit 不可靠）。
 - 不引入 SQLite（除非后续确有需求，需记录决策）。
 
@@ -383,15 +441,20 @@ FileBrowser(实体页) ──► FileManagerService ──► AdbService
 LogcatView(实体页) ──► LogcatService(Entity, Root 长驻) ──► AdbService
 AppsView(实体页) ──► ApkManagerService ──► AdbService
         └──────────► TransferCenter(导出 APK 复用统一传输通道)
+DeviceInfoView(实体页) ──► DeviceInfoService ──► AdbService
+TerminalView(实体页) ──► CommandService ──► AdbService(executor) ──► infra::process
 ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
   所有克隆（DeviceService/FileManagerService/TransferCenter/LogcatService/
-  ApkManagerService 各自持有）共享同一路径，ADB 检测完成后设置一次全局生效。
-- DeviceService 是设备信息唯一来源；FileBrowser/LogcatView/AppsView 的目标设备
-  序列号由 Root 在 DeviceService observe 回调与 select_device 中同步
-  （事件上下文，非渲染期）。
+  ApkManagerService/DeviceInfoService/CommandService 各自持有）共享同一路径，
+  ADB 检测完成后设置一次全局生效；`executor()` 访问器供 CommandService
+  直接 spawn_streaming adb 进程（终端命令不走 run_with 的一次性语义）。
+- DeviceService 是设备信息唯一来源；FileBrowser/LogcatView/AppsView/
+  DeviceInfoView/TerminalView 的目标设备序列号由 Root 在 DeviceService
+  observe 回调与 select_device 中同步（事件上下文，非渲染期；返工 F3 补齐
+  select_device 对信息页/终端页的同步）。
 - TransferCenter 由 Root 长驻持有：切离文件管理页传输不中断；底部面板任务 Tab
   直接渲染该实体（Entity 渲染天然规避 KI-011 反向读取问题）。
   AppsView 导出 APK 同样复用 TransferCenter.download（进度/取消/任务面板统一）。
@@ -401,4 +464,8 @@ ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不
 - ApkManagerService 无状态可 Clone（同 FileManagerService 形态）：全部为一次性
   查询/操作命令，无长驻进程、无轮询（约束 3.4-6）；危险操作（卸载/清数据）由
   AppsView 的 AlertDialog 二次确认后才调用服务（约束 3.5-2）。
+- DeviceInfoService/CommandService 同为无状态可 Clone 形态：信息页静态信息
+  页面级缓存、动态信息手动/用户配置的自动刷新（间隔钳制 ≥5 秒、离开页面
+  deactivate 停止，见 3.4b）；终端单命令模型，运行中的 adb 进程句柄由
+  TerminalView 持有（Drop 即 kill），历史/收藏经 Root 持久化到 config。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

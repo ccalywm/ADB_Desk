@@ -79,6 +79,11 @@ impl AdbService {
         self.adb_path.lock().ok().and_then(|g| g.clone())
     }
 
+    /// 后台执行器（第六阶段 CommandService 流式执行 adb 需要）。
+    pub fn executor(&self) -> BackgroundExecutor {
+        self.executor.clone()
+    }
+
     /// 组装全局参数：adb [-s serial] args...
     fn build_args(&self, serial: Option<&str>, args: &[&str]) -> Vec<String> {
         let mut argv: Vec<String> = Vec::with_capacity(args.len() + 2);

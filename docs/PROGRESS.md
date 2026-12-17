@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第六阶段 设备信息和 ADB 终端（2026-12-17 启动开发）**
+- **当前阶段：第六阶段 设备信息和 ADB 终端开发完成、经首轮返工、真机实测通过（2026-12-17），待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -592,6 +592,131 @@ KI-011 纪律全程零 panic）：
    导出的 li.songe.gkd.apk；gkd 停用状态已恢复启用）。
 8. 应用图标显示按用户指示**明确不做**（从"未实现项"移除）。
 
+## 第六阶段已完成任务（2026-12-17）
+
+- [x] 6.1 `domain/device_info.rs`（纯函数+单测，无 gpui 依赖）：
+      `parse_battery`（dumpsys battery：level/status/health/温度/电压/技术/供电，
+      温度电压量纲启发式 ≥100 视为 0.1°C 与 mV，rk 工控板个位数量纲如实展示）、
+      `parse_meminfo`（/proc/meminfo 前三项）、`parse_stat_f`（stat -f 块统计）、
+      `parse_df`（df -k 全表 + 用户相关挂载点白名单过滤，返工 F2 新增）、
+      `parse_wm_size/parse_wm_density/parse_refresh_rate`（SurfaceFlinger
+      双形态 Hz/fps + Refresh Rate Map 兜底，A11/A13 真机采样一致）、
+      `parse_ip_addr`（ip -4 addr 接口+IPv4+UP 状态）、`parse_net_dev`
+      （/proc/net/dev 收发字节）、`parse_ps`（ps -A 全表）、
+      `parse_uptime_secs/format_uptime`（分级时长）、`parse_cpu_cores`、
+      `static_info_from_props`（getprop 键值→静态信息，空值归一 None）
+- [x] 6.2 `services/device_info_service.rs`：DeviceInfoService（无状态 Clone）——
+      collect_static（getprop+cpuinfo+cpufreq+wm+SurfaceFlinger grep，
+      进页一次缓存）/collect_dynamic（meminfo/stat-f/df/battery/ip/net-dev/
+      uptime/ps -A，单项失败进 partial_errors 不阻塞其余）/kill_process
+      （返工 F1：应用进程走 am force-stop，非应用进程走 kill+权限错误中文化）；
+      MIN_AUTO_REFRESH_SECS=5 间隔下限保护（约束"禁止频繁 dumpsys"）
+- [x] 6.3 `services/command_service.rs`：CommandService——substitute
+      （${device_serial}/${package_name}/${output_directory} 变量替换）、
+      split_args（双引号感知拆分，引号未闭合中文报错）、assess_risk
+      （词元级危险识别：kill-server 直接 Forbidden 引导设备管理页；
+      rm/dd/reboot/uninstall/mkfs/wipe/flash/format/pm clear/disable-user
+      等 Destructive；引号包裹的设备端命令整体再拆一层防漏判；
+      perform/confirm 含 rm 子串不误报）、spawn（spawn_streaming 流式执行，
+      句柄可取消）；单测 15 个（拆分/变量/风险识别三组）
+- [x] 6.4 `ui/pages/device_info.rs`：DeviceInfoView 实体页（D-014 形态）——
+      信息卡片区（设备/系统/CPU/屏幕/内存/存储分区/电池，左列滚动）、
+      网络区（接口 IP 表 + 开机以来累计流量表）、进程列表（虚拟列表 28px 行、
+      名称过滤、内存/名称/PID 三态排序、结束进程 AlertDialog 二次确认）、
+      自动刷新 Switch + 间隔下拉（5/10/30/60 秒，持久化 [device_info] 配置）、
+      代际号防旧定时任务竞态（同 Logcat）、离开页面 deactivate 停止刷新、
+      上次刷新时间戳显示
+- [x] 6.5 `ui/pages/terminal.rs`：TerminalView 实体页——命令输入（回车执行、
+      前导 adb 自动剥离）、输出虚拟列表（Echo/Stdout/Stderr/Info/Error 五类
+      着色、FollowMode::Tail 自动跟随、有界 5000 行、80ms 批量合并、
+      LineFramer 行分帧、残余行兜底）、退出码+用时收尾行、取消（kill 进程）、
+      清空/复制全部、历史下拉（持久化 100 条）、收藏 toggle（星标按钮）、
+      模板下拉（11 条常用命令）、${package_name} 变量输入框、
+      危险命令 AlertDialog 二次确认（列出替换后完整命令）、
+      单命令模型（运行中拒绝第二条，取消后放行）
+- [x] 6.6 Root 接线 + config：device_info_service/command_service 持有、
+      两页懒创建（set_module 事件上下文 KI-012）、离开信息页 deactivate、
+      observe/select_device 双路同步（返工 F3）、set_export_dir 同步终端
+      ${output_directory}；config 新增 [terminal]（history/favorites/
+      history_limit）与 [device_info]（auto_refresh/refresh_secs），
+      均 serde default 兼容旧配置；AdbService 补 executor() 访问器；
+      pages/mod.rs DeviceInfo/Terminal 分支改占位（实体由 Root 渲染）
+
+## 第六阶段返工记录（2026-12-17，响应用户首轮反馈四点）
+
+用户反馈：① 停止进程报错「Operation not permitted」（kill 对应用进程无权限）；
+② 存储不应只看 /data 分区，应显示全部存储；③ 切设备后信息页不自动刷新
+（要切走模块再回来才行）；④ 结束进程弹窗其实出来了，是我的截图/对比方式
+看不到弹窗，需改进验证方法。
+
+- [x] F1 **结束进程改 am force-stop + 权限错误中文化**：根因是 shell 用户
+      （uid=2000）只能 kill 同 uid 进程，应用进程属各自 app uid 必然
+      Operation not permitted。改为两段式——应用进程（进程名含点号）走
+      `am force-stop <包名>`（ActivityManager 有权停任意应用，真机 A11/A13
+      实测成功）；非应用进程走 `kill <pid>`，权限不足时返回中文解释
+      「该进程属于系统/其他用户，adb shell 权限不足（应用进程请在应用管理页
+      强制停止）」+ 原始输出保留。不自动 su 提权（信息页非文件管理场景，
+      不套用 D-016）。
+- [x] F2 **存储显示全部分区**：新增 `parse_df`（df -k 全表 + 用户相关挂载点
+      白名单 /data、/cache、/metadata、/storage/emulated、/sdcard、
+      /storage/sdcard1、/mnt/expand 过滤，剔除 tmpfs 与 dm-verity 只读系统
+      分区）；存储卡片改为「存储分区」逐行列出每分区 已用/总量/百分比/剩余；
+      stat -f 的 /data 单项保留作 df 失败回退。
+- [x] F3 **切设备自动刷新**：根因是 `Root::select_device`（手动切换唯一入口）
+      漏了同步 device_info_view/terminal_view——此前只在 observe（设备插拔）
+      回调里加了。补上后信息页切设备即清空静态缓存并重新采集（不切走页面）。
+- [x] F4 **验证方法改进（记为 KI-022）**：全屏像素 diff 在含定时器刷新的页面
+      （开机时长秒级跳动、进程列表变化）上失效——不开对话框也有十几万 diff，
+      导致误判弹窗未出现。固化新验证纪律：先冻结数据源再 diff、对话框验证
+      以裁剪放大后 OCR 文本为准、区域 diff 替代全屏 diff、has_active_dialog
+      日志断言兜底。
+
+## 第六阶段真机实测记录（2026-12-17，debug，172.16.14.9:5555 = rk3568/Android 11
++ 172.16.14.18:5555 = yilaidun13，KI-011 纪律全程零 panic；
+用户本人同步验收操作与自动化实测互为印证）
+
+1. **静态信息采集**：rk3568/Android 11/SDK 30、型号 RK3562-ANDROID13-15、
+   品牌/制造商 rockchip、序列号、硬件 rk30board、平台 rk3562、
+   CPU 4 核 2.02GHz、arm64-v8a——OCR 逐字段与 adb 直查一致。
+2. **屏幕**：1920×1080（A13 机）/1280×800（A11 机）、密度 320（覆盖 220）/
+   160（覆盖 120）、刷新率 60.00Hz/57.00fps 双形态解析正确。
+3. **动态信息**：内存（总量/已用/可用/空闲，GB/MB 友好格式）、
+   电池（rk 工控板无电池如实显示提示；外接供电状态正确）、
+   网络接口（eth0 172.16.14.9 UP）、累计流量（eth0 6.5GB rx）、
+   开机时长（10 天 3 小时 9 分，秒级走动）、进程列表 229~233 个。
+4. **自动刷新**：开启后每 5 秒采集一次（日志时序确认）、config 持久化
+   auto_refresh=true/refresh_secs=5；关闭后 38 秒零新采集（代际号退出验证）；
+   重启后开关状态恢复。
+5. **结束进程（返工 F1 验证）**：应用进程 com.itc.visitationsystem
+   经 am force-stop 成功（此前 kill 必报 Operation not permitted）；
+   非应用进程 init（PID 1）确认对话框后返回中文错误
+   「该进程属于系统/其他用户，adb shell 权限不足（应用进程请在「应用管理」
+   页强制停止）」+ 原始输出保留——错误路径与成功路径均验证。
+6. **存储分区（返工 F2 验证）**：df -k 白名单过滤后显示 /metadata、/cache、
+   /data、/storage/emulated 四分区（已用/总量/百分比/剩余），
+   与 adb df -k 直查逐项一致；tmpfs//vendor 等系统分区正确过滤。
+7. **切设备自动刷新（返工 F3 验证）**：标题栏切 rk3568(.9)→yilaidun13(.18)
+   → 信息页**不切走页面**即自动重新采集（日志「切换当前设备」→ 静态+动态
+   采集成功），标题栏设备名与网络接口 IP 同步变为 .18。
+8. **终端执行**：devices -l 真实输出（两台设备+状态列）、退出码 0、
+   用时 130 毫秒收尾行；变量替换 `-s ${device_serial} shell getprop
+   ro.product.model` → 回显 `adb -s 172.16.14.18:5555 shell getprop
+   ro.product.model` → 输出 rk3568（替换正确）。
+9. **危险命令**：输入 reboot 命令 → AlertDialog「执行破坏性命令？」
+   （列出识别原因+替换后完整命令）→ Escape 取消 → 零执行
+   （adb devices 复查两台设备仍在线，无重启）；kill-server 直接拒绝
+   引导设备管理页（单测覆盖）。
+10. **历史持久化**：config [terminal] history 记录执行过的命令
+    （含用户手输的 devices/devles 笔误也如实保留），重启后下拉可回选。
+11. 测试 84/84（第六阶段新增 17 个：device_info 域 14 + command_service 3）；
+    debug/release 零警告；
+    测试产物清理（config selected_device 还原 .9、自动化注入的终端历史
+    条目删除、设备端无残留、shots 目录移除）。
+
+第六阶段未实现项：进程列表的 CPU 占用率列（需两次采样差分，
+价值/开销比低暂缓）、网络实时速率（同上，当前为开机以来累计值）、
+终端交互命令（stdin 已设 null，如 top 类交互命令不适用——非目标场景）。
+
 
 ## 已知问题
 
@@ -603,5 +728,6 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第五阶段已验收通过（2026-12-17，用户确认）。当前进入第六阶段：设备信息和 ADB 终端
-（详见 DEVELOPMENT_PLAN.md 第六阶段），先调研真机输出格式、给实现方案，再编码。**
+**第六阶段开发完成、经首轮返工（四点反馈）并真机实测通过（2026-12-17），
+等待用户验收。** 验收通过后进入第七阶段：截图和录屏
+（详见 DEVELOPMENT_PLAN.md 第七阶段）。未经用户确认不得跨阶段实现。

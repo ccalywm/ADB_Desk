@@ -78,6 +78,14 @@ pub struct Root {
     app_service: ApkManagerService,
     /// 应用管理页面实体（首次进入应用管理页时在 set_module 中懒创建）。
     apps_view: Option<Entity<crate::ui::pages::apps::AppsView>>,
+    /// 设备信息采集服务（阶段六，无状态 Clone 共享 adb 路径）。
+    device_info_service: crate::services::device_info_service::DeviceInfoService,
+    /// 设备信息页面实体（首次进入设备信息页时在 set_module 中懒创建）。
+    device_info_view: Option<Entity<crate::ui::pages::device_info::DeviceInfoView>>,
+    /// ADB 终端命令服务（阶段六，无状态 Clone 共享 adb 路径）。
+    command_service: crate::services::command_service::CommandService,
+    /// ADB 终端页面实体（首次进入终端页时在 set_module 中懒创建）。
+    terminal_view: Option<Entity<crate::ui::pages::terminal::TerminalView>>,
     /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
     operation_log: Entity<OperationLog>,
     /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
@@ -103,7 +111,11 @@ impl Root {
         let logcat_service =
             cx.new(|_| LogcatService::new(adb.clone(), logcat_capacity));
         // APK 管理服务（阶段五，无状态 Clone，共享 adb 路径）。
-        let app_service = ApkManagerService::new(adb);
+        let app_service = ApkManagerService::new(adb.clone());
+        // 设备信息采集服务 + 终端命令服务（阶段六，无状态 Clone，共享 adb 路径）。
+        let device_info_service =
+            crate::services::device_info_service::DeviceInfoService::new(adb.clone());
+        let command_service = crate::services::command_service::CommandService::new(adb);
         // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
         // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
         let operation_log = cx.new(|_| OperationLog::new());
@@ -127,7 +139,16 @@ impl Root {
             }
             // 应用管理跟随全局设备切换：重新加载应用列表
             if let Some(view) = &root.apps_view {
-                view.update(cx, |view, cx| view.sync(serial, cx));
+                view.update(cx, |view, cx| view.sync(serial.clone(), cx));
+            }
+            // 设备信息跟随全局设备切换：静态缓存作废并重新采集
+            if let Some(view) = &root.device_info_view {
+                view.update(cx, |view, cx| view.sync(serial.clone(), cx));
+            }
+            // 终端跟随全局设备切换与导出目录变化（${device_serial} 变量取值）
+            if let Some(view) = &root.terminal_view {
+                let export_dir = root.config.export_dir.clone();
+                view.update(cx, |view, _| view.sync(serial, export_dir));
             }
             cx.notify();
         });
@@ -165,6 +186,10 @@ impl Root {
             logcat_view: None,
             app_service,
             apps_view: None,
+            device_info_service,
+            device_info_view: None,
+            command_service,
+            terminal_view: None,
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
@@ -241,7 +266,16 @@ impl Root {
             view.update(cx, |view, cx| view.sync_serial(Some(serial.clone()), cx));
         }
         if let Some(view) = &self.apps_view {
-            view.update(cx, |view, cx| view.sync(Some(serial), cx));
+            view.update(cx, |view, cx| view.sync(Some(serial.clone()), cx));
+        }
+        // 返工 F3（用户报告：信息页切设备不刷新）——select_device 是手动切换
+        // 的唯一入口（observe 只覆盖设备插拔），必须同样同步信息页与终端页
+        if let Some(view) = &self.device_info_view {
+            view.update(cx, |view, cx| view.sync(Some(serial.clone()), cx));
+        }
+        if let Some(view) = &self.terminal_view {
+            let export_dir = self.config.export_dir.clone();
+            view.update(cx, |view, _| view.sync(Some(serial), export_dir));
         }
         cx.notify();
     }
@@ -458,6 +492,12 @@ impl Root {
         if self.active_module == ModulePage::Logcat && module != ModulePage::Logcat {
             self.logcat_service.update(cx, |svc, cx| svc.stop(cx));
         }
+        // 离开设备信息页：停止自动刷新循环（已采集数据保留；约束 3.4-9）
+        if self.active_module == ModulePage::DeviceInfo && module != ModulePage::DeviceInfo {
+            if let Some(view) = &self.device_info_view {
+                view.update(cx, |view, cx| view.deactivate(cx));
+            }
+        }
         self.active_module = module;
         if module == ModulePage::FileManager && self.file_browser.is_none() {
             let serial = self.selected_device_serial(cx);
@@ -509,7 +549,60 @@ impl Root {
             });
             self.apps_view = Some(view);
         }
+        // 设备信息页（阶段六）：懒创建；再次进入时按开关状态恢复自动刷新
+        if module == ModulePage::DeviceInfo {
+            if self.device_info_view.is_none() {
+                let serial = self.selected_device_serial(cx);
+                let service = self.device_info_service.clone();
+                let root = cx.weak_entity();
+                let auto = self.config.device_info.auto_refresh;
+                let secs = self.config.device_info.refresh_secs;
+                let view = cx.new(|cx| {
+                    crate::ui::pages::device_info::DeviceInfoView::new(
+                        service, root, serial, auto, secs, window, cx,
+                    )
+                });
+                self.device_info_view = Some(view);
+            } else if let Some(view) = &self.device_info_view {
+                let serial = self.selected_device_serial(cx);
+                view.update(cx, |view, cx| view.activate(serial, cx));
+            }
+        }
+        // ADB 终端页（阶段六）：懒创建（历史/收藏来自配置）
+        if module == ModulePage::Terminal && self.terminal_view.is_none() {
+            let serial = self.selected_device_serial(cx);
+            let service = self.command_service.clone();
+            let root = cx.weak_entity();
+            let output_dir = self.config.export_dir.clone();
+            let history = self.config.terminal.history.clone();
+            let favorites = self.config.terminal.favorites.clone();
+            let view = cx.new(|cx| {
+                crate::ui::pages::terminal::TerminalView::new(
+                    service, root, serial, output_dir, history, favorites, window, cx,
+                )
+            });
+            self.terminal_view = Some(view);
+        }
         cx.notify();
+    }
+
+    /// 保存设备信息页刷新设置（DeviceInfoView 事件回调调用；低频变更即写盘）。
+    pub fn set_device_info_refresh(&mut self, on: bool, secs: u32, _cx: &mut Context<Self>) {
+        self.config.device_info.auto_refresh = on;
+        self.config.device_info.refresh_secs = secs;
+        self.config.save();
+    }
+
+    /// 保存终端命令历史/收藏（TerminalView 事件回调调用；低频变更即写盘）。
+    pub fn set_terminal_lists(
+        &mut self,
+        history: Vec<String>,
+        favorites: Vec<String>,
+        _cx: &mut Context<Self>,
+    ) {
+        self.config.terminal.history = history;
+        self.config.terminal.favorites = favorites;
+        self.config.save();
     }
 
     /// 保存 Logcat 列显示设置（LogcatView 事件回调调用；低频变更即写盘）。
@@ -528,7 +621,12 @@ impl Root {
         self.config.export_dir = dir.clone();
         self.config.save();
         if let Some(view) = &self.apps_view {
-            view.update(cx, |view, _| view.sync_export_dir(dir));
+            view.update(cx, |view, _| view.sync_export_dir(dir.clone()));
+        }
+        // 终端 ${output_directory} 变量跟随默认导出目录（保留当前设备）
+        if let Some(view) = &self.terminal_view {
+            let serial = self.selected_device_serial(cx);
+            view.update(cx, |view, _| view.sync(serial, dir));
         }
         cx.notify();
     }
@@ -671,6 +769,14 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Apps => match &self.apps_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::DeviceInfo => match &self.device_info_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::Terminal => match &self.terminal_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
