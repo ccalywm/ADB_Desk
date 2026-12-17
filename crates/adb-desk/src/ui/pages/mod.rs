@@ -41,6 +41,8 @@ pub struct RootSnapshot {
     pub demo_state: SharedString,
     /// 全局当前设备序列号（顶栏设备下拉显示）
     pub selected_device: Option<String>,
+    /// 默认导出目录（设置页回显；None = 未设置，导出时弹窗询问）
+    pub export_dir: Option<String>,
 }
 
 /// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。

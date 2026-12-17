@@ -17,8 +17,10 @@
 // - 布局只用 v_flex/h_flex；需要全高子元素的 h_flex 行加 items_stretch；
 // - overflow_y_scrollbar 的容器必须 flex_1 + min_h_0（权限列表区）。
 
+use std::path::PathBuf;
+
 use gpui::{
-    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, ExternalPaths, Hsla, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, list, px,
 };
@@ -37,8 +39,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::apk::{AppDetail, PackageInfo, PackageScope};
-use crate::services::app_service::{default_export_dir, is_apk_file, ApkManagerService};
+use crate::services::app_service::{is_apk_file, ApkManagerService};
 use crate::services::transfer::TransferCenter;
+use crate::ui::root::Root;
 
 /// 行高（虚拟列表统一行高，与文件管理器一致）。
 const ROW_HEIGHT: f32 = 30.0;
@@ -50,6 +53,8 @@ const DETAIL_WIDTH: f32 = 420.0;
 pub struct AppsView {
     service: ApkManagerService,
     transfers: Entity<TransferCenter>,
+    /// Root 弱引用（导出目录持久化；仅事件回调/异步任务中 update，KI-011）
+    root: WeakEntity<Root>,
 
     /// 目标设备（跟随全局选择，D-015）
     serial: Option<String>,
@@ -72,6 +77,9 @@ pub struct AppsView {
     detail_loading: bool,
     detail_error: Option<SharedString>,
 
+    /// 默认导出目录（来自配置；None = 导出时弹窗询问）
+    export_dir: Option<String>,
+
     /// 进行中的操作描述（状态栏显示，如"正在安装…"）
     busy_text: Option<SharedString>,
 
@@ -83,16 +91,19 @@ impl AppsView {
     pub fn new(
         service: ApkManagerService,
         transfers: Entity<TransferCenter>,
+        root: WeakEntity<Root>,
         serial: Option<String>,
+        export_dir: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        tracing::info!("应用管理页创建：目标设备={serial:?}");
+        tracing::info!("应用管理页创建：目标设备={serial:?}，导出目录={export_dir:?}");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索包名…"));
 
         let mut view = Self {
             service,
             transfers,
+            root,
             serial,
             scope: PackageScope::ThirdParty,
             packages: Vec::new(),
@@ -104,6 +115,7 @@ impl AppsView {
             detail: None,
             detail_loading: false,
             detail_error: None,
+            export_dir,
             busy_text: None,
             _subs: Vec::new(),
         };
@@ -121,6 +133,11 @@ impl AppsView {
 
         view.reload(cx);
         view
+    }
+
+    /// 同步默认导出目录（设置页修改后由 Root 调用，非渲染期）。
+    pub fn sync_export_dir(&mut self, export_dir: Option<String>) {
+        self.export_dir = export_dir;
     }
 
     /// 同步目标设备（Root 的 observe/select_device 回调调用，非渲染期）。
@@ -400,16 +417,128 @@ impl AppsView {
     }
 
     /// 导出选中应用的 APK（split 应用逐个入传输队列，进度见底部任务面板）。
+    ///
+    /// 目标目录（整改①）：已配置默认导出目录则直接使用；否则**先同步弹
+    /// AlertDialog 询问是否记住为默认**（对话框必须在同步事件路径打开才可靠
+    /// 显示——异步 update_in 回调里 open_alert_dialog 的 dialog layer 不重绘），
+    /// 用户选定后再异步弹系统目录选择框。
+    /// 落地文件名（整改②）：`包名.apk`（split 的附加 APK 为 `包名_splitN.apk`），
+    /// 不再沿用设备端的 base.apk/split_config.*.apk 名称。
     fn export_apk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((serial, package)) = self.target() else {
             self.notify_warn(window, "请先选择一个应用", cx);
             return;
         };
+        match self.export_dir.clone() {
+            // 已配置默认导出目录：直接导出
+            Some(dir) => self.do_export(serial, package, PathBuf::from(dir), window, cx),
+            // 未配置：先问是否记住为默认（同步对话框），再选目录
+            None => self.ask_remember_export_dir(serial, package, window, cx),
+        }
+    }
+
+    /// 未配置默认目录时，同步弹对话框询问是否记住（在可靠的同步事件路径打开）。
+    /// 「选择目录并记住」→ remember=true；「仅本次」→ remember=false；两者都继续选目录。
+    fn ask_remember_export_dir(
+        &mut self,
+        serial: String,
+        package: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            // build 闭包可能重复执行，回调所需值在闭包体内克隆（KI-011 同源约束）
+            let this_ok = this.clone();
+            let this_cancel = this.clone();
+            let (serial_ok, serial_cancel) = (serial.clone(), serial.clone());
+            let (pkg_ok, pkg_cancel) = (package.clone(), package.clone());
+            alert
+                .title("导出目录尚未设置")
+                .width(px(520.))
+                .description("选择本次 APK 导出目录。可记住为默认目录，之后导出不再询问（可在设置页更改或清除）。")
+                .show_cancel(true)
+                .ok_text("选择目录并记住")
+                .cancel_text("仅本次选择")
+                .on_ok(move |_, window, cx| {
+                    let _ = this_ok.update(cx, |view, cx| {
+                        view.pick_export_dir(serial_ok.clone(), pkg_ok.clone(), true, window, cx)
+                    });
+                    true
+                })
+                .on_cancel(move |_, window, cx| {
+                    let _ = this_cancel.update(cx, |view, cx| {
+                        view.pick_export_dir(
+                            serial_cancel.clone(),
+                            pkg_cancel.clone(),
+                            false,
+                            window,
+                            cx,
+                        )
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 弹系统目录选择框；选定后导出，remember=true 时持久化为默认目录。
+    fn pick_export_dir(
+        &mut self,
+        serial: String,
+        package: String,
+        remember: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 APK 导出目录".into()),
+        });
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None, // 用户取消或对话框失败：零副作用
+            };
+            let Some(dir) = picked.filter(|p| p.is_dir()) else {
+                return;
+            };
+            if remember {
+                // 持久化为默认目录。必须在 update_in(view) 之外调用：
+                // Root::set_export_dir 内部会 update AppsView（同步视图状态），
+                // 嵌套在 view 更新中会触发实体重入借用 panic（KI-011 同源）。
+                let dir_text = dir.to_string_lossy().to_string();
+                let _ = root.update(cx, |root, cx| {
+                    root.set_export_dir(Some(dir_text), cx);
+                });
+            }
+            let _ = this.update_in(cx, |view, window, cx| {
+                if remember {
+                    view.export_dir = Some(dir.to_string_lossy().to_string());
+                }
+                view.do_export(serial, package, dir, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 执行导出：查询 APK 路径 → 重命名为 包名.apk → TransferCenter 入队。
+    fn do_export(
+        &mut self,
+        serial: String,
+        package: String,
+        target_dir: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let service = self.service.clone();
         let transfers = self.transfers.clone();
         self.busy_text = Some(format!("正在查询 {package} 的 APK 路径…").into());
         cx.notify();
 
+        let pkg_for_name = package.clone();
         cx.spawn(async move |this, cx| {
             let result = service.apk_paths(&serial, &package).await;
             let _ = this.update_in(cx, |view, window, cx| {
@@ -422,27 +551,42 @@ impl AppsView {
                         return;
                     }
                 };
-                // 每个应用导出到独立子目录（不同应用的 base.apk 同名不冲突）
-                let target_dir = default_export_dir().join(&package);
                 if let Err(err) = std::fs::create_dir_all(&target_dir) {
                     view.error = Some(format!("创建导出目录失败：{err}").into());
                     cx.notify();
                     return;
                 }
                 let count = paths.len();
-                for remote in paths {
+                // 落地名：单个 APK → 包名.apk；split → base 为 包名.apk，
+                // 其余按 包名_splitN.原扩展名（保留设备端顺序）
+                for (ix, remote) in paths.into_iter().enumerate() {
+                    let local_name = if count == 1 || ix == 0 {
+                        format!("{pkg_for_name}.apk")
+                    } else {
+                        let ext = std::path::Path::new(&remote)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("apk");
+                        format!("{pkg_for_name}_split{ix}.{ext}")
+                    };
                     transfers.update(cx, |center, cx| {
-                        center.download(serial.clone(), remote, target_dir.clone(), false, cx);
+                        center.download(
+                            serial.clone(),
+                            remote,
+                            target_dir.clone(),
+                            Some(local_name),
+                            false,
+                            cx,
+                        );
                     });
                 }
                 tracing::info!(
-                    "导出 APK：{package}（{count} 个文件 → {}）",
+                    "导出 APK：{package}（{count} 个文件 → {}，命名 {pkg_for_name}.apk）",
                     target_dir.display()
                 );
                 window.push_notification(
                     Notification::info(format!(
-                        "已加入 {count} 个导出任务，进度见底部「任务进度」，目标：{}",
-                        target_dir.display()
+                        "已加入 {count} 个导出任务（{pkg_for_name}.apk），进度见底部「任务进度」"
                     )),
                     cx,
                 );
@@ -454,50 +598,66 @@ impl AppsView {
 
     /// 安装 APK：系统文件选择框（可多选；多选即 split 安装，-r 覆盖安装保留数据）。
     fn pick_and_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(serial) = self.serial.clone() else {
+        if self.serial.is_none() {
             self.notify_warn(window, "没有可用的在线设备，无法安装", cx);
             return;
-        };
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("选择要安装的 APK（可多选，多选按 Split APK 安装）".into()),
         });
-        let service = self.service.clone();
         cx.spawn(async move |this, cx| {
             let picked = match receiver.await {
                 Ok(Ok(Some(paths))) => paths,
                 _ => return, // 用户取消或对话框失败：无任何副作用
             };
-            if picked.is_empty() {
-                return;
-            }
-            // 校验全部为 .apk 文件（本地路径经 argv 直传 adb，不经 shell）
-            let invalid: Vec<String> = picked
-                .iter()
-                .filter(|p| !is_apk_file(p))
-                .map(|p| p.display().to_string())
-                .collect();
-            if !invalid.is_empty() {
-                let _ = this.update(cx, |view, cx| {
-                    view.error = Some(
-                        format!("以下文件不是 APK，已取消安装：{}", invalid.join("、")).into(),
-                    );
-                    cx.notify();
-                });
-                return;
-            }
-            let names: Vec<String> = picked
-                .iter()
-                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .collect();
-            let label = names.join(", ");
-            let _ = this.update(cx, |view, cx| {
-                view.busy_text = Some(format!("正在安装 {label}…").into());
-                view.error = None;
-                cx.notify();
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.install_paths(picked, window, cx)
             });
+        })
+        .detach();
+    }
+
+    /// 安装一组本地 APK 路径（文件选择框与拖拽安装共用入口）。
+    /// 非 .apk 文件拒绝并提示；多文件按 split 安装（install-multiple -r）。
+    fn install_paths(
+        &mut self,
+        picked: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if picked.is_empty() {
+            return;
+        }
+        let Some(serial) = self.serial.clone() else {
+            self.notify_warn(window, "没有可用的在线设备，无法安装", cx);
+            return;
+        };
+        // 校验全部为 .apk 文件（本地路径经 argv 直传 adb，不经 shell）
+        let invalid: Vec<String> = picked
+            .iter()
+            .filter(|p| !is_apk_file(p))
+            .map(|p| p.display().to_string())
+            .collect();
+        if !invalid.is_empty() {
+            self.error = Some(
+                format!("以下文件不是 APK，已取消安装：{}", invalid.join("、")).into(),
+            );
+            cx.notify();
+            return;
+        }
+        let names: Vec<String> = picked
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        let label = names.join(", ");
+        let service = self.service.clone();
+        self.busy_text = Some(format!("正在安装 {label}…").into());
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
             let result = service.install(&serial, &picked).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.busy_text = None;
@@ -517,6 +677,29 @@ impl AppsView {
             });
         })
         .detach();
+    }
+
+    /// 拖放安装（整改⑤）：从 PC 资源管理器拖 .apk 到应用管理页直接安装。
+    /// 拖入的非 APK 文件静默跳过（与文件管理页拖放语义一致：混合内容取可用部分）。
+    fn drop_install(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let apks: Vec<PathBuf> = paths
+            .0
+            .iter()
+            .filter(|p| is_apk_file(p))
+            .cloned()
+            .collect();
+        let dropped_total = paths.0.len();
+        if apks.is_empty() {
+            self.notify_warn(window, "拖入的文件中没有 APK，未执行安装", cx);
+            return;
+        }
+        if apks.len() < dropped_total {
+            tracing::info!(
+                "拖入 {dropped_total} 个文件，其中 {} 个为 APK，仅安装 APK",
+                apks.len()
+            );
+        }
+        self.install_paths(apks, window, cx);
     }
 
     // ---- 二次确认对话框（约束 3.5-2） ----
@@ -731,13 +914,22 @@ impl Render for AppsView {
                         .child(Label::new("进程").text_xs().text_color(muted_fg).w(px(70.)).flex_none()),
                 )
                 // 列表区（空态时显示居中提示）
-                .child(
+                // 拖放目标容器必须带 .id() 否则 hitbox 不注册、on_drop 静默失效（KI-015）。
+                // 从 PC 拖 .apk 进来直接安装（整改⑤）。
+                .child({
+                    let weak_drop = weak.clone();
                     div()
+                        .id("apps-list-drop-area")
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .relative()
                         .child(app_list.size_full())
+                        .on_drop(move |paths: &ExternalPaths, window, cx| {
+                            let _ = weak_drop.update(cx, |view, cx| {
+                                view.drop_install(paths, window, cx)
+                            });
+                        })
                         .when(empty, |this| {
                             this.child(
                                 v_flex()
@@ -763,8 +955,8 @@ impl Render for AppsView {
                                         .text_color(muted_fg),
                                     ),
                             )
-                        }),
-                )
+                        })
+                })
         };
 
         // ---------- 右侧：详情面板 ----------

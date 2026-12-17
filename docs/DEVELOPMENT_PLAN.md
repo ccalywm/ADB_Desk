@@ -150,7 +150,12 @@ pkgFlags 派生 DEBUGGABLE/SPLIT 徽标、请求权限与授予状态）、启�
 安装（系统文件选择框，单文件 install -r / 多选 install-multiple -r 覆盖安装）、
 导出 APK（pm path → TransferCenter 统一传输通道，逐字节一致实测）；
 INSTALL_FAILED_*/DELETE_FAILED_* 错误码中文解释。
-未实现项：应用图标显示、停用/启用（pm disable-user）、批量卸载、拖入安装。
+第一轮返工新增（2026-12-17，响应用户反馈五点）：默认导出目录（设置页配置 +
+未设置时同步询问记住与否再选目录）、导出命名 `包名.apk`（split 附加
+`包名_splitN.ext`）、新任务自动展开底部面板跳任务 Tab（TaskCreated 事件）、
+底部面板拖拽调高（持久化 bottom_panel_height）、APK 拖入应用列表直接安装
+（on_drop ExternalPaths）。
+未实现项：应用图标显示、停用/启用（pm disable-user）、批量卸载。
 
 **验收标准：** 真机可安装/卸载测试 APK；split APK 安装成功；列表按需加载不卡顿；
 危险操作均有二次确认；应用信息真实来自设备。

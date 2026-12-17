@@ -72,7 +72,7 @@ ADB_Desk/
                 ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView 懒创建
                 ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
-                ├── bottom_panel.rs  # 底部可折叠面板（任务进度 Tab 接 TransferCenter；终端/事件/错误占位）
+                ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度 Tab 接 TransferCenter；终端/事件/错误占位）
                 ├── theme.rs         # ThemeModeChoice → Theme::change 封装
                 └── pages/           # 各模块页面
                     ├── mod.rs           # ModulePage 枚举 + PageContext/RootSnapshot + render 分发
@@ -93,7 +93,8 @@ ADB_Desk/
 ### 3.1 状态管理（第五阶段实际实现）
 
 - `Root`（根视图实体）集中持有 UI 状态、配置与服务句柄：
-  - `active_module: ModulePage`、`sidebar_collapsed`、`bottom_panel_open`、`bottom_panel_tab`
+  - `active_module: ModulePage`、`sidebar_collapsed`、`bottom_panel_open`、
+    `bottom_panel_tab`、`bottom_panel_height`（拖拽调高，持久化）
   - `config: AppConfig`（持久化）
   - `device_service: Entity<DeviceService>`（设备发现与状态唯一来源）
   - `file_service: FileManagerService` + `transfer_center: Entity<TransferCenter>`（阶段三，传输中心长驻：切走页面后传输继续）
@@ -151,6 +152,8 @@ ADB_Desk/
 
 任务记录保留在完成/失败后供查看与重试；「清空已完成」只清除终态任务。
 TransferCenter 实体由 Root 长驻持有，切离文件管理页不中断传输；Drop 时 kill 全部进行中进程。
+新任务创建时 emit `TaskCreated` → Root 订阅后自动展开底部面板并切到「任务进度」Tab
+（第五阶段整改③：上传/下载/导出 APK 全部入口生效）。
 
 **目录（文件夹）传输（返工新增）**：`TransferTask.is_dir` 标记；总大小——本地目录递归
 walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超时）；进度轮询按
@@ -237,6 +240,12 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   rk3562/Android 13 上不注入事件也不报错（详见 D-020）。
 - 外部英文错误码（INSTALL_FAILED_*/DELETE_FAILED_*）映射中文解释，原文保留
   （约束 3.3-5）；安装本地路径经 argv 直传 adb，不经 shell。
+- 导出 APK（第五阶段整改）：目标目录取 config export_dir，未设置时**同步**
+  AlertDialog 先问「记住为默认/仅本次」再弹系统目录选择框（KI-019：对话框
+  必须在同步事件路径打开）；落地名 `包名.apk`（split 附加 APK 为
+  `包名_splitN.<ext>`），经 TransferCenter.download(local_name) 传输。
+- 拖入安装（第五阶段整改）：应用列表区 on_drop::<ExternalPaths>（带 .id()，
+  KI-015），过滤 .apk 后与文件选择框共用 install_paths 安装函数。
 
 ### 3.5 配置持久化（第五阶段实际实现）
 
@@ -244,8 +253,11 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   - Windows: `%APPDATA%\adb-desk\config\config.toml`（ProjectDirs::config_dir）
   - macOS: `~/Library/Application Support/adb-desk/config/config.toml`
 - 当前字段：theme_mode、window_bounds、sidebar_collapsed、bottom_panel_open、
+  `bottom_panel_height`（底部面板高度，顶部拖拽条可调 120~600px，
+  拖拽中只写内存、save_on_close 统一落盘）、
   `adb_path`（手动指定的 adb，None=自动检测）、`selected_device`（全局当前设备序列号，
-  离线时启动回退第一台在线设备）、`logcat_buffer_capacity`（Logcat 有界缓存容量，
+  离线时启动回退第一台在线设备）、`export_dir`（默认导出目录，None=导出时弹窗询问，
+  弹窗中可选记住）、`logcat_buffer_capacity`（Logcat 有界缓存容量，
   默认 100000，字段级 serde(default) 函数保证旧配置兼容）、
   `[logcat_view]`（LogcatViewConfig 子表：time_format 时间显示格式 +
   show_pid/show_tid/show_level/show_tag 列开关，返工新增，serde default 兼容）、

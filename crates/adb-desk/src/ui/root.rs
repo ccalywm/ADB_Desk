@@ -56,6 +56,8 @@ pub struct Root {
     bottom_panel_open: bool,
     /// 底部面板当前选中的标签页索引。
     bottom_panel_tab: usize,
+    /// 底部面板高度（px，顶部拖拽条可调，持久化到配置）。
+    bottom_panel_height: f32,
     /// 后台任务演示状态（验证 UI 不被耗时任务阻塞）。
     demo_state: SharedString,
     /// 持有窗口句柄，用于退出时保存窗口位置。
@@ -122,10 +124,21 @@ impl Root {
             });
         // 传输任务变化 → 刷新底部面板任务页
         let transfer_sub = cx.observe(&transfer_center, |_, _, cx| cx.notify());
+        // 新传输任务创建（上传/下载/导出 APK）→ 自动展开底部面板并跳到「任务进度」Tab。
+        // 用户只要有任务在跑就应该立刻看到进度，不需要自己去找面板（整改③）。
+        let transfer_event_sub = cx.subscribe(
+            &transfer_center,
+            |root, _, event: &crate::services::transfer::TransferEvent, cx| {
+                if matches!(event, crate::services::transfer::TransferEvent::TaskCreated) {
+                    root.reveal_task_panel(cx);
+                }
+            },
+        );
 
         let mut root = Self {
             sidebar_collapsed: config.sidebar_collapsed,
             bottom_panel_open: config.bottom_panel_open,
+            bottom_panel_height: config.bottom_panel_height.clamp(120.0, 600.0),
             config,
             active_module: ModulePage::default(),
             bottom_panel_tab: 0,
@@ -140,7 +153,7 @@ impl Root {
             app_service,
             apps_view: None,
             adb_info: AdbInfo::default(),
-            _subscriptions: vec![observe_sub, event_sub, transfer_sub],
+            _subscriptions: vec![observe_sub, event_sub, transfer_sub, transfer_event_sub],
         };
         root.start_adb_detection(cx);
         root
@@ -443,8 +456,18 @@ impl Root {
             let serial = self.selected_device_serial(cx);
             let app_service = self.app_service.clone();
             let transfers = self.transfer_center.clone();
+            let root = cx.weak_entity();
+            let export_dir = self.config.export_dir.clone();
             let view = cx.new(|cx| {
-                crate::ui::pages::apps::AppsView::new(app_service, transfers, serial, window, cx)
+                crate::ui::pages::apps::AppsView::new(
+                    app_service,
+                    transfers,
+                    root,
+                    serial,
+                    export_dir,
+                    window,
+                    cx,
+                )
             });
             self.apps_view = Some(view);
         }
@@ -459,6 +482,41 @@ impl Root {
     ) {
         self.config.logcat_view = cols;
         self.config.save();
+    }
+
+    /// 设置默认导出目录（设置页 / 导出对话框「设为默认」调用；持久化）。
+    pub fn set_export_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        tracing::info!("默认导出目录已更新：{dir:?}");
+        self.config.export_dir = dir.clone();
+        self.config.save();
+        if let Some(view) = &self.apps_view {
+            view.update(cx, |view, _| view.sync_export_dir(dir));
+        }
+        cx.notify();
+    }
+
+    /// 新传输任务创建时自动展示任务进度：展开底部面板并切到「任务进度」Tab（整改③）。
+    fn reveal_task_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.bottom_panel_open {
+            self.bottom_panel_open = true;
+            self.config.bottom_panel_open = true;
+            self.config.save();
+        }
+        self.bottom_panel_tab = 1; // 「任务进度」
+        cx.notify();
+    }
+
+    /// 拖拽调整底部面板高度（顶部拖拽条 on_drag_move 每帧调用；钳制 120~600px）。
+    /// 仅更新内存字段与 config 内存值，**不逐帧写盘**（避免拖拽期间高频 IO）；
+    /// 由 save_on_close（窗口关闭）统一持久化——与窗口位置同策略（D-009）。
+    pub fn set_bottom_panel_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        let clamped = height.clamp(120.0, 600.0);
+        if (clamped - self.bottom_panel_height).abs() < 0.5 {
+            return;
+        }
+        self.bottom_panel_height = clamped;
+        self.config.bottom_panel_height = clamped;
+        cx.notify();
     }
 
     /// 切换左侧导航栏折叠状态。状态变化即时持久化（点击频率低，无需防抖）。
@@ -537,6 +595,7 @@ impl Render for Root {
                 config_adb_path: self.config.adb_path.clone(),
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
+                export_dir: self.config.export_dir.clone(),
             },
         };
         let theme_mode = self.config.theme_mode;
@@ -596,6 +655,7 @@ impl Render for Root {
             .when(self.bottom_panel_open, |this| {
                 this.child(bottom_panel::render(
                     self.bottom_panel_tab,
+                    self.bottom_panel_height,
                     ctx.root.clone(),
                     self.transfer_center.clone(),
                     cx,

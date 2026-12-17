@@ -382,8 +382,66 @@ SHA-256 双侧对比 UI、10 万条目压测（留待第九阶段）。
     install-multiple 命令链路真机验证 Success（单 base.apk）。
 
 第五阶段未实现项：应用图标显示（需 pull 图标或 pm dump 解析，暂用类型图标）、
-停用/启用（pm disable-user，系统应用管理留待需求明确）、批量卸载、
-APK 文件本地拖入安装（可经文件管理页拖拽后手动选择安装，暂不重复入口）。
+停用/启用（pm disable-user，系统应用管理留待需求明确）、批量卸载。
+（APK 拖入安装已在第一轮返工实现，见下。）
+
+## 第五阶段第一轮返工（2026-12-17，响应用户验收反馈五点）
+
+用户反馈：① 导出不选目录不科学——应在设置页可配默认导出目录，未设置时弹窗
+选择且询问是否设为默认；② 导出文件名不应叫 base.apk，应为 包名.apk；
+③ 只要有传输任务（含导出/上传/下载）应自动展开底部面板并跳到任务进度 Tab；
+④ 底部面板只能展开/收起，应支持鼠标拖拽调整高度；⑤ 从 PC 拖 APK 到应用管理
+面板无反应，应直接安装。
+
+整改内容：
+
+- [x] R1 **默认导出目录**：config 新增 `export_dir`（serde default 兼容）；
+      设置页新增「导出」区块（当前目录显示/更改/清除）；AppsView 导出时——
+      已配置直接导出；未配置先**同步**弹 AlertDialog 询问「选择目录并记住 /
+      仅本次选择」，再弹系统目录选择框，记住则持久化。
+      注：询问对话框必须在同步事件路径打开——实测在异步 update_in 回调里
+      open_alert_dialog 虽然返回 DialogId 但对话框层不重绘（KI-019）。
+- [x] R2 **导出命名 包名.apk**：TransferCenter::download 新增 local_name
+      参数（None=设备端末段名，文件管理行为不变）；导出单 APK 命名
+      `包名.apk`，split 附加 APK 命名 `包名_splitN.<扩展名>`。
+- [x] R3 **任务自动亮面板**：TransferEvent 新增 TaskCreated（upload/download
+      全部入口发出）；Root 订阅后 reveal_task_panel——展开底部面板 + 切到
+      「任务进度」Tab（面板收起状态也自动展开并持久化）。
+- [x] R4 **面板拖拽调高**：底部面板顶部加 5px 拖拽条（cursor_row_resize +
+      on_drag/on_drag_move，KI-015 带 id）；高度=视口高-鼠标y 绝对计算
+      （无漂移），钳制 120~600px；config 新增 bottom_panel_height
+      （拖拽中只写内存，save_on_close 统一落盘，与窗口位置同策略 D-009）。
+- [x] R5 **APK 拖入直接安装**：应用列表区挂 on_drop::<ExternalPaths>
+      （带 .id()，KI-015）；拖入的 .apk 直接走 install_paths（与文件选择框
+      共用同一安装函数：校验扩展名/多选=split/覆盖安装 -r）；非 APK 文件
+      提示跳过。
+
+第一轮返工真机实测（2026-12-17，debug，172.16.14.7:5555 = rk3562/Android 13，
+KI-011 纪律全程零 panic）：
+
+1. **导出命名与目录**：未设默认目录时点导出 → 同步询问对话框弹出 →
+   「选择目录并记住」→ OS 目录框选定 → 日志「默认导出目录已更新」+
+   「导出 APK：com.android.vending（命名 com.android.vending.apk）」→
+   传输任务#1 完成，落地文件 com.android.vending.apk（21280336 字节，
+   与设备端 stat 一致）；config export_dir 持久化确认；再次导出
+   （com.google.android.gms）不再询问、直接落地 gms.apk。
+2. **设置页导出区块**：显示默认目录当前值与说明文案；清除按钮恢复弹窗模式。
+3. **任务自动亮面板**：config bottom_panel_open=false 冷启动 → 点导出 →
+   底部面板自动展开且停在「任务进度」Tab（config 变为 true、任务行
+   "com.android.vending.apk 已完成"可见）。
+4. **面板拖拽调高**：拖拽条从 y660 拖到 y500 → 诊断日志 41 次
+   on_drag_move、高度 180→280 连续变化 → 状态栏像素位移吻合 →
+   WM_CLOSE 后 config bottom_panel_height=280.0 → 重启恢复 280。
+5. **拖入安装**：合成 OLE 拖放把一个真实 APK 拖入列表区 → on_drop 链路
+   触发 → 日志「APK 安装成功」→ 设备端 pm list 确认已安装（测试后已卸载
+   清理）。文件选择框安装路径同函数实测：安装 gkd 成功、设备端确认。
+6. **修复一处返工中引入的崩溃**：Root::set_export_dir 内部会 update AppsView
+   （同步视图状态），曾在 AppsView 的 update_in 闭包内调用造成实体重入
+   panic（"cannot update AppsView while it is already being updated"）；
+   已移到 update_in 之外，实测不再复现（教训与 KI-011 同源：实体更新中
+   禁止再更新同一实体）。
+7. 测试 61/61 通过、debug/release 零警告；测试产物（设备误装应用、本地
+   导出目录、测试配置项）已全部清理还原。
 
 
 ## 已知问题
@@ -391,9 +449,11 @@ APK 文件本地拖入安装（可经文件管理页拖拽后手动选择安装�
 见 KNOWN_ISSUES.md。无阻塞项。
 KI-012（主线程栈溢出）/ KI-013（h_flex 高度塌缩）为第三阶段实测发现并修复的
 重要踩坑，规则已固化到 AGENTS.md 第 4 节第 5/6 条。
+KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返工实测发现，
+对话框一律在同步事件回调中打开。
 
 ## 下一步（唯一）
 
-**第五阶段已开发完成并真机实测通过（2026-12-16），等待用户验收。**
+**第五阶段开发完成、经一轮返工并真机实测通过（2026-12-17），等待用户验收。**
 验收通过后进入第六阶段：设备信息和 ADB 终端（详见 DEVELOPMENT_PLAN.md 第六阶段）。
 未经用户确认不得跨阶段实现。

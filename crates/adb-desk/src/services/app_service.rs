@@ -396,17 +396,6 @@ fn explain_install_failure(name: &str, raw: &str) -> String {
     format!("安装 {name} 失败")
 }
 
-/// 导出 APK 的目标目录（下载目录，与文件管理器本地默认一致）。
-pub fn default_export_dir() -> PathBuf {
-    directories::UserDirs::new()
-        .and_then(|dirs| {
-            dirs.download_dir()
-                .or_else(|| dirs.document_dir())
-                .map(|p| p.to_path_buf())
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 /// 校验本地路径是 APK 文件（安装入口防御）。
 pub fn is_apk_file(path: &Path) -> bool {
     path.is_file()

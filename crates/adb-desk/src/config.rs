@@ -70,6 +70,11 @@ impl Default for LogcatViewConfig {
     }
 }
 
+/// 底部面板默认高度（px）。
+fn default_bottom_panel_height() -> f32 {
+    220.0
+}
+
 /// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,10 +88,15 @@ pub struct AppConfig {
     pub sidebar_collapsed: bool,
     /// 底部面板是否展开
     pub bottom_panel_open: bool,
+    /// 底部面板高度（px，顶部拖拽条可调，范围 120~600）
+    #[serde(default = "default_bottom_panel_height")]
+    pub bottom_panel_height: f32,
     /// 用户手动指定的 adb 可执行文件路径（None = 自动检测）
     pub adb_path: Option<String>,
     /// 全局当前设备序列号（顶栏下拉选择，文件管理/Logcat 等模块共用；None = 自动取第一台在线设备）
     pub selected_device: Option<String>,
+    /// 默认导出目录（导出 APK / 日志等；None = 每次弹窗让用户选择）
+    pub export_dir: Option<String>,
     /// Logcat 有界缓存容量（条数；溢出丢弃最旧并计数，约束 3.2-5）
     #[serde(default = "default_logcat_buffer_capacity")]
     pub logcat_buffer_capacity: usize,
@@ -103,8 +113,10 @@ impl Default for AppConfig {
             window_bounds: None,
             sidebar_collapsed: false,
             bottom_panel_open: false,
+            bottom_panel_height: default_bottom_panel_height(),
             adb_path: None,
             selected_device: None,
+            export_dir: None,
             logcat_buffer_capacity: default_logcat_buffer_capacity(),
             logcat_view: LogcatViewConfig::default(),
             devices: HashMap::new(),

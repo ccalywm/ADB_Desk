@@ -281,3 +281,20 @@
   + `am start -n` 启动，真机稳定；monkey 仅在解析不到组件时兜底。详见 D-020）。
 - **解决方案/后续计划：** 启动能力不依赖 monkey；成败以 resolve-activity 是否
   返回组件、am start 输出是否含 Error 判定，无 LAUNCHER 入口的应用给出中文提示。
+
+## KI-019 异步 update_in 回调中 open_alert_dialog 不重绘（已踩坑）
+
+- **记录日期：** 2026-12-17（第五阶段返工实测发现）
+- **问题描述：** 在 `cx.spawn` 的异步任务里经 `WeakEntity::update_in` 回调调用
+  `window.open_alert_dialog(...)`，函数正常返回 `DialogId(0)` 且日志确认执行，
+  但对话框**不显示**（界面零变化、无 panic）。同一份对话框代码放在按钮
+  `on_click` 同步回调里则正常弹出。
+- **复现条件：** prompt_for_paths 等异步操作完成后，在 update_in 中打开 AlertDialog。
+- **影响范围：** 所有"先异步取数据/选择、再弹确认框"的流程（本轮的导出目录确认）。
+- **当前状态：** 已规避。
+- **解决方案：** 对话框一律在**同步事件回调**（on_click/on_ok/on_cancel）中打开。
+  导出目录流程改为：点导出（同步）→ 先弹 AlertDialog 问"是否记住默认目录"→
+  回调里再异步 prompt_for_paths 选目录 → 异步 do_export。把"要弹框的决策点"
+  前移到同步路径，异步阶段只做无 UI 的数据操作。
+- **教训：** 与 KI-011/012 同源——gpui 的窗口级 UI 副作用（对话框/通知层）
+  对调用时机敏感；异步上下文里改窗口层状态可能不触发对应重绘。

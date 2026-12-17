@@ -1,7 +1,13 @@
 // 底部可折叠面板：终端 / 任务进度 / 操作事件 / 错误信息 四个标签页。
 // 第三阶段：「任务进度」接入 TransferCenter 真实任务列表（进度/取消/重试）；
 // 终端在第六阶段（模块 F）实现；事件/错误流随对应功能接入。
-use gpui::{App, Context, Entity, IntoElement, ParentElement as _, Styled as _, WeakEntity, div, px};
+// 第五阶段整改：顶部拖拽条支持鼠标调整面板高度（gpui on_drag/on_drag_move，
+// 拖拽过程实时改高度，松手后由 Root 持久化）。
+use gpui::{
+    App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    div, px,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -26,15 +32,28 @@ const TAB_PLACEHOLDERS: [&str; 4] = [
     "错误信息将集中展示后台任务的错误输出（随各阶段功能接入）。",
 ];
 
-/// 渲染底部面板。selected 为当前标签页索引。
+/// 面板高度拖拽负载（仅作类型标识；高度用鼠标绝对位置计算，无需记录起点）。
+struct PanelResize;
+
+/// 拖拽预览（on_drag 必需；不可见，仅占位）。
+struct PanelResizePreview;
+impl Render for PanelResizePreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(1.)).h(px(1.))
+    }
+}
+
+/// 渲染底部面板。selected 为当前标签页索引；height 为面板高度（px，拖拽条可调）。
 pub fn render(
     selected: usize,
+    height: f32,
     root: WeakEntity<Root>,
     transfers: Entity<TransferCenter>,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let collapse_root = root.clone();
-    let tab_root = root;
+    let tab_root = root.clone();
+    let resize_root = root;
 
     let active_count = transfers.read(cx).active_count();
     let tab_titles: Vec<String> = TABS
@@ -77,13 +96,37 @@ pub fn render(
             .into_any_element(),
     };
 
+    // 顶部拖拽条：鼠标上下拖动调整面板高度（向上拖变高）。
+    // 面板锚定窗口底部，高度 = 视口高度 - 鼠标 y（绝对计算，幂等无漂移）；
+    // on_drag_move 在拖拽期间持续回调（gpui 语义：含元素外的移动）。
+    // 持久化在 Root::set_bottom_panel_height 内防抖写盘（拖拽中不逐帧 IO）。
+    let resize_bar = div()
+        .id("bottom-panel-resize-bar")
+        .w_full()
+        .h(px(5.))
+        .flex_none()
+        .cursor_row_resize()
+        .on_drag(PanelResize, |_, _, _, cx| cx.new(|_| PanelResizePreview))
+        .on_drag_move({
+            let root = resize_root.clone();
+            move |event: &DragMoveEvent<PanelResize>, window, cx| {
+                let mouse_y = f32::from(event.event.position.y);
+                let viewport_h = f32::from(window.viewport_size().height);
+                let new_height = viewport_h - mouse_y;
+                let _ = root.update(cx, |r, cx| {
+                    r.set_bottom_panel_height(new_height, cx);
+                });
+            }
+        });
+
     v_flex()
         .w_full()
-        .h(px(220.))
+        .h(px(height))
         .flex_shrink_0()
         .border_t_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().background)
+        .child(resize_bar)
         .child(tab_bar)
         .child(div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(body))
 }

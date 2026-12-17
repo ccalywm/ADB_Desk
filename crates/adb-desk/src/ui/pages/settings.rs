@@ -1,6 +1,8 @@
-// 设置页：主题切换、ADB 路径管理（第二阶段）、后台任务演示。
-// 后续阶段将扩展 Logcat 缓存容量等配置项。
-use gpui::{AnyElement, App, IntoElement, ParentElement as _, Styled as _, Window, div, hsla};
+// 设置页：主题切换、ADB 路径管理（第二阶段）、默认导出目录（第五阶段）、后台任务演示。
+use gpui::{
+    AnyElement, App, IntoElement, ParentElement as _, PathPromptOptions, Styled as _, Window, div,
+    hsla,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -60,6 +62,8 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
             border,
             muted_fg,
         ))
+        // 默认导出目录（第五阶段整改：导出 APK / 日志等落地位置）
+        .child(render_export_dir_section(ctx, border, muted_fg))
         // 后台任务演示：验证耗时任务不阻塞 UI（第一阶段任务 1.15）
         .child(section(
             "后台任务演示",
@@ -270,6 +274,105 @@ fn render_adb_section(
                                 });
                             }),
                     ),
+            ),
+    )
+}
+
+/// 默认导出目录区块：显示当前目录、选择新目录、清除。
+/// 导出 APK/日志等未设置目录时每次弹窗询问（可选「设为默认」），
+/// 设置后直接落地到该目录（第五阶段整改①）。
+fn render_export_dir_section(
+    ctx: &PageContext,
+    border: gpui::Hsla,
+    muted_fg: gpui::Hsla,
+) -> impl IntoElement {
+    let current = ctx.snapshot.export_dir.clone();
+    let pick_ctx = ctx.clone();
+    let clear_ctx = ctx.clone();
+
+    let has_dir = current.is_some();
+    let display = current
+        .unwrap_or_else(|| "未设置（导出时将弹窗询问）".to_string());
+
+    let choose_button = Button::new("choose-export-dir")
+        .small()
+        .outline()
+        .icon(IconName::FolderOpen)
+        .label(if has_dir { "更改…" } else { "选择目录…" })
+        .on_click(move |_, _, cx| {
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("选择默认导出目录".into()),
+            });
+            let root = pick_ctx.root.clone();
+            cx.spawn(async move |cx| {
+                let picked = match receiver.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                };
+                // 用户取消：不做任何修改
+                if let Some(dir) = picked.filter(|p| p.is_dir()) {
+                    let _ = root.update(cx, |root, cx| {
+                        root.set_export_dir(Some(dir.to_string_lossy().to_string()), cx);
+                    });
+                }
+            })
+            .detach();
+        });
+
+    section(
+        "导出",
+        border,
+        v_flex()
+            .gap_2()
+            .child(
+                Label::new(
+                    "默认导出目录：导出 APK、Logcat 日志等文件的落地位置。未设置时每次导出会弹窗询问，并可在弹窗中勾选设为默认。",
+                )
+                .text_xs()
+                .text_color(muted_fg),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Icon::new(if has_dir {
+                            IconName::FolderCheck
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .small()
+                        .text_color(if has_dir {
+                            hsla(0.38, 0.72, 0.45, 1.0)
+                        } else {
+                            muted_fg
+                        }),
+                    )
+                    .child(
+                        Label::new(display)
+                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(choose_button)
+                    .when(has_dir, |this| {
+                        this.child(
+                            Button::new("clear-export-dir")
+                                .small()
+                                .ghost()
+                                .label("清除")
+                                .tooltip("清除后每次导出都会弹窗询问目录")
+                                .on_click(move |_, _, cx| {
+                                    let _ = clear_ctx
+                                        .root
+                                        .update(cx, |root, cx| root.set_export_dir(None, cx));
+                                }),
+                        )
+                    }),
             ),
     )
 }

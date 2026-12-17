@@ -299,6 +299,8 @@ impl FileBrowser {
             |this, _, ev: &TransferEvent, _, cx| {
                 match ev {
                     TransferEvent::Changed => cx.notify(),
+                    // 新任务创建：Root 订阅后自动展开底部面板并跳任务 Tab，页面自身无需处理
+                    TransferEvent::TaskCreated => {}
                     TransferEvent::TaskFinished {
                         serial,
                         direction,
@@ -627,7 +629,7 @@ impl FileBrowser {
             let is_dir = matches!(entry.kind, FileKind::Dir);
             let remote = device_path_join(&self.device_path, &entry.name);
             self.transfers.update(cx, |center, cx| {
-                center.download(serial.clone(), remote, local_dir.clone(), is_dir, cx);
+                center.download(serial.clone(), remote, local_dir.clone(), None, is_dir, cx);
             });
             count += 1;
         }
@@ -736,7 +738,7 @@ impl FileBrowser {
         {
             let remote = remote.clone();
             self.transfers.update(cx, |center, cx| {
-                center.download(serial.clone(), remote, local_dir.clone(), is_dir, cx);
+                center.download(serial.clone(), remote, local_dir.clone(), None, is_dir, cx);
             });
             count += 1;
         }

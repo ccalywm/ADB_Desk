@@ -84,6 +84,8 @@ impl TransferTask {
 pub enum TransferEvent {
     /// 列表或进度发生变化
     Changed,
+    /// 新任务已创建（Root 订阅：自动展开底部面板并跳到「任务进度」Tab）
+    TaskCreated,
     /// 某个任务进入终态（完成/失败/取消）。
     /// 文件浏览器据此刷新对应一侧列表：上传成功 → 刷新设备目录，
     /// 下载成功 → 刷新本地目录（不靠定时器猜测，事件驱动）。
@@ -181,6 +183,7 @@ impl TransferCenter {
                         handle: Some(handle.clone()),
                     },
                 );
+                cx.emit(TransferEvent::TaskCreated);
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
                 self.spawn_progress_polling(task_id, cx);
@@ -204,6 +207,7 @@ impl TransferCenter {
                         handle: None,
                     },
                 );
+                cx.emit(TransferEvent::TaskCreated);
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
             }
@@ -213,15 +217,20 @@ impl TransferCenter {
     /// 下载文件或目录：设备 remote_path → 本地 local_dir。
     /// 目录由 adb pull 原生递归传输（实测生成 local_dir/name/）；
     /// is_dir 由调用方传入（UI 已知条目类型），设备端总大小由轮询任务经 du -sk 补查。
+    /// local_name 指定本地落地文件名/目录名（None = 用设备端末段名；
+    /// 应用管理导出 APK 时传"包名.apk"，避免全部叫 base.apk）。
     pub fn download(
         &mut self,
         serial: String,
         remote_path: String,
         local_dir: PathBuf,
+        local_name: Option<String>,
         is_dir: bool,
         cx: &mut Context<Self>,
     ) {
-        let display_name = crate::domain::file::device_path_file_name(&remote_path).to_string();
+        let display_name = local_name.unwrap_or_else(|| {
+            crate::domain::file::device_path_file_name(&remote_path).to_string()
+        });
         let local = local_dir.join(&display_name);
         let task_id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
 
@@ -244,6 +253,7 @@ impl TransferCenter {
                         handle: Some(handle.clone()),
                     },
                 );
+                cx.emit(TransferEvent::TaskCreated);
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
                 self.spawn_progress_polling(task_id, cx);
@@ -266,6 +276,7 @@ impl TransferCenter {
                         handle: None,
                     },
                 );
+                cx.emit(TransferEvent::TaskCreated);
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
             }
@@ -311,7 +322,11 @@ impl TransferCenter {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("."));
-                self.download(serial, remote, dir, is_dir, cx);
+                // 保留原任务的本地名（可能是"包名.apk"这类自定义名）
+                let name = local
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string());
+                self.download(serial, remote, dir, name, is_dir, cx);
             }
         }
         // 移除旧的失败记录（新任务已插入队首）
