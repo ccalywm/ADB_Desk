@@ -20,9 +20,10 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, ExternalPaths, Hsla, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, list, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, Hsla,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,7 +31,6 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -38,7 +38,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::domain::apk::{AppDetail, PackageInfo, PackageScope};
+use crate::domain::apk::{humanize_apk_path, AppDetail, PackageInfo, PackageScope};
 use crate::services::app_service::{is_apk_file, ApkManagerService};
 use crate::services::transfer::TransferCenter;
 use crate::ui::root::Root;
@@ -77,7 +77,7 @@ pub struct AppsView {
     detail_loading: bool,
     detail_error: Option<SharedString>,
 
-    /// 默认导出目录（来自配置；None = 导出时弹窗询问）
+    /// 默认导出目录（来自配置；None = 导出时打开自绘目录选择器）
     export_dir: Option<String>,
 
     /// 进行中的操作描述（状态栏显示，如"正在安装…"）
@@ -170,10 +170,15 @@ impl AppsView {
             let mut packages = match service.list_packages(&serial, scope).await {
                 Ok(list) => list,
                 Err(err) => {
-                    let _ = this.update(cx, |view, cx| {
+                    let _ = this.update_in(cx, |view, window, cx| {
                         view.loading = false;
                         view.packages.clear();
                         view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("加载应用列表失败：{err}"),
+                        );
                         view.sync_list_count(cx);
                     });
                     return;
@@ -291,15 +296,27 @@ impl AppsView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = service.launch(&serial, &package).await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.busy_text = None;
                 match result {
                     Ok(()) => {
                         tracing::info!("已启动应用：{package}");
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("已启动应用：{package}"),
+                        );
                         view.refresh_pid(cx);
-                        return;
                     }
-                    Err(err) => view.error = Some(err.to_string().into()),
+                    Err(err) => {
+                        // 失败原因（含 ADB 原始输出全文）同时进状态栏与右上角通知（整改 #4）
+                        view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("启动 {package} 失败：{err}"),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -318,15 +335,26 @@ impl AppsView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = service.force_stop(&serial, &package).await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.busy_text = None;
                 match result {
                     Ok(()) => {
                         tracing::info!("已强制停止：{package}");
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("已强制停止：{package}"),
+                        );
                         view.refresh_pid(cx);
-                        return;
                     }
-                    Err(err) => view.error = Some(err.to_string().into()),
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("停止 {package} 失败：{err}"),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -351,12 +379,20 @@ impl AppsView {
                 match result {
                     Ok(()) => {
                         tracing::info!("已清除应用数据：{package}");
-                        window.push_notification(
-                            Notification::success(format!("已清除 {package} 的数据")),
+                        crate::services::operation_log::notify_success(
+                            window,
                             cx,
+                            format!("已清除 {package} 的数据"),
                         );
                     }
-                    Err(err) => view.error = Some(err.to_string().into()),
+                    Err(err) => {
+                        view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("清除 {package} 数据失败：{err}"),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -380,9 +416,10 @@ impl AppsView {
                 match result {
                     Ok(()) => {
                         tracing::info!("已卸载应用：{package}");
-                        window.push_notification(
-                            Notification::success(format!("已卸载 {package}")),
+                        crate::services::operation_log::notify_success(
+                            window,
                             cx,
+                            format!("已卸载 {package}"),
                         );
                         view.selected = None;
                         view.detail = None;
@@ -390,6 +427,11 @@ impl AppsView {
                     }
                     Err(err) => {
                         view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("卸载 {package} 失败：{err}"),
+                        );
                         cx.notify();
                     }
                 }
@@ -418,11 +460,10 @@ impl AppsView {
 
     /// 导出选中应用的 APK（split 应用逐个入传输队列，进度见底部任务面板）。
     ///
-    /// 目标目录（整改①）：已配置默认导出目录则直接使用；否则**先同步弹
-    /// AlertDialog 询问是否记住为默认**（对话框必须在同步事件路径打开才可靠
-    /// 显示——异步 update_in 回调里 open_alert_dialog 的 dialog layer 不重绘），
-    /// 用户选定后再异步弹系统目录选择框。
-    /// 落地文件名（整改②）：`包名.apk`（split 的附加 APK 为 `包名_splitN.apk`），
+    /// 目标目录（整改 #1/#6/#8）：已配置默认导出目录则直接导出；否则经 Root
+    /// 打开**自绘目录选择器**（不用系统对话框、不用两步询问）——浏览/快捷位置/
+    /// 勾选「记住为默认」/确认一步完成。
+    /// 落地文件名（整改 #2）：`包名.apk`（split 的附加 APK 为 `包名_splitN.apk`），
     /// 不再沿用设备端的 base.apk/split_config.*.apk 名称。
     fn export_apk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((serial, package)) = self.target() else {
@@ -431,97 +472,59 @@ impl AppsView {
         };
         match self.export_dir.clone() {
             // 已配置默认导出目录：直接导出
-            Some(dir) => self.do_export(serial, package, PathBuf::from(dir), window, cx),
-            // 未配置：先问是否记住为默认（同步对话框），再选目录
-            None => self.ask_remember_export_dir(serial, package, window, cx),
+            Some(dir) => self.do_export(serial, package, PathBuf::from(dir), cx),
+            // 未配置：打开 Root 级共享的自绘目录选择器
+            None => self.open_export_dir_picker(serial, package, cx),
         }
     }
 
-    /// 未配置默认目录时，同步弹对话框询问是否记住（在可靠的同步事件路径打开）。
-    /// 「选择目录并记住」→ remember=true；「仅本次」→ remember=false；两者都继续选目录。
-    fn ask_remember_export_dir(
+    /// 经 Root 打开自绘目录选择器（确认后回调里执行导出，取消零副作用）。
+    fn open_export_dir_picker(
         &mut self,
         serial: String,
         package: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let this = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
-            // build 闭包可能重复执行，回调所需值在闭包体内克隆（KI-011 同源约束）
-            let this_ok = this.clone();
-            let this_cancel = this.clone();
-            let (serial_ok, serial_cancel) = (serial.clone(), serial.clone());
-            let (pkg_ok, pkg_cancel) = (package.clone(), package.clone());
-            alert
-                .title("导出目录尚未设置")
-                .width(px(520.))
-                .description("选择本次 APK 导出目录。可记住为默认目录，之后导出不再询问（可在设置页更改或清除）。")
-                .show_cancel(true)
-                .ok_text("选择目录并记住")
-                .cancel_text("仅本次选择")
-                .on_ok(move |_, window, cx| {
-                    let _ = this_ok.update(cx, |view, cx| {
-                        view.pick_export_dir(serial_ok.clone(), pkg_ok.clone(), true, window, cx)
-                    });
-                    true
-                })
-                .on_cancel(move |_, window, cx| {
-                    let _ = this_cancel.update(cx, |view, cx| {
-                        view.pick_export_dir(
-                            serial_cancel.clone(),
-                            pkg_cancel.clone(),
-                            false,
-                            window,
-                            cx,
-                        )
-                    });
-                    true
-                })
-        });
-    }
-
-    /// 弹系统目录选择框；选定后导出，remember=true 时持久化为默认目录。
-    fn pick_export_dir(
-        &mut self,
-        serial: String,
-        package: String,
-        remember: bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择 APK 导出目录".into()),
-        });
         let root = self.root.clone();
-        cx.spawn(async move |this, cx| {
-            let picked = match receiver.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                _ => None, // 用户取消或对话框失败：零副作用
-            };
-            let Some(dir) = picked.filter(|p| p.is_dir()) else {
-                return;
-            };
-            if remember {
-                // 持久化为默认目录。必须在 update_in(view) 之外调用：
-                // Root::set_export_dir 内部会 update AppsView（同步视图状态），
-                // 嵌套在 view 更新中会触发实体重入借用 panic（KI-011 同源）。
-                let dir_text = dir.to_string_lossy().to_string();
-                let _ = root.update(cx, |root, cx| {
-                    root.set_export_dir(Some(dir_text), cx);
-                });
-            }
-            let _ = this.update_in(cx, |view, window, cx| {
-                if remember {
-                    view.export_dir = Some(dir.to_string_lossy().to_string());
-                }
-                view.do_export(serial, package, dir, window, cx);
-            });
-        })
-        .detach();
+        let this = cx.weak_entity();
+        let root_for_cb = self.root.clone();
+        let _ = root.update(cx, |root, cx| {
+            root.open_dir_picker(
+                "选择 APK 导出目录".into(),
+                Box::new(move |result, window, cx| {
+                    // 取消：零副作用
+                    let Some((dir, remember)) = result else {
+                        return;
+                    };
+                    if remember {
+                        // 持久化默认目录（Root::set_export_dir 内部会同步
+                        // apps_view.export_dir；与下方 update_in 顺序执行不嵌套，
+                        // 规避实体重入，KI-011 同源教训）
+                        let dir_text = dir.to_string_lossy().to_string();
+                        let _ = root_for_cb.update(cx, |root, cx| {
+                            root.set_export_dir(Some(dir_text), cx);
+                        });
+                    }
+                    // 注意：回调里不得用 this.update_in——AppsView 此时不是
+                    // "当前渲染窗口实体"，with_window 解析失败（KI-019 同源）。
+                    // 通知用回调自带的 window；do_export 本身不需要 window。
+                    crate::services::operation_log::notify_info(
+                        window,
+                        cx,
+                        format!(
+                            "导出 {package} 的 APK 到：{}{}",
+                            dir.display(),
+                            if remember { "（已记住为默认目录）" } else { "" }
+                        ),
+                    );
+                    let _ = this.update(cx, |view, cx| {
+                        view.do_export(serial.clone(), package.clone(), dir.clone(), cx);
+                    });
+                }),
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     /// 执行导出：查询 APK 路径 → 重命名为 包名.apk → TransferCenter 入队。
@@ -530,7 +533,6 @@ impl AppsView {
         serial: String,
         package: String,
         target_dir: PathBuf,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let service = self.service.clone();
@@ -547,12 +549,22 @@ impl AppsView {
                     Ok(paths) => paths,
                     Err(err) => {
                         view.error = Some(err.to_string().into());
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("查询 {package} 的 APK 路径失败：{err}"),
+                        );
                         cx.notify();
                         return;
                     }
                 };
                 if let Err(err) = std::fs::create_dir_all(&target_dir) {
                     view.error = Some(format!("创建导出目录失败：{err}").into());
+                    crate::services::operation_log::notify_error(
+                        window,
+                        cx,
+                        format!("创建导出目录失败：{}（目录：{}）", err, target_dir.display()),
+                    );
                     cx.notify();
                     return;
                 }
@@ -584,12 +596,7 @@ impl AppsView {
                     "导出 APK：{package}（{count} 个文件 → {}，命名 {pkg_for_name}.apk）",
                     target_dir.display()
                 );
-                window.push_notification(
-                    Notification::info(format!(
-                        "已加入 {count} 个导出任务（{pkg_for_name}.apk），进度见底部「任务进度」"
-                    )),
-                    cx,
-                );
+                crate::services::operation_log::notify_info(window, cx, format!( "已加入 {count} 个导出任务（{pkg_for_name}.apk），进度见底部「任务进度」" ));
                 cx.notify();
             });
         })
@@ -663,14 +670,18 @@ impl AppsView {
                 view.busy_text = None;
                 match result {
                     Ok(()) => {
-                        window.push_notification(
-                            Notification::success(format!("安装成功：{label}")),
-                            cx,
-                        );
+                        crate::services::operation_log::notify_success(window, cx, format!("安装成功：{label}"));
                         view.reload(cx);
                     }
                     Err(err) => {
                         view.error = Some(err.to_string().into());
+                        // 安装失败完整原文进右上角通知（整改 #4：
+                        // INSTALL_FAILED_* 错误码不再只显示在状态栏被截断）
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("安装失败：{err}"),
+                        );
                         cx.notify();
                     }
                 }
@@ -769,7 +780,7 @@ impl AppsView {
     }
 
     fn notify_warn(&mut self, window: &mut Window, message: &str, cx: &mut Context<Self>) {
-        window.push_notification(Notification::warning(message), cx);
+        crate::services::operation_log::notify_warn(window, cx, message);
         cx.notify();
     }
 }
@@ -1084,6 +1095,7 @@ impl Render for AppsView {
             });
 
         // ---------- 主体 ----------
+        // 目录选择器浮层由 Root 层渲染（共享 DirPickerView，整改 #6/#8）
         v_flex()
             .size_full()
             .bg(theme_bg)
@@ -1104,6 +1116,7 @@ impl Render for AppsView {
 }
 
 impl AppsView {
+
     /// 右侧详情面板（无选中时显示提示；选中时懒加载 dumpsys 结果）。
     fn render_detail(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme_bg = cx.theme().background;
@@ -1378,9 +1391,15 @@ impl AppsView {
                 "最后更新",
                 detail.last_update_time.clone().unwrap_or_else(|| "—".into()),
             ),
+            // 安装路径显示缩短 base64 随机段（整改 #5：~~xxxx==… 太长像乱码）；
+            // 复制按钮复制的是原始完整路径（不修改原始数据，约束 3.3-4）
             (
                 "安装路径",
-                detail.code_path.clone().unwrap_or_else(|| "—".into()),
+                detail
+                    .code_path
+                    .as_deref()
+                    .map(humanize_apk_path)
+                    .unwrap_or_else(|| "—".into()),
             ),
             (
                 "数据目录",
@@ -1388,38 +1407,86 @@ impl AppsView {
             ),
         ];
 
+        // 每行可复制的原始值（gpui Label 不支持文本选中，用复制按钮替代——整改 #5）
+        let raw_values: Vec<String> = vec![
+            match (detail.version_name.as_deref(), detail.version_code) {
+                (Some(name), Some(code)) => format!("{name} (code {code})"),
+                (Some(name), None) => name.to_string(),
+                (None, Some(code)) => code.to_string(),
+                (None, None) => String::new(),
+            },
+            detail.uid.map(|u| u.to_string()).unwrap_or_default(),
+            running_pid.map(|p| p.to_string()).unwrap_or_default(),
+            match (detail.min_sdk, detail.target_sdk) {
+                (Some(min), Some(target)) => format!("{min}/{target}"),
+                _ => String::new(),
+            },
+            detail.abi.clone().unwrap_or_default(),
+            detail.first_install_time.clone().unwrap_or_default(),
+            detail.last_update_time.clone().unwrap_or_default(),
+            detail.code_path.clone().unwrap_or_default(), // 原始完整路径
+            detail.data_dir.clone().unwrap_or_default(),
+        ];
+
+        let weak_copy = cx.weak_entity();
         let info_table = v_flex()
             .w_full()
             .gap_0p5()
-            .children(rows.into_iter().map(|(label, value)| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        Label::new(label)
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .w(px(64.))
-                            .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Label::new(value)
-                                    .text_xs()
-                                    .font_family(mono_font.clone())
-                                    .w_full(),
-                            ),
-                    )
-            }));
+            .children(rows.into_iter().zip(raw_values).enumerate().map(
+                |(ix, ((label, value), raw))| {
+                    let weak = weak_copy.clone();
+                    let copy_value = raw.clone();
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_start()
+                        .child(
+                            Label::new(label)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .w(px(64.))
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Label::new(value)
+                                        .text_xs()
+                                        .font_family(mono_font.clone())
+                                        .w_full(),
+                                ),
+                        )
+                        .when(!copy_value.is_empty(), |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("copy-field-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("复制原始值")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak.update(cx, |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_value.clone(),
+                                            ));
+                                            crate::services::operation_log::notify_info(
+                                                window,
+                                                cx,
+                                                "已复制到剪贴板",
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                },
+            ));
 
-        // APK 路径列表（split 应用多条）
+        // APK 路径列表（split 应用多条）。显示用缩短后的路径，复制按钮给原始路径。
         let apk_section = if detail.apk_paths.is_empty() {
             None
         } else {
+            let weak_apk = cx.weak_entity();
             Some(
                 v_flex()
                     .w_full()
@@ -1430,19 +1497,43 @@ impl AppsView {
                             .text_color(muted_fg)
                             .font_semibold(),
                     )
-                    .children(detail.apk_paths.iter().map(|path| {
-                        div()
+                    .children(detail.apk_paths.iter().enumerate().map(|(ix, path)| {
+                        let weak = weak_apk.clone();
+                        let raw = path.clone();
+                        h_flex()
                             .w_full()
                             .px_1()
                             .py_0p5()
+                            .gap_1()
+                            .items_center()
                             .rounded_sm()
                             .bg(muted_bg)
                             .child(
-                                Label::new(path.clone())
+                                Label::new(humanize_apk_path(path))
                                     .text_xs()
                                     .font_family(mono_font.clone())
                                     .truncate()
-                                    .w_full(),
+                                    .flex_1()
+                                    .min_w_0(),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("copy-apk-path-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("复制设备端原始路径")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak.update(cx, |_, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                raw.clone(),
+                                            ));
+                                            crate::services::operation_log::notify_info(
+                                                window,
+                                                cx,
+                                                format!("已复制 APK 路径：{raw}"),
+                                            );
+                                        });
+                                    }),
                             )
                     })),
             )
@@ -1483,18 +1574,69 @@ impl AppsView {
             })
             .collect::<Vec<_>>();
 
+        // 「复制全部权限」：把 权限名=granted/未授予 列表复制到剪贴板
+        // （gpui Label 不支持文本选中，统一用复制按钮，整改 #5）
+        let weak_perm = cx.weak_entity();
+        let perm_dump: String = detail
+            .requested_permissions
+            .iter()
+            .map(|name| {
+                format!(
+                    "{} = {}",
+                    name,
+                    match granted_map.get(name.as_str()).copied() {
+                        Some(true) => "granted",
+                        Some(false) => "denied",
+                        None => "unknown",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let has_perms = !detail.requested_permissions.is_empty();
+
         let permission_section = v_flex()
             .w_full()
             .gap_0p5()
             .child(
-                Label::new(format!(
-                    "请求权限（{} 项，已授予 {} 项）",
-                    detail.requested_permissions.len(),
-                    granted_count
-                ))
-                .text_xs()
-                .text_color(muted_fg)
-                .font_semibold(),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Label::new(format!(
+                            "请求权限（{} 项，已授予 {} 项）",
+                            detail.requested_permissions.len(),
+                            granted_count
+                        ))
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .font_semibold()
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .when(has_perms, |this| {
+                        this.child(
+                            Button::new("copy-all-permissions")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label("复制全部")
+                                .tooltip("复制权限名与授予状态列表")
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_perm.update(cx, |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            perm_dump.clone(),
+                                        ));
+                                        crate::services::operation_log::notify_info(
+                                            window,
+                                            cx,
+                                            "已复制全部权限列表",
+                                        );
+                                    });
+                                }),
+                        )
+                    }),
             )
             .when(permission_rows.is_empty(), |this| {
                 this.child(Label::new("无请求权限").text_xs().text_color(muted_fg))

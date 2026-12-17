@@ -31,10 +31,9 @@ use gpui_kit::component::list::{
     ListDelegate, ListItem, ListState as PopupListState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -463,21 +462,21 @@ impl LogcatView {
     /// 复制选中单条日志（threadtime 原格式）。
     fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.selected else {
-            window.push_notification(Notification::warning("请先点击选中一条日志"), cx);
+            crate::services::operation_log::notify_warn(window, cx, "请先点击选中一条日志");
             return;
         };
         let Some(entry) = self.rows.get(ix) else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(entry.to_threadtime()));
-        window.push_notification(Notification::info("已复制该条日志"), cx);
+        crate::services::operation_log::notify_info(window, cx, "已复制该条日志");
     }
 
     /// 复制选中条目所在的完整堆栈块（FATAL EXCEPTION / Caused by / 连续同
     /// PID+Tag 条目，见 domain::log::stack_block_range）。
     fn copy_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.selected else {
-            window.push_notification(Notification::warning("请先点击选中崩溃或错误日志"), cx);
+            crate::services::operation_log::notify_warn(window, cx, "请先点击选中崩溃或错误日志");
             return;
         };
         let (start, end) = stack_block_range(self.rows.iter().map(|e| e.as_ref()), ix);
@@ -487,10 +486,7 @@ impl LogcatView {
             .collect::<Vec<_>>()
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        window.push_notification(
-            Notification::info(format!("已复制完整堆栈（{} 行）", end - start)),
-            cx,
-        );
+        crate::services::operation_log::notify_info(window, cx, format!("已复制完整堆栈（{} 行）", end - start));
     }
 
     // ---- 列显示设置（第四阶段返工：时间格式自定义 + PID/TID/级别/Tag 列开关） ----
@@ -537,7 +533,7 @@ impl LogcatView {
             (count, entries)
         };
         if count == 0 {
-            window.push_notification(Notification::warning("当前没有可导出的日志"), cx);
+            crate::services::operation_log::notify_warn(window, cx, "当前没有可导出的日志");
             return;
         }
 

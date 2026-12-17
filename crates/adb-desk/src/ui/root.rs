@@ -8,8 +8,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
     Render, SharedString, Subscription, Styled as _, Window, div,
 };
-use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig};
@@ -19,6 +18,7 @@ use crate::services::app_service::ApkManagerService;
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::file_service::FileManagerService;
 use crate::services::logcat_service::LogcatService;
+use crate::services::operation_log::{OperationLog, OperationLogGlobal};
 use crate::services::transfer::TransferCenter;
 use crate::ui::pages::{self, ModulePage, PageContext, RootSnapshot};
 use crate::ui::{bottom_panel, sidebar, theme, title_bar};
@@ -78,6 +78,11 @@ pub struct Root {
     app_service: ApkManagerService,
     /// 应用管理页面实体（首次进入应用管理页时在 set_module 中懒创建）。
     apps_view: Option<Entity<crate::ui::pages::apps::AppsView>>,
+    /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
+    operation_log: Entity<OperationLog>,
+    /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
+    /// 应用管理导出与设置页共用，经 open_dir_picker 以回调方式接入。
+    dir_picker: Option<Entity<crate::ui::dir_picker::DirPickerView>>,
     /// ADB 检测结果快照（UI 展示用）。
     adb_info: AdbInfo,
     /// 事件订阅（持有防止提前释放，字段本身不读取）。
@@ -99,6 +104,14 @@ impl Root {
             cx.new(|_| LogcatService::new(adb.clone(), logcat_capacity));
         // APK 管理服务（阶段五，无状态 Clone，共享 adb 路径）。
         let app_service = ApkManagerService::new(adb);
+        // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
+        // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
+        let operation_log = cx.new(|_| OperationLog::new());
+        cx.set_global(OperationLogGlobal {
+            entity: operation_log.clone(),
+        });
+        // 日志变化 → 刷新底部面板「操作事件」Tab
+        let oplog_sub = cx.observe(&operation_log, |_, _, cx| cx.notify());
 
         // 设备服务 notify → 刷新界面（数据到达驱动，无轮询）。
         // observe 回调处于事件上下文（非渲染期），可安全 update 子实体：
@@ -152,11 +165,36 @@ impl Root {
             logcat_view: None,
             app_service,
             apps_view: None,
+            operation_log,
+            dir_picker: None,
             adb_info: AdbInfo::default(),
-            _subscriptions: vec![observe_sub, event_sub, transfer_sub, transfer_event_sub],
+            _subscriptions: vec![observe_sub, event_sub, transfer_sub, transfer_event_sub, oplog_sub],
         };
         root.start_adb_detection(cx);
         root
+    }
+
+    /// 打开自绘目录选择器浮层（整改 #6/#8：不用系统对话框）。
+    /// on_done 回调收到 Some((目录, 是否记住), window) 或 None（取消）。
+    /// 应用管理导出与设置页共用本入口。
+    pub fn open_dir_picker(
+        &mut self,
+        title: SharedString,
+        on_done: crate::ui::dir_picker::DirPickerCallback,
+        cx: &mut Context<Self>,
+    ) {
+        let root = cx.weak_entity();
+        let picker = cx.new(|_| {
+            crate::ui::dir_picker::DirPickerView::new(root, None, true, title, on_done)
+        });
+        self.dir_picker = Some(picker);
+        cx.notify();
+    }
+
+    /// 关闭目录选择器浮层（DirPickerView 确认/取消后回调）。
+    pub fn close_dir_picker(&mut self, cx: &mut Context<Self>) {
+        self.dir_picker = None;
+        cx.notify();
     }
 
     /// 文件服务（供页面构建使用）。
@@ -555,7 +593,7 @@ impl Root {
             ThemeModeChoice::Dark => "深色",
             ThemeModeChoice::System => "跟随系统",
         };
-        window.push_notification(Notification::info(format!("主题已切换为：{name}")), cx);
+        crate::services::operation_log::notify_info(window, cx, format!("主题已切换为：{name}"));
         cx.notify();
     }
 
@@ -574,9 +612,10 @@ impl Root {
         })
         .detach();
 
-        window.push_notification(
-            Notification::info("已启动 3 秒后台任务，期间界面可正常操作"),
+        crate::services::operation_log::notify_info(
+            window,
             cx,
+            "已启动 3 秒后台任务，期间界面可正常操作",
         );
     }
 }
@@ -658,12 +697,21 @@ impl Render for Root {
                     self.bottom_panel_height,
                     ctx.root.clone(),
                     self.transfer_center.clone(),
+                    self.operation_log.clone(),
                     cx,
                 ))
             });
 
+        // 自绘目录选择器浮层（整改 #6/#8）：打开时覆盖整个窗口（模态）。
+        // Entity 渲染天然规避 KI-011（不在 Root 渲染中 read_with 自身）。
+        let picker_overlay = self
+            .dir_picker
+            .as_ref()
+            .map(|picker| picker.clone().into_any_element());
+
         v_flex()
             .size_full()
+            .relative()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
@@ -675,5 +723,6 @@ impl Render for Root {
                     .child(nav)
                     .child(main_area),
             )
+            .when_some(picker_overlay, |this, overlay| this.child(overlay))
     }
 }

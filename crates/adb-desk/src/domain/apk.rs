@@ -346,6 +346,64 @@ pub fn parse_dumpsys_package(dumpsys_text: &str, apk_paths: Vec<String>) -> AppD
     }
 }
 
+/// 缩短 Android 应用路径中的 base64 随机段以便阅读（整改 #5）。
+///
+/// Android 11+ 的安装路径形如
+/// `/data/app/~~XRJQeeV6oRXk07LXVeby2w==/com.x-cXpB2zG35fTcLh_O1DXaNg==`，
+/// 其中 `~~…==` 与 `包名-…==` 的随机段对用户无信息量且很长。
+/// 本函数把超过 12 字符的 base64 风格随机段缩为「前4…后4」，
+/// 只用于**显示**；复制/导出仍用原始值（不修改原始数据，约束 3.3-4）。
+pub fn humanize_apk_path(path: &str) -> String {
+    path.split('/')
+        .map(shorten_base64_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 段内缩短：识别 base64 随机串并缩为「前4…后4」。
+///
+/// Android 11+ 路径段的两种随机串形态（真机采样）：
+/// 1. `~~XRJQeeV6oRXk07LXVeby2w==`（`~~` 前缀 + 随机串，目录段）；
+/// 2. `com.itc.visitationsystem-cXpB2zG35fTcLh_O1DXaNg==`（包名-随机串，APK 目录段）。
+///
+/// 注意 base64 用 URL-safe 字符集（`A-Za-z0-9_-`），随机串**内部**可能含
+/// `-`/`_`，不能用 rfind('-') 定位分隔符。改用结构性特征：
+/// - 随机串以 `=` padding 结尾；包名段含 `.`，随机串不含 `.`；
+/// - 形态 1 用 `~~` 前缀识别；形态 2 从最后一个 `.` 之后找第一个 `-`
+///   作为包名与随机串的分隔（包名各段不含 `-`，安全）。
+fn shorten_base64_segment(segment: &str) -> String {
+    // 仅处理以 base64 padding '=' 结尾的段（随机串特征）
+    if !segment.ends_with('=') {
+        return segment.to_string();
+    }
+    // 形态 1：~~<随机串>==
+    if let Some(rest) = segment.strip_prefix("~~") {
+        return format!("~~{}", shorten_random(rest));
+    }
+    // 形态 2：<包名>-<随机串>==（包名含 '.'）
+    if let Some(last_dot) = segment.rfind('.') {
+        if let Some(sep_off) = segment[last_dot..].find('-') {
+            let sep_idx = last_dot + sep_off;
+            let (pkg_part, dash_and_random) = segment.split_at(sep_idx);
+            let random = &dash_and_random[1..]; // 去掉分隔 '-'
+            return format!("{pkg_part}-{}", shorten_random(random));
+        }
+    }
+    // 兜底：整段当随机串处理
+    shorten_random(segment)
+}
+
+/// 把 base64 随机串缩为「前4…后4」（长度 <= 12 时原样返回，避免过度截断）。
+fn shorten_random(random: &str) -> String {
+    let chars: Vec<char> = random.chars().collect();
+    if chars.len() <= 12 {
+        return random.to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +569,40 @@ Packages:
         let detail = parse_dumpsys_package(text, vec![]);
         assert_eq!(detail.abi, None);
         assert_eq!(detail.version_name.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn 安装路径随机段缩短() {
+        // Android 11+ 真实形态（真机采样）
+        let path = "/data/app/~~XRJQeeV6oRXk07LXVeby2w==/com.itc.visitationsystem-cXpB2zG35fTcLh_O1DXaNg==";
+        let short = humanize_apk_path(path);
+        // 随机段被缩短，但保留包名与目录结构
+        assert!(short.contains("/data/app/"));
+        assert!(short.contains("com.itc.visitationsystem"));
+        assert!(short.contains('…'));
+        assert!(short.len() < path.len());
+        // 随机串内部含 '-'（URL-safe base64 字符集）也要正确缩短——
+        // 这是第一版 rfind('-') 实现的 bug 回归用例（真机形态 CQ02zgeIMOT3sGhk9R9-CW==）
+        let inner_dash = "/data/app/~~CQ02zgeIMOT3sGhk9R9-CW==/com.itc.visitationsystem-uf22Tu7ayN4vPgCyJCcaCA==";
+        let short2 = humanize_apk_path(inner_dash);
+        assert_eq!(
+            short2,
+            "/data/app/~~CQ02…CW==/com.itc.visitationsystem-uf22…CA=="
+        );
+        // 短随机段（<=12 字符）不缩短
+        assert_eq!(
+            humanize_apk_path("/system/app/Basic/Basic.apk"),
+            "/system/app/Basic/Basic.apk"
+        );
+        // 无随机段路径原样返回
+        assert_eq!(
+            humanize_apk_path("/odm/bundled/GoogleShop/GoogleShop.apk"),
+            "/odm/bundled/GoogleShop/GoogleShop.apk"
+        );
+        // 精确验证形态 1：~~ 前缀随机串（前4…后4）
+        assert_eq!(
+            humanize_apk_path("/data/app/~~XRJQeeV6oRXk07LXVeby2w==/x"),
+            "/data/app/~~XRJQ…2w==/x"
+        );
     }
 }

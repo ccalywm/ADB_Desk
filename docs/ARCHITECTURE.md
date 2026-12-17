@@ -65,14 +65,16 @@ ADB_Desk/
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
-            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/安装（install[-multiple] -r）
+            │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/安装（install[-multiple] -r -t）
+            │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，有界500条）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView 懒创建
+                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView 懒创建 + DirPickerView/OperationLog 长驻
                 ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
-                ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度 Tab 接 TransferCenter；终端/事件/错误占位）
+                ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
+                ├── dir_picker.rs    # 自绘目录选择器浮层（Root 长驻持有，应用管理导出/设置页共用，整改 #6/#8）
                 ├── theme.rs         # ThemeModeChoice → Theme::change 封装
                 └── pages/           # 各模块页面
                     ├── mod.rs           # ModulePage 枚举 + PageContext/RootSnapshot + render 分发
@@ -240,12 +242,23 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   rk3562/Android 13 上不注入事件也不报错（详见 D-020）。
 - 外部英文错误码（INSTALL_FAILED_*/DELETE_FAILED_*）映射中文解释，原文保留
   （约束 3.3-5）；安装本地路径经 argv 直传 adb，不经 shell。
-- 导出 APK（第五阶段整改）：目标目录取 config export_dir，未设置时**同步**
-  AlertDialog 先问「记住为默认/仅本次」再弹系统目录选择框（KI-019：对话框
-  必须在同步事件路径打开）；落地名 `包名.apk`（split 附加 APK 为
-  `包名_splitN.<ext>`），经 TransferCenter.download(local_name) 传输。
+- 导出 APK（第五阶段整改）：目标目录取 config export_dir，未设置时打开
+  **自绘目录选择器**（DirPickerView，Root 长驻 + 全屏模态浮层；不用系统
+  对话框——OS 对话框无法嵌入「记住为默认」选项，两步询问流程割裂体验差）；
+  单步完成浏览/快捷位置/记住勾选/确认，回调 (目录, remember)。
+  落地名 `包名.apk`（split 附加 APK 为 `包名_splitN.<ext>`），
+  经 TransferCenter.download(local_name) 传输。
 - 拖入安装（第五阶段整改）：应用列表区 on_drop::<ExternalPaths>（带 .id()，
   KI-015），过滤 .apk 后与文件选择框共用 install_paths 安装函数。
+- 安装参数：`install -r -t` / `install-multiple -r -t`——`-t` 必需：
+  从设备导出的 debug 应用带 TEST_ONLY 标志，不加 -t 重装必失败
+  （INSTALL_FAILED_TEST_ONLY，第二轮返工 G1）；-t 对 release 包无副作用。
+- 操作日志（第二轮返工 G2/G3）：所有用户可见通知统一经
+  operation_log::notify_{info,success,warn,error} 封装（弹通知 + 写
+  OperationLog 实体，Global 注册供任意调用点访问）；底部面板「操作事件」
+  Tab 渲染该实体（本地时间戳、级别着色、错误完整原文、有界 500 条）。
+- 进度条量纲（第二轮返工 G7）：gpui-component Progress::value() 取值
+  **0..100**（非 0..1），TransferTask::progress() 返回 0..1 需乘 100。
 
 ### 3.5 配置持久化（第五阶段实际实现）
 

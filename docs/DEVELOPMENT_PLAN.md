@@ -147,14 +147,22 @@ KI-017）、PID/TID/级别/Tag 列显示开关（持久化到配置 [logcat_view
 pkgFlags 派生 DEBUGGABLE/SPLIT 徽标、请求权限与授予状态）、启动
 （resolve-activity + am start，monkey 真机不可靠已弃用，D-020）、强制停止、
 清除数据（AlertDialog 二次确认）、卸载（二次确认 + 系统分区额外风险提示）、
-安装（系统文件选择框，单文件 install -r / 多选 install-multiple -r 覆盖安装）、
+安装（系统文件选择框，单文件 install -r -t / 多选 install-multiple -r -t
+覆盖安装，-t 修复导出 debug 包 TEST_ONLY 重装失败）、
 导出 APK（pm path → TransferCenter 统一传输通道，逐字节一致实测）；
 INSTALL_FAILED_*/DELETE_FAILED_* 错误码中文解释。
-第一轮返工新增（2026-12-17，响应用户反馈五点）：默认导出目录（设置页配置 +
-未设置时同步询问记住与否再选目录）、导出命名 `包名.apk`（split 附加
-`包名_splitN.ext`）、新任务自动展开底部面板跳任务 Tab（TaskCreated 事件）、
-底部面板拖拽调高（持久化 bottom_panel_height）、APK 拖入应用列表直接安装
-（on_drop ExternalPaths）。
+第一轮返工新增（2026-12-17，响应用户反馈五点）：默认导出目录（设置页配置）、
+导出命名 `包名.apk`（split 附加 `包名_splitN.ext`）、新任务自动展开底部面板
+跳任务 Tab（TaskCreated 事件）、底部面板拖拽调高（持久化 bottom_panel_height）、
+APK 拖入应用列表直接安装（on_drop ExternalPaths）。
+第二轮返工新增（2026-12-17，响应用户反馈八点）：install 加 -t（TEST_ONLY 包
+重装失败修复，medicalcare 真机对照验证）、OperationLog 操作日志（全部 25 处
+右上角通知统一封装记录 + 底部面板「操作事件」Tab 真实渲染：本地时间戳/级别/
+完整原文/有界 500 条）、失败消息进右上角 error 通知（完整 ADB 原文）、
+详情字段复制按钮（gpui Label 不可选中）+ 安装路径 base64 随机段可读化缩短
+（复制仍为原始值）、自绘目录选择器 DirPickerView（替换系统对话框与两步询问，
+单步浏览+记住勾选+确认，导出/设置页共用）、进度条 0..100 量纲修复
+（原 0..1 导致进度条恒近零）。
 未实现项：应用图标显示、停用/启用（pm disable-user）、批量卸载。
 
 **验收标准：** 真机可安装/卸载测试 APK；split APK 安装成功；列表按需加载不卡顿；

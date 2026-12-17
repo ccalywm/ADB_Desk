@@ -1,6 +1,6 @@
 // 设置页：主题切换、ADB 路径管理（第二阶段）、默认导出目录（第五阶段）、后台任务演示。
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement as _, PathPromptOptions, Styled as _, Window, div,
+    AnyElement, App, IntoElement, ParentElement as _, Styled as _, Window, div,
     hsla,
 };
 use gpui_kit::assets::IconName;
@@ -288,38 +288,44 @@ fn render_export_dir_section(
 ) -> impl IntoElement {
     let current = ctx.snapshot.export_dir.clone();
     let pick_ctx = ctx.clone();
+    let pick_ctx2 = ctx.clone();
     let clear_ctx = ctx.clone();
 
     let has_dir = current.is_some();
     let display = current
-        .unwrap_or_else(|| "未设置（导出时将弹窗询问）".to_string());
+        .unwrap_or_else(|| "未设置（导出时将打开目录选择器询问）".to_string());
 
+    // 选择目录走自绘目录选择器（整改 #8：不用系统对话框）。
+    // 设置页场景语义就是"设默认目录"，故回调忽略 remember 勾选直接持久化。
     let choose_button = Button::new("choose-export-dir")
         .small()
         .outline()
         .icon(IconName::FolderOpen)
         .label(if has_dir { "更改…" } else { "选择目录…" })
         .on_click(move |_, _, cx| {
-            let receiver = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("选择默认导出目录".into()),
-            });
             let root = pick_ctx.root.clone();
-            cx.spawn(async move |cx| {
-                let picked = match receiver.await {
-                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                    _ => None,
-                };
-                // 用户取消：不做任何修改
-                if let Some(dir) = picked.filter(|p| p.is_dir()) {
-                    let _ = root.update(cx, |root, cx| {
-                        root.set_export_dir(Some(dir.to_string_lossy().to_string()), cx);
-                    });
-                }
-            })
-            .detach();
+            let pick_ctx2 = pick_ctx2.clone();
+            let _ = root.update(cx, |root, cx| {
+                root.open_dir_picker(
+                    "选择默认导出目录".into(),
+                    Box::new(move |result, window, cx| {
+                        let Some((dir, _remember)) = result else {
+                            return; // 取消：零副作用
+                        };
+                        let root2 = pick_ctx2.root.clone();
+                        let dir_text = dir.to_string_lossy().to_string();
+                        crate::services::operation_log::notify_info(
+                            window,
+                            cx,
+                            format!("默认导出目录已设置为：{dir_text}"),
+                        );
+                        let _ = root2.update(cx, |root, cx| {
+                            root.set_export_dir(Some(dir_text), cx);
+                        });
+                    }),
+                    cx,
+                );
+            });
         });
 
     section(

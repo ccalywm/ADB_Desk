@@ -293,10 +293,14 @@ impl ApkManagerService {
                 });
             }
         }
+        // -r 覆盖安装保留数据；-t 允许安装 testOnly 包——从设备导出的 debug
+        // 应用（pkgFlags 含 TEST_ONLY）重新安装时必需，否则报
+        // INSTALL_FAILED_TEST_ONLY（整改①：导出的 APK 要能装回去）。
+        // -t 对普通 release 包无副作用。
         let mut args: Vec<&str> = if apk_paths.len() == 1 {
-            vec!["install", "-r"]
+            vec!["install", "-r", "-t"]
         } else {
-            vec!["install-multiple", "-r"]
+            vec!["install-multiple", "-r", "-t"]
         };
         let path_strings: Vec<String> = apk_paths
             .iter()
@@ -403,6 +407,45 @@ pub fn is_apk_file(path: &Path) -> bool {
             .extension()
             .map(|ext| ext.eq_ignore_ascii_case("apk"))
             .unwrap_or(false)
+}
+
+/// 本地常用位置（自绘目录选择器的快捷入口；构造期一次性收集）。
+pub fn local_quick_roots() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Some(dirs) = directories::UserDirs::new() {
+        // directories v6：desktop_dir/document_dir/download_dir 均返回 Option
+        if let Some(desktop) = dirs.desktop_dir() {
+            roots.push(("桌面".to_string(), desktop.to_path_buf()));
+        }
+        if let Some(document) = dirs.document_dir() {
+            roots.push(("文档".to_string(), document.to_path_buf()));
+        }
+        if let Some(download) = dirs.download_dir() {
+            roots.push(("下载".to_string(), download.to_path_buf()));
+        }
+        roots.push(("主目录".to_string(), dirs.home_dir().to_path_buf()));
+    }
+    // Windows 盘符（仅收集存在的）
+    #[cfg(windows)]
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if drive.exists() {
+            roots.push((format!("{}: 盘", letter as char), drive));
+        }
+    }
+    roots
+}
+
+/// 目录选择器的初始目录：下载 → 文档 → 主目录 → 当前目录。
+pub fn default_local_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|dirs| {
+            dirs.download_dir()
+                .or_else(|| dirs.document_dir())
+                .map(|p| p.to_path_buf())
+                .or_else(|| Some(dirs.home_dir().to_path_buf()))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]

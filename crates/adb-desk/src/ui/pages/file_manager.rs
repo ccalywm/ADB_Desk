@@ -28,7 +28,6 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -646,10 +645,7 @@ impl FileBrowser {
         if count == 0 {
             self.notify_warn(window, "选中项无法传输", cx);
         } else {
-            window.push_notification(
-                Notification::info(format!("已加入 {count} 个{kind}任务，进度见底部「任务进度」")),
-                cx,
-            );
+            crate::services::operation_log::notify_info(window, cx, format!("已加入 {count} 个{kind}任务，进度见底部「任务进度」"));
         }
         cx.notify();
     }
@@ -678,10 +674,7 @@ impl FileBrowser {
             count += 1;
         }
         if count > 0 {
-            window.push_notification(
-                Notification::info(format!("拖放上传：已加入 {count} 个任务")),
-                cx,
-            );
+            crate::services::operation_log::notify_info(window, cx, format!("拖放上传：已加入 {count} 个任务"));
         }
         cx.notify();
     }
@@ -710,10 +703,7 @@ impl FileBrowser {
             count += 1;
         }
         if count > 0 {
-            window.push_notification(
-                Notification::info(format!("拖放上传：已加入 {count} 个任务")),
-                cx,
-            );
+            crate::services::operation_log::notify_info(window, cx, format!("拖放上传：已加入 {count} 个任务"));
         }
         cx.notify();
     }
@@ -743,17 +733,14 @@ impl FileBrowser {
             count += 1;
         }
         if count > 0 {
-            window.push_notification(
-                Notification::info(format!("拖放下载：已加入 {count} 个任务")),
-                cx,
-            );
+            crate::services::operation_log::notify_info(window, cx, format!("拖放下载：已加入 {count} 个任务"));
             // 完成后本地列表由 TransferEvent::TaskFinished 订阅自动刷新
         }
         cx.notify();
     }
 
     fn notify_warn(&mut self, window: &mut Window, message: &str, cx: &mut Context<Self>) {
-        window.push_notification(Notification::warning(message.to_string()), cx);
+        crate::services::operation_log::notify_warn(window, cx, message.to_string());
     }
 
     // ---- 设备端操作（新建/重命名/删除） ----
@@ -780,10 +767,7 @@ impl FileBrowser {
                 .on_ok(move |_, window, cx| {
                     let name = input.read(cx).value().trim().to_string();
                     if name.is_empty() || name.contains('/') {
-                        window.push_notification(
-                            Notification::warning("名称不能为空且不能包含 /"),
-                            cx,
-                        );
+                        crate::services::operation_log::notify_warn(window, cx, "名称不能为空且不能包含 /");
                         return false;
                     }
                     let _ = this.update(cx, |browser, cx| {
@@ -840,10 +824,7 @@ impl FileBrowser {
                 .on_ok(move |_, window, cx| {
                     let new_name = input.read(cx).value().trim().to_string();
                     if new_name.is_empty() || new_name.contains('/') {
-                        window.push_notification(
-                            Notification::warning("名称不能为空且不能包含 /"),
-                            cx,
-                        );
+                        crate::services::operation_log::notify_warn(window, cx, "名称不能为空且不能包含 /");
                         return false;
                     }
                     if new_name == name {
@@ -964,10 +945,7 @@ impl FileBrowser {
                 .on_ok(move |_, window, cx| {
                     let name = input.read(cx).value().trim().to_string();
                     if name.is_empty() || name.contains('/') || name.contains('\\') {
-                        window.push_notification(
-                            Notification::warning("名称不能为空且不能包含路径分隔符"),
-                            cx,
-                        );
+                        crate::services::operation_log::notify_warn(window, cx, "名称不能为空且不能包含路径分隔符");
                         return false;
                     }
                     let _ = this.update(cx, |browser, cx| {
@@ -1055,7 +1033,7 @@ impl FileBrowser {
         let Some(serial) = self.serial.clone() else { return };
         let path = device_path_join(&self.device_path, &name);
         let service = self.file_service.clone();
-        window.push_notification(Notification::info(format!("正在计算 {name} 的 SHA-256…")), cx);
+        crate::services::operation_log::notify_info(window, cx, format!("正在计算 {name} 的 SHA-256…"));
         cx.spawn(async move |this, cx| {
             let result = service.remote_sha256(&serial, &path).await;
             let _ = this.update(cx, |browser, cx| {
@@ -1097,7 +1075,7 @@ impl FileBrowser {
         }
         let path = entry.path.clone();
         let display_path = path.display().to_string();
-        window.push_notification(Notification::info(format!("正在计算 {name} 的 SHA-256…")), cx);
+        crate::services::operation_log::notify_info(window, cx, format!("正在计算 {name} 的 SHA-256…"));
         cx.spawn(async move |this, cx| {
             // 本地哈希在后台执行器计算，避免大文件阻塞 UI
             let hash = cx

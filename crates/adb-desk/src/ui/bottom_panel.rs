@@ -24,11 +24,11 @@ use crate::ui::root::Root;
 /// 底部面板标签页定义。
 const TABS: [&str; 4] = ["终端", "任务进度", "操作事件", "错误信息"];
 
-/// 各占位标签页说明（任务进度已有真实内容）。
+/// 各占位标签页说明（任务进度/操作事件已有真实内容）。
 const TAB_PLACEHOLDERS: [&str; 4] = [
     "ADB 终端将在第六阶段实现：选择设备、执行自定义命令、实时显示输出。",
     "",
-    "操作事件将记录设备连接/断开、安装、传输等关键事件（随各阶段功能接入）。",
+    "",
     "错误信息将集中展示后台任务的错误输出（随各阶段功能接入）。",
 ];
 
@@ -49,19 +49,24 @@ pub fn render(
     height: f32,
     root: WeakEntity<Root>,
     transfers: Entity<TransferCenter>,
+    operation_log: Entity<crate::services::operation_log::OperationLog>,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let collapse_root = root.clone();
     let tab_root = root.clone();
-    let resize_root = root;
+    let resize_root = root.clone();
+    let clear_log_root = root;
 
     let active_count = transfers.read(cx).active_count();
+    let log_count = operation_log.read(cx).entries().len();
     let tab_titles: Vec<String> = TABS
         .iter()
         .enumerate()
         .map(|(ix, label)| {
             if ix == 1 && active_count > 0 {
                 format!("{label}（{active_count}）")
+            } else if ix == 2 && log_count > 0 {
+                format!("{label}（{log_count}）")
             } else {
                 (*label).to_string()
             }
@@ -90,6 +95,7 @@ pub fn render(
     // 标签页内容
     let body: gpui::AnyElement = match selected.min(TAB_PLACEHOLDERS.len() - 1) {
         1 => render_task_list(transfers, cx).into_any_element(),
+        2 => render_operation_log(operation_log, clear_log_root, cx),
         ix => div()
             .p_4()
             .child(Label::new(TAB_PLACEHOLDERS[ix]).text_sm())
@@ -265,11 +271,11 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                             )
                         }),
                 )
-                // 运行中显示进度条
+                // 运行中显示进度条（Progress::value 取值 0..100，非 0..1，整改⑦）
                 .when(running, |this| {
                     this.child(
                         Progress::new(SharedStringId::progress(task_id))
-                            .value(progress.unwrap_or(0.0))
+                            .value(progress.unwrap_or(0.0) * 100.0)
                             .xsmall(),
                     )
                 })
@@ -283,6 +289,101 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                     )
                 })
         }))
+}
+
+/// 渲染操作日志列表（整改 #2/#3：右上角通知的历史记录，含错误完整原文）。
+fn render_operation_log(
+    operation_log: Entity<crate::services::operation_log::OperationLog>,
+    root: WeakEntity<Root>,
+    cx: &App,
+) -> gpui::AnyElement {
+    use crate::services::operation_log::{level_label, OpLogLevel};
+
+    let entries: Vec<_> = operation_log.read(cx).entries().iter().cloned().collect();
+    let muted_fg = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let success = cx.theme().success;
+    let warning = cx.theme().warning;
+    let info = cx.theme().info;
+    let mono_font = cx.theme().mono_font_family.clone();
+
+    if entries.is_empty() {
+        return v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(Icon::new(IconName::ScrollText).small().text_color(muted_fg))
+            .child(
+                Label::new("暂无操作记录：安装、导出、传输、主题切换等操作会显示在这里")
+                    .text_sm()
+                    .text_color(muted_fg),
+            )
+            .into_any_element();
+    }
+
+    v_flex()
+        .w_full()
+        .p_2()
+        .gap_1()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .child(
+                    Label::new(format!("{} 条操作记录（最多保留 500 条）", entries.len()))
+                        .text_xs()
+                        .text_color(muted_fg),
+                )
+                .child(div().flex_1())
+                .child({
+                    let log = operation_log.clone();
+                    Button::new("clear-oplog")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Trash)
+                        .label("清空记录")
+                        .on_click(move |_, _, cx| {
+                            log.update(cx, |oplog, cx| oplog.clear(cx));
+                            let _ = root.update(cx, |_, cx| cx.notify());
+                        })
+                }),
+        )
+        .children(entries.iter().map(|entry| {
+            let (icon, color) = match entry.level {
+                OpLogLevel::Info => (IconName::Info, info),
+                OpLogLevel::Success => (IconName::CircleCheck, success),
+                OpLogLevel::Warning => (IconName::TriangleAlert, warning),
+                OpLogLevel::Error => (IconName::CircleX, danger),
+            };
+            // 错误消息保留完整原文（可换行展示，不截断——整改 #4）
+            let is_error = entry.level == OpLogLevel::Error;
+            h_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_start()
+                .child(
+                    div().w(px(150.)).flex_none().child(
+                        Label::new(format!("{} {}", entry.time, level_label(entry.level)))
+                            .text_xs()
+                            .text_color(color)
+                            .font_family(mono_font.clone()),
+                    ),
+                )
+                .child(Icon::new(icon).xsmall().text_color(color).mt(px(2.)))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(entry.message.clone())
+                            .text_xs()
+                            .text_color(if is_error { danger } else { cx.theme().foreground })
+                            .when(!is_error, |l| l.truncate()),
+                    ),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
 }
 
 /// 任务列表元素 ID 生成（避免同页面 ID 冲突）。

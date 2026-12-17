@@ -16,7 +16,6 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
@@ -326,7 +325,7 @@ fn open_wireless_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
             .on_ok(move |_, window, cx| {
                 let host = input_state.read(cx).value().trim().to_string();
                 if host.is_empty() {
-                    window.push_notification(Notification::warning("请输入设备地址"), cx);
+                    crate::services::operation_log::notify_warn(window, cx, "请输入设备地址");
                     return false; // 不关闭对话框
                 }
                 // 结果写入 service.last_message / last_error，页面自动刷新
@@ -376,10 +375,7 @@ fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
                 let host = host_state.read(cx).value().trim().to_string();
                 let code = code_state.read(cx).value().trim().to_string();
                 if host.is_empty() || code.is_empty() {
-                    window.push_notification(
-                        Notification::warning("请输入配对地址与配对码"),
-                        cx,
-                    );
+                    crate::services::operation_log::notify_warn(window, cx, "请输入配对地址与配对码");
                     return false;
                 }
                 let task = ctx

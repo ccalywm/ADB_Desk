@@ -5,9 +5,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
 };
 
 use crate::config::ThemeModeChoice;
@@ -240,7 +239,7 @@ pub fn render(
                     let _ = refresh_root.update(cx, |_, cx| {
                         refresh_service.update(cx, |service, cx| service.refresh_once(cx));
                     });
-                    window.push_notification(Notification::info("正在刷新设备列表……"), cx);
+                    crate::services::operation_log::notify_info(window, cx, "正在刷新设备列表……");
                 }),
         )
         // 底部面板开关
