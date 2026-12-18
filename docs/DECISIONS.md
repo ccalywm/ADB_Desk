@@ -475,3 +475,28 @@
   删除，网络接口 IP 信息并入网络栏辅助小字（动态取首个 UP 接口，
   严禁写死）；domain 新增 parse_diskstats/is_whole_disk + 单测。
   Windows 回归实测通过（四栏图表色像素齐全，改用官方原语未退化）。
+
+## D-026 跨平台图表渲染：div 柱状（quad 系）取代 canvas/path 管线
+
+- **日期：** 2026-12-18（第六阶段 macOS 适配返工 M2b）
+- **问题：** 设备监控图表（P4 面积折线）两轮 path 方案在 macOS 均不渲染：
+  ① 手写 PathBuilder::curve_to + 裸 paint_path；② 官方 plot::Area/Line
+  原语（内部同样走 paint_path→PaintedPath）。排除渐变嫌疑（官方 AreaChart
+  用渐变 fill 且 macOS 正常）后定论：path 管线在本项目 macOS Metal 后端
+  组合下不产生可见输出，而 quad 管线（div 背景/边框/文字）完全正常。
+- **备选方案：** 1) 继续排查 Metal path 管线（无法远程调试，成本高）；
+  2) 用 gpui-component 的 LineChart/AreaChart 组件（样式固定，无法满足
+  Win11 精确视觉规格，且底层同为 paint_path 存疑）；
+  3) 纯 div 柱状渲染（quad 系）。
+- **决定：** 采用方案 3（bar_chart）：60 个采样点各渲染为一根 flex_1
+  竖条 div（高度 relative(值/量程)、bg 主题色、顶部 2px 亮帽边框模拟
+  描边、无缝相接、近零值 1px 底线），视觉即 Win11 任务管理器同款
+  阶梯填充时序图；彻底移除 canvas/PathBuilder/paint_path/渐变依赖。
+- **原因：** quad 是 gpui 最基础图元（所有 div/Label 同管线），其在
+  macOS 的可用性已被「应用其余 UI 全部正常渲染」直接证明——收敛到
+  必然可用的路径，而非继续赌低层 API 的平台行为。平滑曲线让步于
+  跨平台可靠性（密集竖条在视觉上等效填充面积）。
+- **影响：** 图表形态从平滑面积折线变为密集竖条时序图（观感仍符合
+  Win11 任务管理器风格）；渲染从每帧 2 条 path 变为 60 个 div 元素
+  （gpui 元素树对千级 div 无压力）；D-025 的 canvas+PathBuilder 决定
+  就此废弃。

@@ -13,7 +13,7 @@
 //     on_window_should_close 保存，KI-006 路径不变）。
 // 窗口装饰仍由 main.rs 的 TitleBar::window_options（appears_transparent）隐藏原生白条。
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled as _,
     WindowControlArea, div, hsla, px,
 };
 use gpui_kit::assets::IconName;
@@ -257,13 +257,22 @@ pub fn render(
                         .truncate(),
                 ),
         )
-        // 弹性拖拽区（空白处拖动窗口；带 id 才注册 hitbox，KI-015）
+        // 弹性拖拽区（空白处拖动窗口；带 id 才注册 hitbox，KI-015）。
+        // 双机制并存（返工 M3，gpui-component TitleBar 同款）：
+        // - Windows：window_control_area(Drag) → NC 命中测试返回 HTCAPTION，
+        //   系统接管拖动（gpui 收不到该区鼠标事件，on_mouse_down 不会触发）；
+        // - macOS/Linux：on_hit_test_window_control 是空实现（Drag 区无效），
+        //   靠 on_mouse_down → window.start_window_move()（macOS 走
+        //   performWindowDragWithEvent:）；该方法在 Windows 上是 no-op，无冲突。
         .child(
             div()
                 .id("titlebar-drag-spacer")
                 .flex_1()
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.start_window_move();
+                }),
         )
         // 刷新设备
         .child(

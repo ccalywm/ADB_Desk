@@ -12,11 +12,41 @@ mod ui;
 
 use config::{AppConfig, ThemeModeChoice};
 use gpui::{
-    AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, point, px,
-    size,
+    actions, AppContext as _, Bounds, Menu, MenuItem, OsAction, TaskExt as _, WindowBounds,
+    WindowOptions, point, px, size,
 };
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use ui::root::Root;
+
+// macOS 应用菜单所需的标准动作（返工 M4：gpui_kit 不设默认菜单，
+// macOS 应用没有主菜单时菜单栏异常——苹果图标不可点、应用不进菜单栏，
+// 用户实测复现。Windows/Linux 下 set_menus 无视觉效果，注册无害）。
+// gpui-pre 不内置 Hide/Quit/Cut 等 Zed actions（那些属 zed_actions crate），
+// 故本项目自定义；os_action 字段负责 macOS 系统级剪贴板接线。
+actions!(adb_desk, [Quit, Hide, HideOthers, ShowAll]);
+actions!(adb_desk_edit, [Cut, Copy, Paste, SelectAll]);
+
+/// 构建应用主菜单（macOS 菜单栏；其他平台无效果）。
+/// Edit 菜单用 OsAction 直连系统剪贴板（输入框 Cut/Copy/Paste/SelectAll）。
+fn app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new("ADB Desk").items([
+            MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide ADB Desk", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit ADB Desk", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+    ]
+}
 
 fn main() {
     // 初始化 tracing：日志输出到 stderr（Debug 构建控制台可见），
@@ -36,6 +66,15 @@ fn main() {
         .run(|cx| {
             // 必须先于任何组件使用之前初始化。
             gpui_kit::init(cx);
+
+            // macOS 主菜单（返工 M4）：App 菜单动作走全局 action 监听；
+            // Edit 菜单的 os_action（Cut/Copy/Paste/SelectAll）由 macOS
+            // 系统响应链直接处理，无需注册。Windows/Linux 无菜单效果。
+            cx.on_action(|_: &Quit, cx: &mut gpui::App| cx.quit());
+            cx.on_action(|_: &Hide, cx: &mut gpui::App| cx.hide());
+            cx.on_action(|_: &HideOthers, cx: &mut gpui::App| cx.hide_other_apps());
+            cx.on_action(|_: &ShowAll, cx: &mut gpui::App| cx.unhide_other_apps());
+            cx.set_menus(app_menus());
 
             // 启动时加载配置并恢复主题（System 模式无窗口上下文，先按浅色显示，
             // 窗口创建后外观会自动跟随系统）。

@@ -345,7 +345,7 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 
 ### 3.4d 全局 UI 视觉规范（返工 G3 + 第三轮 P1/P4，零第三方库）
 
-- **自建标题栏（第三轮返工 P1 重写 + macOS 适配 M1）**：main.rs 用
+- **自建标题栏（第三轮返工 P1 重写 + macOS 适配 M1/M3）**：main.rs 用
   `TitleBar::window_options()`（appears_transparent）隐藏 Windows 原生标题栏
   （原生条不跟随应用主题——gpui 的 set_window_appearance 在非 macOS 是
   no-op，DWM IMMERSIVE_DARK_MODE 对 DirectComposition 窗口无效，实测白条
@@ -359,6 +359,12 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   - macOS：左内边距 80px 避让系统红绿灯（同 gpui-component
     TITLE_BAR_LEFT_PADDING），**不渲染**自绘窗口控制按钮（原生红绿灯
     已覆盖全部窗口控制）；
+  - 拖拽空白区为**双机制并存**（M3，gpui-component TitleBar 同款）：
+    `window_control_area(Drag)` 仅 Windows 生效（gpui-pre-macos 的
+    on_hit_test_window_control 是空实现），故同一 spacer 再挂
+    `on_mouse_down → window.start_window_move()`（macOS 走
+    performWindowDragWithEvent:；Windows 上该方法 no-op 且 Drag 区
+    收不到 gpui 鼠标事件，两者天然互斥）；
   - 右上角「设置」按钮已移除（与侧栏底部入口重复，返工 P1）。
   设备名显示：无线设备（serial 含 IP:端口）追加 `名称 (IP:端口)`
   区分同型号设备（返工 P2）。
@@ -370,19 +376,28 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/图片粉/音视频紫/
   压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）；状态语义色仍走主题。
 - **按钮尺寸**：全局 xsmall → small（图标按钮 20→24px）。
-- **Win11 任务管理器风格监控条（第三轮返工 P4 + macOS 适配 M2）**：设备信息页
-  的 CPU/内存/磁盘/网络合并为单行 4 等分横向容器（render_monitor_strip，
-  高 130px，1px #E5E5E5 外框、栏间 1px 竖线、无圆角无间距）；每栏=顶部
-  （6px 主题色圆点+11px 指标名 | 量程上限）+ 左数据区（固定 115px：22px
-  font_thin 主数值 + 11px 辅助小字）+ 右图表区（flex_1，平滑面积折线：
-  **gpui_base::plot 官方 Area/Line 原语**——Catmull-Rom 三次贝塞尔、
-  Area 渐变填充 35%→透明 + Line 1.5px 描边，双渲染后端（d3d11/wgpu）
-  验证；KI-025：手写 PathBuilder::curve_to+裸 paint_path 在 macOS wgpu
-  后端不渲染；60 点左旧右新、无坐标轴）；主题色 CPU #0078D4/内存 #8764B8/
-  磁盘 #CA5010/网络 #107C10。速率均增量计算：CPU=jiffies 差分、
-  网络=/proc/net/dev 全接口累计字节差分、磁盘=/proc/diskstats 整盘
-  （mmcblkN/sdX/nvmeXnY，排除分区与 dm-/loop 防重复计数）扇区差分，
-  除以**实际采样间隔**（secs>0.05 防抖；计数器回绕/换设备跳过该点）。
+- **Win11 任务管理器风格监控条（第三轮返工 P4 + macOS 适配 M2/M2b）**：
+  设备信息页的 CPU/内存/磁盘/网络合并为单行 4 等分横向容器
+  （render_monitor_strip，高 130px，1px #E5E5E5 外框、栏间 1px 竖线、
+  无圆角无间距）；每栏=顶部（6px 主题色圆点+11px 指标名 | 量程上限）
+  + 左数据区（固定 115px：22px font_thin 主数值 + 11px 辅助小字）
+  + 右图表区（flex_1，**纯 div 柱状时序图** bar_chart：60 个采样点各
+  渲染为 flex_1 竖条 div，高 relative(值/量程)、bg 主题色、顶 2px 亮帽
+  边框模拟描边、无缝相接、近零值 1px 底线，左旧右新、无坐标轴——
+  只用 quad 图元，与全 UI 同一渲染管线，双平台必然一致；KI-025：
+  path 管线（手写 paint_path 与官方 plot::Area/Line 两轮实测）在
+  macOS Metal 后端均不渲染，故彻底弃用 canvas/PathBuilder/渐变，
+  D-026）；主题色 CPU #0078D4/内存 #8764B8/磁盘 #CA5010/网络 #107C10。
+  速率均增量计算：CPU=jiffies 差分、网络=/proc/net/dev 全接口累计字节
+  差分、磁盘=/proc/diskstats 整盘（mmcblkN/sdX/nvmeXnY，排除分区与
+  dm-/loop 防重复计数）扇区差分，除以**实际采样间隔**（secs>0.05
+  防抖；计数器回绕/换设备跳过该点）。
+- **macOS 应用菜单（M4）**：main.rs `cx.set_menus()` 注册标准菜单
+  （App 菜单：Services/Hide/HideOthers/ShowAll/Quit；Edit 菜单：
+  os_action 剪贴板四件套接系统响应链）；Quit/Hide 等动作用 `actions!`
+  宏自定义（gpui-pre 不内置 Zed 系 actions）并经 `cx.on_action` 全局
+  监听接 App::quit/hide——gpui_kit 从不设默认菜单，macOS 无主菜单时
+  苹果菜单不可点（KI-025）；Windows/Linux 下无视觉效果无害。
 
 ### 3.5 配置持久化（第六阶段实际实现）
 

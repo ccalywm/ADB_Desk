@@ -19,10 +19,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    linear_color_stop, linear_gradient, rgb, App, AppContext as _, Bounds, Context,
-    Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
-    Pixels, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
-    canvas, div, list, px,
+    rgb, App, AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
+    Window, div, list, px, relative,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1553,78 +1552,58 @@ fn monitor_column(
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(area_chart(history, color, scale_max)),
+                        .child(bar_chart(history, color, scale_max)),
                 ),
         )
         .into_any_element()
 }
 
-/// 平滑连续面积折线图（返工 M2：改用 gpui 官方 plot 原语 Area + Line）。
+/// 监控图表（返工 M2b：纯 div 柱状渲染，跨平台可靠）。
 ///
-/// 修复前用手写 PathBuilder + curve_to（二次贝塞尔）+ 裸 paint_path，
-/// Windows(d3d11) 正常但 macOS(wgpu) 不渲染——gpui-component 的
-/// AreaChart/LineChart 在 macOS 正常，其内部正是用 `gpui_base::plot` 的
-/// Area/Line 原语（Catmull-Rom 三次贝塞尔 + 官方 paint 管线，跨后端验证）。
-/// 故收敛到同一套原语，消除手写路径的平台差异。
+/// 演进过程：P4 首版手写 PathBuilder+curve_to+paint_path（macOS 不渲染）→
+/// M2 改 gpui_base::plot 官方 Area/Line（macOS 实测仍不渲染）→ 本版
+/// **彻底离开 path 管线**：每个采样点渲染为一根 1px 级宽的 div 竖条
+/// （quad 图元——与所有 div 背景/边框同一条渲染管线，macOS Metal 与
+/// Windows D3D11 双后端必然可用；用户确认 macOS 上普通 UI 渲染正常，
+/// 即 quad 管线正常）。
 ///
-/// - 数据左旧右新，最近 60 点；
-/// - Area 画渐变填充（主题色 35%→透明，自上而下），Line 画 1.5px 描边；
-/// - Curve::Natural 平滑；无坐标轴无网格线（Win11 任务管理器同款极简风格）。
-fn area_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
-    use gpui_kit::base::plot::shape::{Area, Line};
-    use gpui_kit::base::plot::Curve;
-    canvas(
-        move |_bounds, _window, _cx| history,
-        move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
-            if data.len() < 2 {
-                return;
-            }
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            if w <= 1.0 || h <= 1.0 {
-                return;
-            }
-            let max = if scale_max > 0.0 { scale_max } else { 1.0 };
-            let n = data.len();
-            let step_x = w / (n - 1) as f32;
-            // Area/Line 的 x/y 回调返回**相对 bounds.origin 的偏移**（原语内部
-            // 用 origin_point 加回 origin）；y 向下为正，故值越大 y 偏移越小。
-            let points: Vec<(usize, f32)> = data.into_iter().enumerate().collect();
+/// 视觉：Win11 任务管理器同款「密集竖条时序图」——60 根竖条左旧右新、
+/// 高度=值/量程、无缝相接（视觉上即阶梯填充面积图）、主题色（顶部 2px
+/// 亮帽模拟描边高光）；柱底对齐向上生长（flex-end），无坐标轴无网格线。
+/// 数据不足 60 点时左侧留空（从右往左生长，与 Win11 行为一致）。
+fn bar_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
+    let max = if scale_max > 0.0 { scale_max } else { 1.0 };
+    // 高亮帽色：主题色提亮（描边的视觉替代）
+    let mut cap = color;
+    cap.l = (cap.l + 0.15).min(0.9);
 
-            // 渐变填充：主题色 35% → 透明（angle 180 = 自上而下）
-            let mut top = color;
-            top.a = 0.35;
-            let mut bottom_color = color;
-            bottom_color.a = 0.0;
-            let gradient = linear_gradient(
-                180.0,
-                linear_color_stop(top, 0.0),
-                linear_color_stop(bottom_color, 1.0),
-            );
-
-            // 填充区（stroke 留默认透明，描边交给下面的 Line 以得 1.5px）
-            Area::new()
-                .data(points.clone())
-                .x(move |(i, _): &(usize, f32)| Some(step_x * (*i) as f32))
-                .y1(move |(_, v): &(usize, f32)| {
-                    Some(h * (1.0 - (v / max).clamp(0.0, 1.0)))
-                })
-                .y0(h)
-                .fill(gradient)
-                .curve(Curve::Natural)
-                .paint(&bounds, window);
-
-            // 1.5px 描边
-            Line::new()
-                .data(points)
-                .x(move |(i, _): &(usize, f32)| Some(step_x * (*i) as f32))
-                .y(move |(_, v): &(usize, f32)| Some(h * (1.0 - (v / max).clamp(0.0, 1.0))))
-                .stroke(color)
-                .stroke_width(px(1.5))
-                .curve(Curve::Natural)
-                .paint(&bounds, window);
-        },
-    )
-    .size_full()
-    .into_any_element()
+    h_flex()
+        .size_full()
+        .items_end()
+        .overflow_hidden()
+        .children(history.into_iter().map(move |v| {
+            // 每柱 flex_1 均分宽度（无缝相接）；高度=值占量程比例（最小 1px 可见）
+            let ratio = (v / max).clamp(0.0, 1.0);
+            let height = if ratio > 0.005 {
+                relative(ratio)
+            } else {
+                // 近零值画 1px 底线（Win11 任务管理器同款：空闲时贴底细线）
+                gpui::DefiniteLength::Absolute(px(1.).into())
+            };
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .justify_end()
+                .child(
+                    div()
+                        .w_full()
+                        .h(height)
+                        .bg(color)
+                        // 柱顶亮帽：模拟折线描边的高光
+                        .border_t_2()
+                        .border_color(cap),
+                )
+        }))
+        .into_any_element()
 }

@@ -889,15 +889,16 @@ rk3562/Android 13 与 172.16.14.9/18，KI-011/022 纪律全程零 panic）
    debug/release 零警告；测试产物清理（shots 目录、临时拼接文件、
    config theme_mode 还原 system）。
 
-## 第六阶段 macOS 适配返工（2026-12-18，响应用户 macOS 验收反馈两点，KI-025）
+## 第六阶段 macOS 适配返工（2026-12-18，用户 macOS 两轮实测反馈，KI-025）
+
+### 第一轮（两点）
 
 用户在 macOS 上验收第三轮返工时发现两点失败（Windows 均正常）：
 ① 顶部操作栏显示错误——右上角出现 Windows 式最小化/最大化/关闭按钮，
 且系统红绿灯盖住应用标题；② 设备信息页 CPU/内存/磁盘/网络四栏图表
 不渲染（数据文字正常显示）。
 
-根因与修复（本机无 macOS 环境，以 gpui 源码为依据修复 + Windows 回归验证，
-macOS 效果待用户复验）：
+根因与修复（本机无 macOS 环境，以 gpui 源码为依据修复 + Windows 回归验证）：
 
 - [x] M1 **标题栏平台分支**：macOS 红绿灯是系统原生按钮
       （appears_transparent 只隐藏标题文字），自绘 min/max/close 属重复
@@ -905,15 +906,10 @@ macOS 效果待用户复验）：
       `cfg!(target_os = "macos")` 时左内边距 80px 避让红绿灯
       （同 gpui-component TITLE_BAR_LEFT_PADDING）且不渲染自绘窗口控制
       按钮；非 macOS 行为完全不变。
-- [x] M2 **监控图表改用官方 plot 原语**：根因是手写
-      `PathBuilder::curve_to`（二次贝塞尔）+ 裸 `window.paint_path`
-      在 macOS 的 wgpu 后端 path 光栅化不产生可见输出（Windows d3d11
-      正常）；渐变填充本身无问题（gpui-component AreaChart 同用渐变且
-      macOS 正常，wgpu shader 有 LinearGradient 分支——源码确认）。
-      修复（device_info.rs area_chart）：改用 `gpui_kit::base::plot::shape`
-      的 `Area`（渐变填充，Catmull-Rom 三次贝塞尔，y0=底边闭合）+
-      `Line`（1.5px 描边）——gpui-component 图表内部同款原语、
-      双后端已验证；视觉规格（60 点/色值/渐变/无坐标轴）不变。
+- [x] M2 **监控图表改用官方 plot 原语**：修复（device_info.rs area_chart）
+      改用 `gpui_kit::base::plot::shape` 的 `Area`（渐变填充，
+      Catmull-Rom 三次贝塞尔）+ `Line`（1.5px 描边）。
+      **→ macOS 实测仍不渲染，本轮作废，见第二轮 M2b。**
 
 Windows 回归实测（2026-12-18，debug，KI-011 纪律零 panic）：
 四栏图表改用官方原语后仍正常渲染（CPU 蓝 1242px/内存紫 59px/
@@ -923,8 +919,49 @@ Windows 回归实测（2026-12-18，debug，KI-011 纪律零 panic）：
 侧栏折叠/设备下拉布局不变。测试 90/90、debug/release 零警告；
 config theme_mode 还原 system、shots 清理。
 
-**macOS 效果待用户复验**（本机无 macOS 环境，无法直接实测；修复依据为
-gpui/gpui-component 源码行为分析 + Windows 回归）。
+### 第二轮（三点，M2b/M3/M4）
+
+用户 macOS 复验第一轮修复：标题栏显示已正常（M1 生效），但剩余三点：
+① 图表仍不渲染（M2 的官方 Area/Line 无效）；② 选中应用后无法点击
+左上角苹果图标；③ 顶部操作栏空白处无法拖拽窗口（其它按钮正常）。
+
+根因与修复：
+
+- [x] M2b **图表彻底离开 path 管线**：排查①渐变无罪（Metal/wgpu shader
+      均有 LinearGradient 分支、官方 AreaChart 同用渐变且 macOS 正常）；
+      ②官方 Area/Line 实测仍不渲染（内部同走 paint_path→PaintedPath→
+      tiles tessellation）；③定论：**path 管线整体在本项目 macOS Metal
+      后端不可用，quad 管线正常**（macOS 全部普通 UI 正常渲染即证明）。
+      修复（device_info.rs bar_chart，D-026）：60 个采样点各渲染为一根
+      flex_1 竖条 div（高 relative(值/量程)、bg 主题色、顶 2px 亮帽边框
+      模拟描边、无缝相接、近零值 1px 底线），Win11 任务管理器同款密集
+      竖条时序图；删除 canvas/PathBuilder/paint_path/渐变全部依赖。
+- [x] M3 **标题栏拖拽双机制**：gpui-pre-macos 的
+      `on_hit_test_window_control` 是空实现——`window_control_area(Drag)`
+      仅 Windows 生效。修复（title_bar.rs）：drag spacer 加挂
+      `on_mouse_down → window.start_window_move()`（macOS 走
+      performWindowDragWithEvent:；Windows 上 no-op 且 Drag 区收不到
+      gpui 鼠标事件，双机制天然互斥——gpui-component TitleBar 同款）。
+- [x] M4 **macOS 应用菜单**：gpui_kit 从不调用 `set_menus`，macOS 无
+      主菜单时苹果菜单不可点。修复（main.rs）：`cx.set_menus()` 注册
+      App 菜单（Services/Hide/HideOthers/ShowAll/Quit）+ Edit 菜单
+      （os_action 剪贴板四件套接系统响应链）；Quit/Hide 等经
+      `cx.on_action` 全局监听接 App::quit/hide（gpui-pre 不内置 Zed 系
+      actions，用 `actions!` 宏自定义两个命名空间）。Windows/Linux 下
+      set_menus 无视觉效果，无害。
+
+Windows 回归实测（2026-12-18，debug+release，KI-011 纪律零 panic）：
+四栏 div 柱状图渲染确认（像素扫描 CPU 蓝 3041px/内存紫 103px/
+磁盘橙 540px/网络绿 1139px，柱高随数据驱动波动）；标题栏拖拽正常
+（窗口 241,118→321,158，drag spacer 双机制不影响 Windows NC 命中）；
+主题/最大化/底部面板按钮、设备下拉、侧栏全部正常；set_menus 在
+Windows 无副作用（无菜单栏变化）。测试 90/90、debug/release 零警告
+（release 构建 grep 警告计数 0）；config 还原（theme_mode=system）、
+shots 清理。
+
+**macOS 三点修复待用户复验**：① 四栏图表柱状可见；② 苹果菜单可点
+（含 Quit 能退出）；③ 标题栏空白处可拖拽窗口。本机无 macOS 环境，
+修复依据为 gpui/gpui-pre-macos 源码行为分析 + Windows 回归。
 
 ## 已知问题
 
@@ -936,8 +973,10 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第六阶段 Windows 已验收通过（2026-12-18）；macOS 验收发现两点问题
-（标题栏/图表），已完成适配修复（KI-025，Windows 回归通过），
-等待用户 macOS 复验。** 复验通过后进入第七阶段：截图和录屏
-（详见 DEVELOPMENT_PLAN.md 第七阶段）。未经用户确认不得跨阶段实现。
+**第六阶段 Windows 已验收通过（2026-12-18）；macOS 两轮验收反馈共五点
+（标题栏红绿灯/图表渲染×2/拖拽/苹果菜单），已全部完成适配修复
+（M1~M4，KI-025/D-026，Windows 回归通过），等待用户 macOS 复验三点：
+图表柱状可见、苹果菜单可点、标题栏空白处可拖拽。** 复验通过后进入
+第七阶段：截图和录屏（详见 DEVELOPMENT_PLAN.md 第七阶段）。
+未经用户确认不得跨阶段实现。
 

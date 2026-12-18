@@ -411,38 +411,64 @@
   ② 布局重构后必须**逐个按钮**做点击→日志/配置断言的交互验证，
   只看渲染截图无法发现此类事件层缺陷。
 
-## KI-025 macOS 平台两处适配缺失（标题栏红绿灯 + wgpu 路径渲染，已修复）
+## KI-025 macOS 平台四处适配缺失（标题栏红绿灯/图表渲染/拖拽/应用菜单，已修复）
 
-- **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户实测发现）
-- **问题描述（两处，均为 Windows 单平台开发盲区）：**
-  1. **标题栏（M1）**：macOS 上右上角错误显示 Windows 式最小化/最大化/关闭
-     按钮，且系统红绿灯盖住应用标题。根因：自建标题栏（P1）未按平台分支——
-     macOS 的红绿灯是系统原生按钮（appears_transparent 只隐藏标题文字，
-     红绿灯仍在左上角），自绘 min/max/close 属重复且错位；内容区也没留
-     红绿灯的左内边距（gpui-component 用 TITLE_BAR_LEFT_PADDING=80px）。
-  2. **监控图表（M2）**：设备信息页 CPU/内存/磁盘/网络四栏折线图在 macOS
-     不渲染（数据文字正常）。根因：手写 `PathBuilder::curve_to`（二次贝塞尔）
-     + 裸 `window.paint_path` 的组合在 macOS 的 wgpu 后端 path 光栅化中
-     不产生可见输出（Windows d3d11 后端正常）；**渐变填充本身无问题**
-     （gpui-component 的 AreaChart 同样用渐变 fill 且 macOS 正常，wgpu
-     shader 有 LinearGradient 分支）。
-- **复现条件：** macOS 构建运行（Windows 无法复现）。
-- **影响范围：** ① 全部窗口的标题栏观感与操作（红绿灯遮挡、多余按钮）；
-  ② 设备信息页监控条四张图表。
-- **当前状态：** 已修复（title_bar.rs 平台分支 + device_info.rs 改用官方原语）。
+- **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户两轮实测发现）
+- **问题描述（四处，均为 Windows 单平台开发盲区）：**
+  1. **标题栏（M1，首轮发现）**：macOS 上右上角错误显示 Windows 式最小化/
+     最大化/关闭按钮，且系统红绿灯盖住应用标题。根因：自建标题栏（P1）
+     未按平台分支——macOS 的红绿灯是系统原生按钮（appears_transparent
+     只隐藏标题文字，红绿灯仍在左上角），自绘 min/max/close 属重复且错位；
+     内容区也没留红绿灯的左内边距（gpui-component 用
+     TITLE_BAR_LEFT_PADDING=80px）。
+  2. **监控图表（M2，两轮才定位）**：设备信息页 CPU/内存/磁盘/网络四栏
+     图表在 macOS 不渲染（数据文字正常）。排查：① 先排除渐变嫌疑
+     （gpui-component AreaChart 同用渐变 fill 且 macOS 正常）；② 把
+     手写 PathBuilder::curve_to+裸 paint_path 改为官方 plot::Area/Line
+     原语——**macOS 实测仍不渲染**；③ 定论：整条 path 管线
+     （PaintedPath→tiles tessellation）在本项目 macOS Metal 后端 +
+     canvas 组合下不产生可见输出，而 quad 管线（div 背景/边框/Label
+     文字）完全正常（macOS 其余 UI 正常显示即证明）。
+  3. **标题栏拖拽（M3，二轮发现）**：macOS 上操作栏无法拖动窗口。根因：
+     gpui-pre-macos 的 `on_hit_test_window_control` 是**空实现**——
+     `window_control_area(Drag)` 只在 Windows 的 NC 命中测试生效。
+  4. **应用菜单（M4，二轮发现）**：macOS 上无法点击左上角苹果图标、
+     应用不在菜单栏。根因：gpui_kit 从不调用 `set_menus`，macOS 应用
+     没有主菜单时菜单栏/应用菜单异常（AppKit 硬性要求）。
+- **复现条件：** macOS 构建运行（Windows 无法复现；本机开发环境仅
+  Windows，根因以 gpui/gpui-component/gpui-pre-macos 源码分析 +
+  用户 macOS 实测反馈共同定位）。
+- **影响范围：** ① 全部窗口的标题栏观感与操作；② 设备信息页监控条图表；
+  ③ 窗口拖动；④ macOS 应用菜单/系统级交互。
+- **当前状态：** 已修复（四处；Windows 回归实测通过，macOS 待用户复验）。
 - **解决方案：**
   1. M1：`cfg!(target_os = "macos")` 时——容器左内边距 80px 避让红绿灯；
      窗口控制按钮（min/max/close + 分隔线）整体不渲染（原生红绿灯已覆盖）；
-     非 macOS 行为不变（Windows 回归实测通过：主题/最大化按钮点击生效）。
-  2. M2：图表绘制改用 `gpui_kit::base::plot::shape::{Area, Line}` 官方原语
-     （gpui-component 的 AreaChart/LineChart 内部同款：Catmull-Rom 三次
-     贝塞尔 + Area::paint/Line::paint 管线，双后端验证），Area 画渐变填充
-     （y0=底边）+ Line 画 1.5px 描边；Canvas 外层结构不变。
+     非 macOS 行为不变。
+  2. M2：**图表彻底离开 path/canvas 管线**，改纯 div 柱状（bar_chart）——
+     每采样点一根 `flex_1` 竖条 div，高 `relative(值/量程)`、`.bg(主题色)`
+     + 顶 2px 亮帽边框模拟描边，60 根无缝相接（视觉即阶梯填充面积图，
+     Win11 任务管理器同款），近零值画 1px 底线。只用 quad 图元，
+     与全 UI 同一渲染管线，双平台必然一致。
+  3. M3：drag spacer 双机制并存（gpui-component TitleBar 同款）——
+     `window_control_area(Drag)`（Windows NC 命中）+ `on_mouse_down →
+     window.start_window_move()`（macOS 走 performWindowDragWithEvent:；
+     Windows 上该方法为 no-op，且 Windows 的 Drag 区收不到 gpui 鼠标
+     事件，两者天然互斥不冲突）。
+  4. M4：main.rs `cx.set_menus()` 注册标准菜单（App 菜单：Services/Hide/
+     HideOthers/ShowAll/Quit；Edit 菜单：os_action 剪贴板四件套接系统
+     响应链）；Quit/Hide 等经 `cx.on_action` 全局监听接 App::quit/hide。
+     gpui-pre 不内置 Zed 系 actions（属 zed_actions crate），用
+     `actions!` 宏自定义。Windows/Linux 下 set_menus 无视觉效果，无害。
 - **教训：**
-  1. **涉及窗口 chrome 的代码必须按平台分支**：macOS 红绿灯/Windows 三键/
-     Linux 布局三种形态，不能用单一 Windows 形态直接上 macOS；
-  2. **低层绘图 API（PathBuilder/paint_path）存在后端差异**：优先用组件库/
-     gpui_base 已跨平台验证的高层原语（plot::Area/Line/PathCaches），
-     手写路径必须在所有目标后端实测；
-  3. 无法本地实测的平台，修复以「收敛到已验证代码路径」为原则，
-     并请用户在目标平台复验（本轮已请用户 macOS 复验）。
+  1. **涉及窗口 chrome 的代码必须按平台分支**：macOS 红绿灯/Windows 三键
+     三种形态；window_control_area 是 Windows-only 机制，跨平台拖拽
+     必须双机制并存；
+  2. **macOS 应用必须 set_menus**：没有主菜单连苹果菜单都不可点，
+     gpui_kit 不代办，应用自己注册；
+  3. **低层绘图（paint_path/PathBuilder/canvas）存在后端差异且无法在
+     Windows 侧复现 macOS 故障**：跨平台图表一律优先「元素级 div/quad
+     组合」——渲染路径与全 UI 相同，一致性由框架保证；path/canvas
+     仅在有目标平台实测条件时使用；
+  4. 无法本地实测的平台，修复以「收敛到必然可用的代码路径」为原则
+     （quad 管线已被 macOS 全部 UI 正常渲染证明），并请用户复验。
