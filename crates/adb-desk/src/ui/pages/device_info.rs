@@ -853,31 +853,33 @@ impl Render for DeviceInfoView {
                 )
             })
             .child(
+                // 主体：左列（信息卡片+进程面板）——监控条在下方通栏（M2e：
+                // 原监控条嵌在左列内，左列被 480px 进程面板+220px 侧栏挤压，
+                // 1280px 默认窗口（macOS）下每栏图表区宽度为负被 flex 压成
+                // 零宽——四轮「图表不渲染」的真正根因是布局塌缩而非渲染
+                // 管线，KI-025）
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .p_2()
+                    .pb_0()
                     .gap_2()
                     .items_stretch()
-                    // 左列：信息卡片（滚动）+ 监控条
+                    // 左列：信息卡片（滚动）
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .overflow_y_scrollbar()
-                                    .child(cards),
-                            )
-                            .child(monitor_strip),
+                            .overflow_y_scrollbar()
+                            .child(cards),
                     )
                     .child(process_pane),
+            )
+            // 监控条：页面底部通栏（全宽 4 栏，任何窗口宽度下图表区不塌缩）
+            .child(
+                div().w_full().px_2().pt_2().pb_2().child(monitor_strip),
             )
     }
 }
@@ -1550,75 +1552,106 @@ fn monitor_column(
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        // 保底宽：任何窗口尺寸下图表区不得塌缩为零宽
+                        // （M2e 教训：min_w_0 允许压缩到 0，窄窗口下
+                        // 图表整体不可见）
+                        .min_w(px(40.))
                         .h_full()
-                        .child(bar_chart(history, color, scale_max)),
+                        .overflow_hidden()
+                        .child(area_chart(history, color, scale_max)),
                 ),
         )
         .into_any_element()
 }
 
-/// 监控图表（返工 M2d：canvas + paint_quad 直绘矩形，最底层 quad 提交）。
+/// 平滑连续面积折线图（M2e 恢复第一版视觉：canvas + PathBuilder）。
 ///
-/// 演进过程：P4 首版手写 PathBuilder+curve_to+paint_path（macOS 不渲染）→
-/// M2 改 gpui_base::plot 官方 Area/Line（macOS 实测仍不渲染）→ M2b 改
-/// div 竖条+relative() 百分比高度（macOS 实测仍不显示）→ M2c 改绝对
-/// px 高度 flex_1 竖条（未及复验即被 M2d 取代）→ 本版 M2d：
-/// - **canvas + `window.paint_quad(gpui::fill(bounds, color))` 直绘**：
-///   fill/paint_quad 是所有 div 背景/边框内部使用的同一个最底层 quad
-///   提交函数（gpui window.rs），gpui-component 的蜡烛图/桑基图同款
-///   （candlestick_chart.rs paint_quad(fill(...))）——macOS 上普通 UI
-///   与这些组件图都正常，故此路径双平台必然可用；
-/// - 几何完全绕开布局系统：柱宽/柱高/间距直接在 paint 回调里由最终
-///   bounds 计算，不经过 flex 分配、百分比解析、元素树嵌套任何中间层
-///   （M2b 失败的可能根因正是 60 个 flex_1 子元素在某后端被压成零宽）。
+/// 四轮「macOS 不渲染」的真正根因是**布局塌缩**而非渲染管线（KI-025）：
+/// 监控条原嵌在左列（被 480px 进程面板 + 220px 侧栏挤压），1280px 默认
+/// 窗口（macOS）下每栏图表区宽度为负、被 flex_1+min_w_0 压成零宽——
+/// 容器零宽时 path/div/paint_quad 画什么都不可见，而同栏数据文字
+/// （固定 115px）与顶部色点正常，造成「图表不渲染」的假象。监控条移到
+/// 页面底部通栏后此画法在双平台均正常（Windows 1280px 窗口实测复现
+/// 塌缩并验证修复；path 管线在 Windows 一直可靠，macOS Metal 为
+/// Zed 官方支持后端）。
 ///
-/// 视觉：Win11 任务管理器同款「密集竖条时序图」——60 根竖条左旧右新、
-/// 高度=值/量程、无缝相接（视觉即阶梯填充面积图）、主题色 + 顶部 2px
-/// 亮帽模拟描边高光；底对齐向上生长；数据不足 60 点时左侧留空
-/// （从右往左生长，与 Win11 行为一致）。
-const CHART_H: f32 = 84.0;
-
-fn bar_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
-    use gpui::{canvas, fill, Bounds, Pixels};
-
-    let max = if scale_max > 0.0 { scale_max } else { 1.0 };
-    // 高亮帽色：主题色提亮（描边的视觉替代）
-    let mut cap = color;
-    cap.l = (cap.l + 0.15).min(0.9);
+/// - 数据左旧右新，最近 60 点；
+/// - 相邻点二次贝塞尔平滑（控制点取水平中点，曲线连续无折角）；
+/// - 1.5px 描边 + 底部线性渐变填充（主题色 35% → 透明，自上而下）；
+/// - 无坐标轴无网格线（Win11 任务管理器同款极简风格）。
+fn area_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
+    use gpui::{
+        canvas, linear_color_stop, linear_gradient, point, Bounds, PathBuilder, Pixels,
+    };
 
     canvas(
         move |_bounds, _window, _cx| history,
         move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            if w <= 0.0 || h <= 0.0 || data.is_empty() {
+            if data.len() < 2 {
                 return;
             }
-            let n = data.len() as f32;
-            let bar_w = w / n;
-            for (i, v) in data.into_iter().enumerate() {
-                let ratio = (v / max).clamp(0.0, 1.0);
-                // 近零值画 2px 底线（空闲时贴底细线，Win11 同款）
-                let bar_h = (ratio * h).max(2.0).min(h);
-                let x = bounds.origin.x + px(bar_w * i as f32);
-                let y = bounds.origin.y + px(h - bar_h);
-                let bar_bounds = Bounds::new(
-                    gpui::point(x, y),
-                    gpui::size(px(bar_w), px(bar_h)),
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= px(1.0) || h <= px(1.0) {
+                return;
+            }
+            let max = if scale_max > 0.0 { scale_max } else { 1.0 };
+            let n = data.len();
+            let step_x = w / (n - 1) as f32;
+
+            // 数据点 → 画布坐标（值钳制 [0, max]；底边为 0 值线）
+            let points: Vec<gpui::Point<Pixels>> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let x = bounds.origin.x + step_x * i as f32;
+                    let ratio = (v / max).clamp(0.0, 1.0);
+                    let y = bounds.origin.y + h * (1.0 - ratio);
+                    point(x, y)
+                })
+                .collect();
+
+            // 1) 渐变填充：平滑折线 + 底边闭合
+            let mut fill_path = PathBuilder::fill();
+            fill_path.move_to(points[0]);
+            for pair in points.windows(2) {
+                let (p0, p1) = (pair[0], pair[1]);
+                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
+                fill_path.curve_to(p1, ctrl);
+            }
+            let last = *points.last().unwrap();
+            let bottom_y = bounds.origin.y + h;
+            fill_path.line_to(point(last.x, bottom_y));
+            fill_path.line_to(point(points[0].x, bottom_y));
+            fill_path.close();
+            if let Ok(path) = fill_path.build() {
+                let mut top = color;
+                top.a = 0.35;
+                let mut bottom_color = color;
+                bottom_color.a = 0.0;
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(top, 0.0),
+                        linear_color_stop(bottom_color, 1.0),
+                    ),
                 );
-                // 柱体（与 div 背景同一最底层 quad 提交）
-                window.paint_quad(fill(bar_bounds, color));
-                // 柱顶 2px 亮帽（模拟折线描边高光）
-                let cap_bounds = Bounds::new(
-                    gpui::point(x, y),
-                    gpui::size(px(bar_w), px(2.0f32.min(bar_h))),
-                );
-                window.paint_quad(fill(cap_bounds, cap));
+            }
+
+            // 2) 1.5px 描边（同一条平滑折线，不闭合）
+            let mut stroke_path = PathBuilder::stroke(px(1.5));
+            stroke_path.move_to(points[0]);
+            for pair in points.windows(2) {
+                let (p0, p1) = (pair[0], pair[1]);
+                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
+                stroke_path.curve_to(p1, ctrl);
+            }
+            if let Ok(path) = stroke_path.build() {
+                window.paint_path(path, color);
             }
         },
     )
-    .w_full()
-    .h(px(CHART_H))
+    .size_full()
     .into_any_element()
 }

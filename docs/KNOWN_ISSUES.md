@@ -411,7 +411,7 @@
   ② 布局重构后必须**逐个按钮**做点击→日志/配置断言的交互验证，
   只看渲染截图无法发现此类事件层缺陷。
 
-## KI-025 macOS 平台四处适配缺失（标题栏红绿灯/图表渲染/拖拽/应用菜单，已修复）
+## KI-025 macOS 交叉验收四点问题（标题栏红绿灯/监控图表布局塌缩/拖拽/应用菜单，已修复）
 
 - **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户三轮实测发现）
 - **问题描述（四处，均为 Windows 单平台开发盲区）：**
@@ -421,42 +421,49 @@
      只隐藏标题文字，红绿灯仍在左上角），自绘 min/max/close 属重复且错位；
      内容区也没留红绿灯的左内边距（gpui-component 用
      TITLE_BAR_LEFT_PADDING=80px）。
-  2. **监控图表（M2，三轮才收敛）**：设备信息页 CPU/内存/磁盘/网络四栏
-     图表在 macOS 不渲染（数据文字正常）。排查：① 先排除渐变嫌疑
-     （gpui-component AreaChart 同用渐变 fill 且 macOS 正常）；② 手写
-     PathBuilder::curve_to+裸 paint_path 改为官方 plot::Area/Line 原语
-     ——**macOS 实测仍不渲染**；③ 改纯 div 竖条柱状（flex_1 均分 +
-     relative() 百分比高度，quad 系）——**macOS 实测仍不显示**，而同页
-     其它 div（数据区/边框/分隔线/色点）全部正常；④ 结论：凡几何经过
-     **布局系统间接解析**（flex 均分、百分比高度、h_full 传播链）或
-     **path 管线**的图表绘制，在本项目 macOS 环境均失效；只有 paint 回调
-     里用最终 bounds 直接 `paint_quad(fill(...))` 提交矩形才可靠
-     （gpui-component 蜡烛图/桑基图同款，双平台已验证）。
+  2. **监控图表（M2，四轮误判后定位真因）**：设备信息页 CPU/内存/磁盘/
+     网络四栏图表在 macOS 不显示（数据文字正常）。**真因是响应式布局
+     塌缩，与渲染管线无关**：监控条原嵌在左列（render 主体
+     `h_flex` 的左子项），左列宽度 = 窗口 − 侧栏 220 − 页面内边距 16 −
+     间隙 8 − 进程面板 480（固定）；每栏再减 px_3 内边距 24 + gap_2 8 +
+     **数据区固定 115px**，留给图表区的宽度 = 栏宽 − 147。macOS 默认
+     窗口宽 1280（main.rs `Bounds::centered(size(1280,800))`）→ 左列仅
+     ~556px → 每栏 ~138px → 图表区 **−9px**，被 `.flex_1().min_w_0()`
+     压成**零宽**。容器零宽时无论画 path/div/paint_quad 都不可见，而
+     数据文字（flex_none 固定 115px）与顶部色点（6px）永远正常——造成
+     「图表不渲染」的假象。
+     **Windows 本地复现**：把窗口从 1484 缩到 1280，像素扫描四色从
+     360~2673px 骤降到仅剩 24~28px（即 6px 色点），图表本体消失——
+     与 macOS 现象完全一致，证实与平台/渲染后端无关。
+     前四轮（M2 官方 Area/Line、M2b div 竖条、M2c 绝对 px、M2d
+     paint_quad 直绘）全在换渲染原语，因方向错误全部无效；用户 Windows
+     窗口宽 1484（图表区正宽）一直正常，故误判为「仅 macOS 坏」。
   3. **标题栏拖拽（M3，二轮发现）**：macOS 上操作栏无法拖动窗口。根因：
      gpui-pre-macos 的 `on_hit_test_window_control` 是**空实现**——
      `window_control_area(Drag)` 只在 Windows 的 NC 命中测试生效。
   4. **应用菜单（M4，二轮发现）**：macOS 上无法点击左上角苹果图标、
      应用不在菜单栏。根因：gpui_kit 从不调用 `set_menus`，macOS 应用
      没有主菜单时菜单栏/应用菜单异常（AppKit 硬性要求）。
-- **复现条件：** macOS 构建运行（Windows 无法复现；本机开发环境仅
-  Windows，根因以 gpui/gpui-component/gpui-pre-macos 源码分析 +
-  用户 macOS 实测反馈共同定位）。
-- **影响范围：** ① 全部窗口的标题栏观感与操作；② 设备信息页监控条图表；
-  ③ 窗口拖动；④ macOS 应用菜单/系统级交互。
-- **当前状态：** 已修复（四处；Windows 回归实测通过，macOS 待用户复验）。
+- **复现条件：** 窗口宽度 ≤ ~1300px（图表区被压成零宽）即触发，与平台
+  无关——macOS 默认窗口 1280 必然命中；Windows 已在 1280 宽度本地复现。
+  标题栏/拖拽/菜单三点为 macOS 专属（Windows 无法复现，以 gpui 源码
+  分析 + 用户实测定位）。
+- **影响范围：** ① 全部窗口的标题栏观感与操作；② 设备信息页监控条图表
+  （任何窗口宽度不足时，双平台均会塌缩）；③ 窗口拖动；④ macOS 应用菜单。
+- **当前状态：** 已修复（四处；图表塌缩已在 Windows 1280/1500 双宽度
+  实测验证，macOS 三点待用户复验）。
 - **解决方案：**
   1. M1：`cfg!(target_os = "macos")` 时——容器左内边距 80px 避让红绿灯；
      窗口控制按钮（min/max/close + 分隔线）整体不渲染（原生红绿灯已覆盖）；
      非 macOS 行为不变。
-  2. M2：**图表用 canvas + `window.paint_quad(gpui::fill(bounds, color))`
-     直绘矩形**（bar_chart，D-026）——fill/paint_quad 是所有 div 背景/
-     边框内部使用的同一个最底层 quad 提交函数，gpui-component 的蜡烛图/
-     桑基图同款（candlestick_chart.rs `paint_quad(fill(...))`），macOS 上
-     这些组件图正常即证明此路径可用。几何在 paint 回调里由最终 bounds
-     直接计算（柱宽=w/n、柱高=ratio×h、底对齐），**完全绕开 flex 分配、
-     百分比高度解析、元素树嵌套**（前三版失败正是几何依赖了这些间接层）。
-     视觉：60 根竖条左旧右新、主题色 + 顶部 2px 亮帽模拟描边、近零值
-     2px 底线，Win11 任务管理器同款密集竖条时序图。
+  2. M2e：**布局修复**——监控条从左列内嵌改为**页面底部通栏**
+     （render 主体 v_flex 的最后一个 child，宽度 = 整个页面宽，
+     1280 窗口下每栏图表区 ~163px、1500 下 ~215px，永不塌缩）；图表
+     画法**恢复第一版平滑面积折线**（canvas + PathBuilder 二次贝塞尔 +
+     paint_path 渐变填充/1.5px 描边——用户认可的视觉，Windows 实测
+     一直可靠，path 管线无罪）；图表容器 `min_w_0` 改 `min_w(px(40.))`
+     保底 + `overflow_hidden`，极窄窗口下宁可溢出裁剪也不归零。
+     Windows 1280/1500 双宽度像素扫描实测四色曲线全部渲染。
   3. M3：drag spacer 双机制并存（gpui-component TitleBar 同款）——
      `window_control_area(Drag)`（Windows NC 命中）+ `on_mouse_down →
      window.start_window_move()`（macOS 走 performWindowDragWithEvent:；
@@ -473,12 +480,16 @@
      必须双机制并存；
   2. **macOS 应用必须 set_menus**：没有主菜单连苹果菜单都不可点，
      gpui_kit 不代办，应用自己注册；
-  3. **图表绘制要收敛到「paint_quad 直绘」这一最底层提交点**：
-     paint_path（手写与官方原语皆然）在本项目 macOS 环境不产生输出；
-     div 元素的 bg/边框虽然内部也是 quad，但几何要经过布局系统间接
-     解析（flex/百分比/h_full 链），同样在 macOS 失效——「元素级 div
-     组合」并不天然跨平台可靠。唯一被双平台验证的路径是 paint 回调里
-     用最终 bounds 直接 paint_quad(fill(...))（组件库图表同款）；
-  4. 无法本地实测的平台，修复以「收敛到必然可用的代码路径」为原则
-     （paint_quad 路径已被 macOS 上普通 UI 与组件库图表正常渲染证明），
-     并请用户复验；多轮失败时要怀疑**整条间接链**而非单点实现。
+  3. **「某平台元素不显示」先查布局尺寸，再查渲染原语**：容器被 flex
+     压成零宽时，任何画法（path/div/quad）都不可见，换渲染 API 是
+     徒劳。排查顺序应是——① 该元素的 bounds 宽高是否为正（加临时日志
+     或在 paint 回调打印 bounds）；② 是否被 `min_w_0`/`overflow_hidden`
+     裁掉；③ 才轮到怀疑渲染后端。本例四轮全在换原语，方向从一开始
+     就错了；
+  4. **平台差异优先怀疑「默认尺寸/布局」而非「渲染后端」**：macOS 默认
+     窗口 1280 vs 开发者 Windows 窗口 1484，一个宽度差触发了布局塌缩，
+     却长期被误判为「Metal 渲染管线坏」。跨平台问题若「Windows 好、
+     macOS 坏」，先在 Windows 上把窗口调到 macOS 的默认尺寸复现——
+     本轮正是这样在本地一击定位；
+  5. **`flex_1 + min_w_0` 是可塌缩到零的危险组合**：内含图表/图像等
+     不可为零的元素时，必须给 `min_w(px(N))` 保底或改用固定/通栏布局。

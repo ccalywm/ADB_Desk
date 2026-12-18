@@ -376,21 +376,21 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/图片粉/音视频紫/
   压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）；状态语义色仍走主题。
 - **按钮尺寸**：全局 xsmall → small（图标按钮 20→24px）。
-- **Win11 任务管理器风格监控条（第三轮返工 P4 + macOS 适配 M2~M2d）**：
+- **Win11 任务管理器风格监控条（第三轮返工 P4 + macOS 适配 M2e）**：
   设备信息页的 CPU/内存/磁盘/网络合并为单行 4 等分横向容器
   （render_monitor_strip，高 130px，1px #E5E5E5 外框、栏间 1px 竖线、
-  无圆角无间距）；每栏=顶部（6px 主题色圆点+11px 指标名 | 量程上限）
+  无圆角无间距），**位于页面底部通栏**（render 主体最外层 v_flex 的
+  最后一个 child；原嵌在左列内，被 480px 进程面板 + 220px 侧栏挤压，
+  1280px 默认窗口（macOS）下每栏图表区宽度为负、被 flex 压成零宽，
+  即四轮「macOS 图表不显示」的真因——布局塌缩而非渲染管线，
+  KI-025/D-026）；每栏=顶部（6px 主题色圆点+11px 指标名 | 量程上限）
   + 左数据区（固定 115px：22px font_thin 主数值 + 11px 辅助小字）
-  + 右图表区（flex_1，**canvas + paint_quad 直绘密集竖条时序图**
-  bar_chart：paint 回调里用最终 bounds 直接计算柱宽=w/n、柱高=
-  ratio×h、底对齐，`window.paint_quad(gpui::fill(bounds, 主题色))`
-  逐柱提交矩形 + 顶部 2px 亮帽矩形模拟描边、近零值 2px 底线，60 点
-  左旧右新、无坐标轴——fill/paint_quad 是 div 背景内部使用的同一
-  最底层 quad 提交函数、gpui-component 蜡烛图/桑基图同款，几何完全
-  绕开布局系统间接解析；KI-025：path 管线（手写与官方 Area/Line）
-  与 div 元素柱状（flex 均分+百分比高度）在 macOS 均不渲染，三轮
-  收敛至此，D-026）；主题色 CPU #0078D4/内存 #8764B8/磁盘 #CA5010/
-  网络 #107C10。
+  + 右图表区（flex_1 + **min_w(40px) 保底** + overflow_hidden，
+  **平滑面积折线 area_chart**：canvas + PathBuilder 二次贝塞尔平滑 +
+  paint_path 渐变填充（主题色 35%→透明自上而下）+ 1.5px 描边，
+  60 点左旧右新、无坐标轴——即第一版视觉（用户认可），Windows
+  1280/1500 双宽度像素扫描实测渲染确认）；主题色 CPU #0078D4/
+  内存 #8764B8/磁盘 #CA5010/网络 #107C10。
   速率均增量计算：CPU=jiffies 差分、网络=/proc/net/dev 全接口累计字节
   差分、磁盘=/proc/diskstats 整盘（mmcblkN/sdX/nvmeXnY，排除分区与
   dm-/loop 防重复计数）扇区差分，除以**实际采样间隔**（secs>0.05

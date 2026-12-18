@@ -10,3 +10,13 @@ license = "MIT"
 [profile.release]
 lto = "thin"
 strip = true
+
+# 开发模式：主项目只保留行号表（panic 堆栈可定位），大幅削减 .pdb 体积。
+[profile.dev]
+debug = 1
+
+# 第三方依赖（gpui 等重型库）：彻底去掉调试符号 + 以 opt-level 2 编译。
+# 省数 GB 磁盘；依赖只编译一次后长期复用，日常改本项目代码仍走增量编译。
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
