@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     rgb, App, AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
     ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
-    Window, div, list, px, relative,
+    Window, div, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1558,52 +1558,67 @@ fn monitor_column(
         .into_any_element()
 }
 
-/// 监控图表（返工 M2b：纯 div 柱状渲染，跨平台可靠）。
+/// 监控图表（返工 M2d：canvas + paint_quad 直绘矩形，最底层 quad 提交）。
 ///
 /// 演进过程：P4 首版手写 PathBuilder+curve_to+paint_path（macOS 不渲染）→
-/// M2 改 gpui_base::plot 官方 Area/Line（macOS 实测仍不渲染）→ 本版
-/// **彻底离开 path 管线**：每个采样点渲染为一根 1px 级宽的 div 竖条
-/// （quad 图元——与所有 div 背景/边框同一条渲染管线，macOS Metal 与
-/// Windows D3D11 双后端必然可用；用户确认 macOS 上普通 UI 渲染正常，
-/// 即 quad 管线正常）。
+/// M2 改 gpui_base::plot 官方 Area/Line（macOS 实测仍不渲染）→ M2b 改
+/// div 竖条+relative() 百分比高度（macOS 实测仍不显示）→ M2c 改绝对
+/// px 高度 flex_1 竖条（未及复验即被 M2d 取代）→ 本版 M2d：
+/// - **canvas + `window.paint_quad(gpui::fill(bounds, color))` 直绘**：
+///   fill/paint_quad 是所有 div 背景/边框内部使用的同一个最底层 quad
+///   提交函数（gpui window.rs），gpui-component 的蜡烛图/桑基图同款
+///   （candlestick_chart.rs paint_quad(fill(...))）——macOS 上普通 UI
+///   与这些组件图都正常，故此路径双平台必然可用；
+/// - 几何完全绕开布局系统：柱宽/柱高/间距直接在 paint 回调里由最终
+///   bounds 计算，不经过 flex 分配、百分比解析、元素树嵌套任何中间层
+///   （M2b 失败的可能根因正是 60 个 flex_1 子元素在某后端被压成零宽）。
 ///
 /// 视觉：Win11 任务管理器同款「密集竖条时序图」——60 根竖条左旧右新、
-/// 高度=值/量程、无缝相接（视觉上即阶梯填充面积图）、主题色（顶部 2px
-/// 亮帽模拟描边高光）；柱底对齐向上生长（flex-end），无坐标轴无网格线。
-/// 数据不足 60 点时左侧留空（从右往左生长，与 Win11 行为一致）。
+/// 高度=值/量程、无缝相接（视觉即阶梯填充面积图）、主题色 + 顶部 2px
+/// 亮帽模拟描边高光；底对齐向上生长；数据不足 60 点时左侧留空
+/// （从右往左生长，与 Win11 行为一致）。
+const CHART_H: f32 = 84.0;
+
 fn bar_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
+    use gpui::{canvas, fill, Bounds, Pixels};
+
     let max = if scale_max > 0.0 { scale_max } else { 1.0 };
     // 高亮帽色：主题色提亮（描边的视觉替代）
     let mut cap = color;
     cap.l = (cap.l + 0.15).min(0.9);
 
-    h_flex()
-        .size_full()
-        .items_end()
-        .overflow_hidden()
-        .children(history.into_iter().map(move |v| {
-            // 每柱 flex_1 均分宽度（无缝相接）；高度=值占量程比例（最小 1px 可见）
-            let ratio = (v / max).clamp(0.0, 1.0);
-            let height = if ratio > 0.005 {
-                relative(ratio)
-            } else {
-                // 近零值画 1px 底线（Win11 任务管理器同款：空闲时贴底细线）
-                gpui::DefiniteLength::Absolute(px(1.).into())
-            };
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .justify_end()
-                .child(
-                    div()
-                        .w_full()
-                        .h(height)
-                        .bg(color)
-                        // 柱顶亮帽：模拟折线描边的高光
-                        .border_t_2()
-                        .border_color(cap),
-                )
-        }))
-        .into_any_element()
+    canvas(
+        move |_bounds, _window, _cx| history,
+        move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 0.0 || h <= 0.0 || data.is_empty() {
+                return;
+            }
+            let n = data.len() as f32;
+            let bar_w = w / n;
+            for (i, v) in data.into_iter().enumerate() {
+                let ratio = (v / max).clamp(0.0, 1.0);
+                // 近零值画 2px 底线（空闲时贴底细线，Win11 同款）
+                let bar_h = (ratio * h).max(2.0).min(h);
+                let x = bounds.origin.x + px(bar_w * i as f32);
+                let y = bounds.origin.y + px(h - bar_h);
+                let bar_bounds = Bounds::new(
+                    gpui::point(x, y),
+                    gpui::size(px(bar_w), px(bar_h)),
+                );
+                // 柱体（与 div 背景同一最底层 quad 提交）
+                window.paint_quad(fill(bar_bounds, color));
+                // 柱顶 2px 亮帽（模拟折线描边高光）
+                let cap_bounds = Bounds::new(
+                    gpui::point(x, y),
+                    gpui::size(px(bar_w), px(2.0f32.min(bar_h))),
+                );
+                window.paint_quad(fill(cap_bounds, cap));
+            }
+        },
+    )
+    .w_full()
+    .h(px(CHART_H))
+    .into_any_element()
 }

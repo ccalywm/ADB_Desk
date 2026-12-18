@@ -959,9 +959,38 @@ Windows 无副作用（无菜单栏变化）。测试 90/90、debug/release 零�
 （release 构建 grep 警告计数 0）；config 还原（theme_mode=system）、
 shots 清理。
 
-**macOS 三点修复待用户复验**：① 四栏图表柱状可见；② 苹果菜单可点
-（含 Quit 能退出）；③ 标题栏空白处可拖拽窗口。本机无 macOS 环境，
-修复依据为 gpui/gpui-pre-macos 源码行为分析 + Windows 回归。
+### 第三轮（一点，M2c/M2d：图表三轮收敛）
+
+用户 macOS 复验第二轮修复：拖拽（M3）与苹果菜单（M4）已正常，
+**仅剩四栏图表仍不显示（数据文字正常）**——M2b 的纯 div 柱状
+（flex_1 均分 + relative() 百分比高度）在 macOS 失效，而同页其它
+div 元素全部正常，推翻「div/quad 元素必然可用」的推断。重新归因：
+失效的共性是几何依赖**布局系统间接解析**（path 管线两轮 + flex
+均分/百分比高度一轮），而非图元类型。
+
+- [x] M2c（中间版，未发布）：div 柱改绝对 px 高度（去 relative()/
+      h_full 解析链）+ min_w 保底宽。Windows 实测四色渲染确认后，
+      因仍依赖 flex_1 均分宽度（macOS 失效嫌疑未排除），继续收敛。
+- [x] M2d **canvas + paint_quad 直绘**（最终版，D-026 改判）：paint
+      回调里用最终 bounds 直接计算几何（柱宽=w/n、柱高=ratio×h、
+      底对齐），`window.paint_quad(gpui::fill(bounds, color))` 逐柱
+      提交矩形 + 顶部 2px 亮帽矩形，共 120 个 quad/栏/帧。
+      fill/paint_quad 是所有 div 背景/边框**内部使用的同一个最底层
+      quad 提交函数**（gpui window.rs:8807），gpui-component 蜡烛图/
+      桑基图同款（candlestick_chart.rs `paint_quad(fill(...))`）——
+      完全绕开 path 管线与布局系统间接解析，是渲染栈的最底层收敛点。
+
+Windows 回归实测（2026-12-18，debug，KI-011 纪律零 panic）：
+设备信息页像素扫描四色柱全部渲染（CPU 蓝 360px/内存紫 1623px/
+磁盘橙 104px/网络绿 2673px，位于监控条区域 y=461..561）；自动刷新
+采样积累正常（进程 230 个采集日志持续）；进程存活零 panic。
+测试 90/90、debug 零警告、release 零警告（后台构建 grep 计数 0）。
+
+**macOS 待用户复验（仅剩图表一点）**：四栏密集竖条时序图可见。
+M3 拖拽/M4 苹果菜单已获用户确认修复（第三轮反馈「其它已经修复」）。
+本机无 macOS 环境，M2d 修复依据为 gpui/gpui-component 源码行为
+分析（paint_quad 为 div 背景同款最底层提交、组件库图表同款用法）
++ Windows 回归实测。
 
 ## 已知问题
 
@@ -973,10 +1002,11 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第六阶段 Windows 已验收通过（2026-12-18）；macOS 两轮验收反馈共五点
-（标题栏红绿灯/图表渲染×2/拖拽/苹果菜单），已全部完成适配修复
-（M1~M4，KI-025/D-026，Windows 回归通过），等待用户 macOS 复验三点：
-图表柱状可见、苹果菜单可点、标题栏空白处可拖拽。** 复验通过后进入
-第七阶段：截图和录屏（详见 DEVELOPMENT_PLAN.md 第七阶段）。
+**第六阶段 Windows 已验收通过（2026-12-18）；macOS 三轮验收反馈共六点
+（标题栏红绿灯/图表渲染×3/拖拽/苹果菜单）——M1 红绿灯、M3 拖拽、
+M4 苹果菜单已获用户确认修复；图表经 M2/M2b/M2c 三轮失败后收敛为
+M2d（canvas+paint_quad 直绘，KI-025/D-026），Windows 回归实测通过，
+等待用户 macOS 复验最后一点：四栏密集竖条时序图可见。** 复验通过后
+进入第七阶段：截图和录屏（详见 DEVELOPMENT_PLAN.md 第七阶段）。
 未经用户确认不得跨阶段实现。
 

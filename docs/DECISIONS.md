@@ -476,27 +476,36 @@
   严禁写死）；domain 新增 parse_diskstats/is_whole_disk + 单测。
   Windows 回归实测通过（四栏图表色像素齐全，改用官方原语未退化）。
 
-## D-026 跨平台图表渲染：div 柱状（quad 系）取代 canvas/path 管线
+## D-026 跨平台图表渲染：canvas + paint_quad 直绘矩形（quad 最底层提交）
 
-- **日期：** 2026-12-18（第六阶段 macOS 适配返工 M2b）
-- **问题：** 设备监控图表（P4 面积折线）两轮 path 方案在 macOS 均不渲染：
-  ① 手写 PathBuilder::curve_to + 裸 paint_path；② 官方 plot::Area/Line
-  原语（内部同样走 paint_path→PaintedPath）。排除渐变嫌疑（官方 AreaChart
-  用渐变 fill 且 macOS 正常）后定论：path 管线在本项目 macOS Metal 后端
-  组合下不产生可见输出，而 quad 管线（div 背景/边框/文字）完全正常。
-- **备选方案：** 1) 继续排查 Metal path 管线（无法远程调试，成本高）；
+- **日期：** 2026-12-18（第六阶段 macOS 适配返工 M2b/M2c/M2d，三轮收敛）
+- **问题：** 设备监控图表（P4 面积折线）在 macOS 反复不渲染，前三版
+  全部失败：① 手写 PathBuilder::curve_to + 裸 paint_path；② 官方
+  plot::Area/Line 原语（内部同样走 paint_path→PaintedPath）；③ 纯 div
+  竖条柱状（flex_1 均分 + relative() 百分比高度，quad 系元素）——
+  macOS 上仍不显示，而同页其它 div（数据区/边框/分隔线/色点）全部正常。
+  逐步排除渐变嫌疑（官方 AreaChart 用渐变 fill 且 macOS 正常）后定论：
+  凡几何经过 **path 管线** 或 **布局系统间接解析**（flex 均分、百分比
+  高度、h_full 传播链）的图表绘制，在本项目 macOS 环境均失效。
+- **备选方案：** 1) 继续排查 Metal path/flex 管线（无法远程调试，成本高）；
   2) 用 gpui-component 的 LineChart/AreaChart 组件（样式固定，无法满足
   Win11 精确视觉规格，且底层同为 paint_path 存疑）；
-  3) 纯 div 柱状渲染（quad 系）。
-- **决定：** 采用方案 3（bar_chart）：60 个采样点各渲染为一根 flex_1
-  竖条 div（高度 relative(值/量程)、bg 主题色、顶部 2px 亮帽边框模拟
-  描边、无缝相接、近零值 1px 底线），视觉即 Win11 任务管理器同款
-  阶梯填充时序图；彻底移除 canvas/PathBuilder/paint_path/渐变依赖。
-- **原因：** quad 是 gpui 最基础图元（所有 div/Label 同管线），其在
-  macOS 的可用性已被「应用其余 UI 全部正常渲染」直接证明——收敛到
-  必然可用的路径，而非继续赌低层 API 的平台行为。平滑曲线让步于
-  跨平台可靠性（密集竖条在视觉上等效填充面积）。
+  3) div 元素柱状（M2b，已实测 macOS 失败）；
+  4) canvas + `window.paint_quad(gpui::fill(bounds, color))` 直绘矩形。
+- **决定：** 采用方案 4（bar_chart，M2d）：canvas 的 paint 回调里用最终
+  bounds 直接计算并 `paint_quad(fill(...))` 提交每个竖条矩形——柱宽=w/n、
+  柱高=ratio×h、底对齐向上生长、顶部 2px 亮帽矩形模拟描边高光、近零值
+  2px 底线；60 根竖条左旧右新，Win11 任务管理器同款密集竖条时序图。
+  fill/paint_quad 是所有 div 背景/边框内部使用的**同一个最底层 quad 提交
+  函数**（gpui window.rs），gpui-component 的蜡烛图/桑基图同款
+  （candlestick_chart.rs `paint_quad(fill(...))`）——macOS 上这些组件图
+  正常渲染即证明此路径可用。
+- **原因：** quad 是 gpui 最基础图元，但 div 元素的几何仍要经布局系统
+  间接解析（本轮 macOS 失效点）；只有 paint_quad 以最终 bounds 直接提交，
+  完全绕开 flex 分配、百分比高度、元素树嵌套，收敛到双平台都已验证的
+  最底层路径。平滑曲线让步于跨平台可靠性（密集竖条在视觉上等效填充面积）。
 - **影响：** 图表形态从平滑面积折线变为密集竖条时序图（观感仍符合
-  Win11 任务管理器风格）；渲染从每帧 2 条 path 变为 60 个 div 元素
-  （gpui 元素树对千级 div 无压力）；D-025 的 canvas+PathBuilder 决定
-  就此废弃。
+  Win11 任务管理器风格）；每栏每帧 paint_quad 提交 120 个矩形（60 柱
+  + 60 亮帽，quad 批量提交开销可忽略）；D-025 的 canvas+PathBuilder
+  面积折线决定、D-026 早期的 div 柱状决定均就此废弃，最终定为
+  canvas+paint_quad。Windows 回归实测通过（像素扫描四色柱齐备）。

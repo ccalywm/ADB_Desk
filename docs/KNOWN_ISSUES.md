@@ -413,7 +413,7 @@
 
 ## KI-025 macOS 平台四处适配缺失（标题栏红绿灯/图表渲染/拖拽/应用菜单，已修复）
 
-- **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户两轮实测发现）
+- **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户三轮实测发现）
 - **问题描述（四处，均为 Windows 单平台开发盲区）：**
   1. **标题栏（M1，首轮发现）**：macOS 上右上角错误显示 Windows 式最小化/
      最大化/关闭按钮，且系统红绿灯盖住应用标题。根因：自建标题栏（P1）
@@ -421,14 +421,17 @@
      只隐藏标题文字，红绿灯仍在左上角），自绘 min/max/close 属重复且错位；
      内容区也没留红绿灯的左内边距（gpui-component 用
      TITLE_BAR_LEFT_PADDING=80px）。
-  2. **监控图表（M2，两轮才定位）**：设备信息页 CPU/内存/磁盘/网络四栏
+  2. **监控图表（M2，三轮才收敛）**：设备信息页 CPU/内存/磁盘/网络四栏
      图表在 macOS 不渲染（数据文字正常）。排查：① 先排除渐变嫌疑
-     （gpui-component AreaChart 同用渐变 fill 且 macOS 正常）；② 把
-     手写 PathBuilder::curve_to+裸 paint_path 改为官方 plot::Area/Line
-     原语——**macOS 实测仍不渲染**；③ 定论：整条 path 管线
-     （PaintedPath→tiles tessellation）在本项目 macOS Metal 后端 +
-     canvas 组合下不产生可见输出，而 quad 管线（div 背景/边框/Label
-     文字）完全正常（macOS 其余 UI 正常显示即证明）。
+     （gpui-component AreaChart 同用渐变 fill 且 macOS 正常）；② 手写
+     PathBuilder::curve_to+裸 paint_path 改为官方 plot::Area/Line 原语
+     ——**macOS 实测仍不渲染**；③ 改纯 div 竖条柱状（flex_1 均分 +
+     relative() 百分比高度，quad 系）——**macOS 实测仍不显示**，而同页
+     其它 div（数据区/边框/分隔线/色点）全部正常；④ 结论：凡几何经过
+     **布局系统间接解析**（flex 均分、百分比高度、h_full 传播链）或
+     **path 管线**的图表绘制，在本项目 macOS 环境均失效；只有 paint 回调
+     里用最终 bounds 直接 `paint_quad(fill(...))` 提交矩形才可靠
+     （gpui-component 蜡烛图/桑基图同款，双平台已验证）。
   3. **标题栏拖拽（M3，二轮发现）**：macOS 上操作栏无法拖动窗口。根因：
      gpui-pre-macos 的 `on_hit_test_window_control` 是**空实现**——
      `window_control_area(Drag)` 只在 Windows 的 NC 命中测试生效。
@@ -445,11 +448,15 @@
   1. M1：`cfg!(target_os = "macos")` 时——容器左内边距 80px 避让红绿灯；
      窗口控制按钮（min/max/close + 分隔线）整体不渲染（原生红绿灯已覆盖）；
      非 macOS 行为不变。
-  2. M2：**图表彻底离开 path/canvas 管线**，改纯 div 柱状（bar_chart）——
-     每采样点一根 `flex_1` 竖条 div，高 `relative(值/量程)`、`.bg(主题色)`
-     + 顶 2px 亮帽边框模拟描边，60 根无缝相接（视觉即阶梯填充面积图，
-     Win11 任务管理器同款），近零值画 1px 底线。只用 quad 图元，
-     与全 UI 同一渲染管线，双平台必然一致。
+  2. M2：**图表用 canvas + `window.paint_quad(gpui::fill(bounds, color))`
+     直绘矩形**（bar_chart，D-026）——fill/paint_quad 是所有 div 背景/
+     边框内部使用的同一个最底层 quad 提交函数，gpui-component 的蜡烛图/
+     桑基图同款（candlestick_chart.rs `paint_quad(fill(...))`），macOS 上
+     这些组件图正常即证明此路径可用。几何在 paint 回调里由最终 bounds
+     直接计算（柱宽=w/n、柱高=ratio×h、底对齐），**完全绕开 flex 分配、
+     百分比高度解析、元素树嵌套**（前三版失败正是几何依赖了这些间接层）。
+     视觉：60 根竖条左旧右新、主题色 + 顶部 2px 亮帽模拟描边、近零值
+     2px 底线，Win11 任务管理器同款密集竖条时序图。
   3. M3：drag spacer 双机制并存（gpui-component TitleBar 同款）——
      `window_control_area(Drag)`（Windows NC 命中）+ `on_mouse_down →
      window.start_window_move()`（macOS 走 performWindowDragWithEvent:；
@@ -466,9 +473,12 @@
      必须双机制并存；
   2. **macOS 应用必须 set_menus**：没有主菜单连苹果菜单都不可点，
      gpui_kit 不代办，应用自己注册；
-  3. **低层绘图（paint_path/PathBuilder/canvas）存在后端差异且无法在
-     Windows 侧复现 macOS 故障**：跨平台图表一律优先「元素级 div/quad
-     组合」——渲染路径与全 UI 相同，一致性由框架保证；path/canvas
-     仅在有目标平台实测条件时使用；
+  3. **图表绘制要收敛到「paint_quad 直绘」这一最底层提交点**：
+     paint_path（手写与官方原语皆然）在本项目 macOS 环境不产生输出；
+     div 元素的 bg/边框虽然内部也是 quad，但几何要经过布局系统间接
+     解析（flex/百分比/h_full 链），同样在 macOS 失效——「元素级 div
+     组合」并不天然跨平台可靠。唯一被双平台验证的路径是 paint 回调里
+     用最终 bounds 直接 paint_quad(fill(...))（组件库图表同款）；
   4. 无法本地实测的平台，修复以「收敛到必然可用的代码路径」为原则
-     （quad 管线已被 macOS 全部 UI 正常渲染证明），并请用户复验。
+     （paint_quad 路径已被 macOS 上普通 UI 与组件库图表正常渲染证明），
+     并请用户复验；多轮失败时要怀疑**整条间接链**而非单点实现。
