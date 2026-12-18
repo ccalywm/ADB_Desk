@@ -19,9 +19,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    linear_color_stop, linear_gradient, point, rgb, App, AppContext as _, Bounds, Context,
+    linear_color_stop, linear_gradient, rgb, App, AppContext as _, Bounds, Context,
     Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
-    PathBuilder, Pixels, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
+    Pixels, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
     canvas, div, list, px,
 };
 use gpui_kit::assets::IconName;
@@ -1559,79 +1559,70 @@ fn monitor_column(
         .into_any_element()
 }
 
-/// 平滑连续面积折线图（gpui 原生 canvas + PathBuilder，零第三方图表库）。
+/// 平滑连续面积折线图（返工 M2：改用 gpui 官方 plot 原语 Area + Line）。
+///
+/// 修复前用手写 PathBuilder + curve_to（二次贝塞尔）+ 裸 paint_path，
+/// Windows(d3d11) 正常但 macOS(wgpu) 不渲染——gpui-component 的
+/// AreaChart/LineChart 在 macOS 正常，其内部正是用 `gpui_base::plot` 的
+/// Area/Line 原语（Catmull-Rom 三次贝塞尔 + 官方 paint 管线，跨后端验证）。
+/// 故收敛到同一套原语，消除手写路径的平台差异。
 ///
 /// - 数据左旧右新，最近 60 点；
-/// - 相邻点二次贝塞尔平滑（控制点取水平中点，曲线连续无折角）；
-/// - 1.5px 描边 + 底部线性渐变填充（主题色 35% → 透明，自上而下）；
-/// - 无坐标轴无网格线（Win11 任务管理器同款极简风格）。
+/// - Area 画渐变填充（主题色 35%→透明，自上而下），Line 画 1.5px 描边；
+/// - Curve::Natural 平滑；无坐标轴无网格线（Win11 任务管理器同款极简风格）。
 fn area_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
+    use gpui_kit::base::plot::shape::{Area, Line};
+    use gpui_kit::base::plot::Curve;
     canvas(
         move |_bounds, _window, _cx| history,
         move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
             if data.len() < 2 {
                 return;
             }
-            let w = bounds.size.width;
-            let h = bounds.size.height;
-            if w <= px(1.0) || h <= px(1.0) {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 1.0 || h <= 1.0 {
                 return;
             }
             let max = if scale_max > 0.0 { scale_max } else { 1.0 };
             let n = data.len();
             let step_x = w / (n - 1) as f32;
+            // Area/Line 的 x/y 回调返回**相对 bounds.origin 的偏移**（原语内部
+            // 用 origin_point 加回 origin）；y 向下为正，故值越大 y 偏移越小。
+            let points: Vec<(usize, f32)> = data.into_iter().enumerate().collect();
 
-            // 数据点 → 画布坐标（值钳制 [0, max]；底边为 0 值线）
-            let points: Vec<gpui::Point<Pixels>> = data
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let x = bounds.origin.x + step_x * i as f32;
-                    let ratio = (v / max).clamp(0.0, 1.0);
-                    let y = bounds.origin.y + h * (1.0 - ratio);
-                    point(x, y)
+            // 渐变填充：主题色 35% → 透明（angle 180 = 自上而下）
+            let mut top = color;
+            top.a = 0.35;
+            let mut bottom_color = color;
+            bottom_color.a = 0.0;
+            let gradient = linear_gradient(
+                180.0,
+                linear_color_stop(top, 0.0),
+                linear_color_stop(bottom_color, 1.0),
+            );
+
+            // 填充区（stroke 留默认透明，描边交给下面的 Line 以得 1.5px）
+            Area::new()
+                .data(points.clone())
+                .x(move |(i, _): &(usize, f32)| Some(step_x * (*i) as f32))
+                .y1(move |(_, v): &(usize, f32)| {
+                    Some(h * (1.0 - (v / max).clamp(0.0, 1.0)))
                 })
-                .collect();
+                .y0(h)
+                .fill(gradient)
+                .curve(Curve::Natural)
+                .paint(&bounds, window);
 
-            // 1) 渐变填充：平滑折线 + 底边闭合
-            let mut fill_path = PathBuilder::fill();
-            fill_path.move_to(points[0]);
-            for pair in points.windows(2) {
-                let (p0, p1) = (pair[0], pair[1]);
-                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
-                fill_path.curve_to(p1, ctrl);
-            }
-            let last = *points.last().unwrap();
-            let bottom_y = bounds.origin.y + h;
-            fill_path.line_to(point(last.x, bottom_y));
-            fill_path.line_to(point(points[0].x, bottom_y));
-            fill_path.close();
-            if let Ok(path) = fill_path.build() {
-                let mut top = color;
-                top.a = 0.35;
-                let mut bottom_color = color;
-                bottom_color.a = 0.0;
-                window.paint_path(
-                    path,
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(top, 0.0),
-                        linear_color_stop(bottom_color, 1.0),
-                    ),
-                );
-            }
-
-            // 2) 1.5px 描边（同一条平滑折线，不闭合）
-            let mut stroke_path = PathBuilder::stroke(px(1.5));
-            stroke_path.move_to(points[0]);
-            for pair in points.windows(2) {
-                let (p0, p1) = (pair[0], pair[1]);
-                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
-                stroke_path.curve_to(p1, ctrl);
-            }
-            if let Ok(path) = stroke_path.build() {
-                window.paint_path(path, color);
-            }
+            // 1.5px 描边
+            Line::new()
+                .data(points)
+                .x(move |(i, _): &(usize, f32)| Some(step_x * (*i) as f32))
+                .y(move |(_, v): &(usize, f32)| Some(h * (1.0 - (v / max).clamp(0.0, 1.0))))
+                .stroke(color)
+                .stroke_width(px(1.5))
+                .curve(Curve::Natural)
+                .paint(&bounds, window);
         },
     )
     .size_full()

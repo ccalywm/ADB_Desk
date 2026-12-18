@@ -345,17 +345,21 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 
 ### 3.4d 全局 UI 视觉规范（返工 G3 + 第三轮 P1/P4，零第三方库）
 
-- **自建标题栏（第三轮返工 P1 重写）**：main.rs 用 `TitleBar::window_options()`
-  （appears_transparent）隐藏 Windows 原生标题栏（原生条不跟随应用主题——
-  gpui 的 set_window_appearance 在非 macOS 是 no-op，DWM IMMERSIVE_DARK_MODE
-  对 DirectComposition 窗口无效，实测白条依旧，KI-023）；但**不用组件库
-  TitleBar 包裹工具栏**——它把 children 整个放进 Drag 窗口控制区，Windows
-  下 HTCAPTION 吞掉区内所有按钮点击（KI-024）。title_bar.rs 自建：
-  普通按钮处于正常客户区可点击；仅空白间隔 div（带 .id()）设
-  `window_control_area(Drag)` 拖动窗口；右侧自绘最小化/最大化/关闭按钮
-  各设 Min/Max/Close 区域（gpui NC 命中测试触发原生行为，关闭走
-  WM_CLOSE → on_window_should_close 保存，KI-006 路径不变）；
-  右上角「设置」按钮已移除（与侧栏底部入口重复，返工 P1）。
+- **自建标题栏（第三轮返工 P1 重写 + macOS 适配 M1）**：main.rs 用
+  `TitleBar::window_options()`（appears_transparent）隐藏 Windows 原生标题栏
+  （原生条不跟随应用主题——gpui 的 set_window_appearance 在非 macOS 是
+  no-op，DWM IMMERSIVE_DARK_MODE 对 DirectComposition 窗口无效，实测白条
+  依旧，KI-023）；但**不用组件库 TitleBar 包裹工具栏**——它把 children
+  整个放进 Drag 窗口控制区，Windows 下 HTCAPTION 吞掉区内所有按钮点击
+  （KI-024）。title_bar.rs 自建且**按平台分支**（KI-025）：
+  - 非 macOS：普通按钮处于正常客户区可点击；仅空白间隔 div（带 .id()）设
+    `window_control_area(Drag)` 拖动窗口；右侧自绘最小化/最大化/关闭按钮
+    各设 Min/Max/Close 区域（gpui NC 命中测试触发原生行为，关闭走
+    WM_CLOSE → on_window_should_close 保存，KI-006 路径不变）；
+  - macOS：左内边距 80px 避让系统红绿灯（同 gpui-component
+    TITLE_BAR_LEFT_PADDING），**不渲染**自绘窗口控制按钮（原生红绿灯
+    已覆盖全部窗口控制）；
+  - 右上角「设置」按钮已移除（与侧栏底部入口重复，返工 P1）。
   设备名显示：无线设备（serial 含 IP:端口）追加 `名称 (IP:端口)`
   区分同型号设备（返工 P2）。
 - **夜间柔化**（theme.rs soften_dark_mode）：深色主题底色 neutral-950 纯黑 →
@@ -366,13 +370,15 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/图片粉/音视频紫/
   压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）；状态语义色仍走主题。
 - **按钮尺寸**：全局 xsmall → small（图标按钮 20→24px）。
-- **Win11 任务管理器风格监控条（第三轮返工 P4）**：设备信息页的 CPU/内存/
-  磁盘/网络合并为单行 4 等分横向容器（render_monitor_strip，高 130px，
-  1px #E5E5E5 外框、栏间 1px 竖线、无圆角无间距）；每栏=顶部（6px 主题色
-  圆点+11px 指标名 | 量程上限）+ 左数据区（固定 115px：22px font_thin
-  主数值 + 11px 辅助小字）+ 右图表区（flex_1，canvas + PathBuilder 平滑
-  面积折线：二次贝塞尔、1.5px 描边、linear_gradient 渐变填充 35%→透明、
-  60 点左旧右新、无坐标轴）；主题色 CPU #0078D4/内存 #8764B8/
+- **Win11 任务管理器风格监控条（第三轮返工 P4 + macOS 适配 M2）**：设备信息页
+  的 CPU/内存/磁盘/网络合并为单行 4 等分横向容器（render_monitor_strip，
+  高 130px，1px #E5E5E5 外框、栏间 1px 竖线、无圆角无间距）；每栏=顶部
+  （6px 主题色圆点+11px 指标名 | 量程上限）+ 左数据区（固定 115px：22px
+  font_thin 主数值 + 11px 辅助小字）+ 右图表区（flex_1，平滑面积折线：
+  **gpui_base::plot 官方 Area/Line 原语**——Catmull-Rom 三次贝塞尔、
+  Area 渐变填充 35%→透明 + Line 1.5px 描边，双渲染后端（d3d11/wgpu）
+  验证；KI-025：手写 PathBuilder::curve_to+裸 paint_path 在 macOS wgpu
+  后端不渲染；60 点左旧右新、无坐标轴）；主题色 CPU #0078D4/内存 #8764B8/
   磁盘 #CA5010/网络 #107C10。速率均增量计算：CPU=jiffies 差分、
   网络=/proc/net/dev 全接口累计字节差分、磁盘=/proc/diskstats 整盘
   （mmcblkN/sdX/nvmeXnY，排除分区与 dm-/loop 防重复计数）扇区差分，

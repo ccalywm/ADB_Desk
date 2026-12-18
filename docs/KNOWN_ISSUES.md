@@ -410,3 +410,39 @@
   内核吞掉且无任何日志痕迹，比 KI-015 的静默失效更难察觉）；
   ② 布局重构后必须**逐个按钮**做点击→日志/配置断言的交互验证，
   只看渲染截图无法发现此类事件层缺陷。
+
+## KI-025 macOS 平台两处适配缺失（标题栏红绿灯 + wgpu 路径渲染，已修复）
+
+- **记录日期：** 2026-12-18（第六阶段 macOS 交叉验收，用户实测发现）
+- **问题描述（两处，均为 Windows 单平台开发盲区）：**
+  1. **标题栏（M1）**：macOS 上右上角错误显示 Windows 式最小化/最大化/关闭
+     按钮，且系统红绿灯盖住应用标题。根因：自建标题栏（P1）未按平台分支——
+     macOS 的红绿灯是系统原生按钮（appears_transparent 只隐藏标题文字，
+     红绿灯仍在左上角），自绘 min/max/close 属重复且错位；内容区也没留
+     红绿灯的左内边距（gpui-component 用 TITLE_BAR_LEFT_PADDING=80px）。
+  2. **监控图表（M2）**：设备信息页 CPU/内存/磁盘/网络四栏折线图在 macOS
+     不渲染（数据文字正常）。根因：手写 `PathBuilder::curve_to`（二次贝塞尔）
+     + 裸 `window.paint_path` 的组合在 macOS 的 wgpu 后端 path 光栅化中
+     不产生可见输出（Windows d3d11 后端正常）；**渐变填充本身无问题**
+     （gpui-component 的 AreaChart 同样用渐变 fill 且 macOS 正常，wgpu
+     shader 有 LinearGradient 分支）。
+- **复现条件：** macOS 构建运行（Windows 无法复现）。
+- **影响范围：** ① 全部窗口的标题栏观感与操作（红绿灯遮挡、多余按钮）；
+  ② 设备信息页监控条四张图表。
+- **当前状态：** 已修复（title_bar.rs 平台分支 + device_info.rs 改用官方原语）。
+- **解决方案：**
+  1. M1：`cfg!(target_os = "macos")` 时——容器左内边距 80px 避让红绿灯；
+     窗口控制按钮（min/max/close + 分隔线）整体不渲染（原生红绿灯已覆盖）；
+     非 macOS 行为不变（Windows 回归实测通过：主题/最大化按钮点击生效）。
+  2. M2：图表绘制改用 `gpui_kit::base::plot::shape::{Area, Line}` 官方原语
+     （gpui-component 的 AreaChart/LineChart 内部同款：Catmull-Rom 三次
+     贝塞尔 + Area::paint/Line::paint 管线，双后端验证），Area 画渐变填充
+     （y0=底边）+ Line 画 1.5px 描边；Canvas 外层结构不变。
+- **教训：**
+  1. **涉及窗口 chrome 的代码必须按平台分支**：macOS 红绿灯/Windows 三键/
+     Linux 布局三种形态，不能用单一 Windows 形态直接上 macOS；
+  2. **低层绘图 API（PathBuilder/paint_path）存在后端差异**：优先用组件库/
+     gpui_base 已跨平台验证的高层原语（plot::Area/Line/PathCaches），
+     手写路径必须在所有目标后端实测；
+  3. 无法本地实测的平台，修复以「收敛到已验证代码路径」为原则，
+     并请用户在目标平台复验（本轮已请用户 macOS 复验）。

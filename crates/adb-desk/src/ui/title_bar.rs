@@ -191,7 +191,17 @@ pub fn render(
 
     // 自绘标题栏（返工 P1）：普通按钮在正常客户区可点击；空白间隔设 Drag 拖拽区；
     // 右侧窗口控制按钮各自设对应 WindowControlArea（经 gpui NC 命中测试触发原生行为）。
-    h_flex()
+    //
+    // macOS（返工 M1）：红绿灯是系统原生按钮，appears_transparent 只隐藏标题
+    // 文字、红绿灯仍在左上角（gpui-component 定位在 (9,9)）。故：
+    // ① 左侧留出 80px 内边距（同 gpui-component TITLE_BAR_LEFT_PADDING）
+    //    避免红绿灯盖住「ADB Desk」标题；
+    // ② 不渲染自绘的 min/max/close（那是 Windows/Linux 的形态，macOS 上
+    //    多余且错位）——用 window_controls().minimize/maximize 门控，
+    //    红绿灯已覆盖全部窗口控制。
+    const IS_MACOS: bool = cfg!(target_os = "macos");
+    let left_pad = if IS_MACOS { px(80.) } else { px(8.) };
+    let mut bar = h_flex()
         .w_full()
         .h(px(38.))
         .flex_shrink_0()
@@ -199,9 +209,9 @@ pub fn render(
         .bg(title_bg)
         .border_b_1()
         .border_color(border)
-        // 侧栏折叠开关
+        // 侧栏折叠开关（macOS 下 left_pad 已为红绿灯留位，不再额外 pl）
         .child(
-            div().pl_2().child(
+            div().pl(left_pad).child(
                 Button::new("toggle-sidebar")
                     .small()
                     .ghost()
@@ -301,31 +311,37 @@ pub fn render(
                         root.cycle_theme(window, cx);
                     });
                 }),
-        )
-        .child(div().mx_1().w(px(1.)).h_4().bg(border))
-        // 窗口控制按钮（最小化/最大化/关闭）——各自 window_control_area，
-        // 点击经 gpui NC 命中测试触发原生行为（关闭走 WM_CLOSE → 保存，KI-006）
-        .child(window_button(
-            "win-minimize",
-            IconName::WindowMinimize,
-            WindowControlArea::Min,
-            false,
-            cx,
-        ))
-        .child(window_button(
-            "win-maximize",
-            IconName::WindowMaximize,
-            WindowControlArea::Max,
-            false,
-            cx,
-        ))
-        .child(window_button(
-            "win-close",
-            IconName::WindowClose,
-            WindowControlArea::Close,
-            true,
-            cx,
-        ))
+        );
+    // 窗口控制按钮（最小化/最大化/关闭）仅非 macOS 渲染（返工 M1）：
+    // macOS 有系统原生红绿灯（左上角），无需也不应再画 Windows 式按钮。
+    // 各自 window_control_area，点击经 gpui NC 命中测试触发原生行为
+    // （关闭走 WM_CLOSE → 保存，KI-006）。
+    if !IS_MACOS {
+        bar = bar
+            .child(div().mx_1().w(px(1.)).h_4().bg(border))
+            .child(window_button(
+                "win-minimize",
+                IconName::WindowMinimize,
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(window_button(
+                "win-maximize",
+                IconName::WindowMaximize,
+                WindowControlArea::Max,
+                false,
+                cx,
+            ))
+            .child(window_button(
+                "win-close",
+                IconName::WindowClose,
+                WindowControlArea::Close,
+                true,
+                cx,
+            ));
+    }
+    bar
 }
 
 /// 设备显示名（返工 P2）：无线连接（serial 为 IP:端口）时在名称/别名后追加

@@ -4,13 +4,13 @@
 
 ## 当前状态
 
-- **当前阶段：第七阶段 截图和录屏（待启动）**
+- **当前阶段：第六阶段 macOS 适配修复完成（KI-025），待用户 macOS 复验（Windows 已验收）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
 - 第四阶段：已验收通过（2026-12-16，git 008aad0 / 9544faa / b9fdb1d / 5fcbf37，含两轮返工）
 - 第五阶段：已验收通过（2026-12-17，git 120f1e7 / f5d5e7b / c221c7f / c85278e，含三轮返工）
-- 第六阶段：已验收通过（2026-12-18，git 84992a2 / 8c23379 / b75a3e6，含三轮返工）
+- 第六阶段：Windows 已验收通过（2026-12-18，git 84992a2 / 8c23379 / b75a3e6，含三轮返工）；macOS 适配修复完成待复验（KI-025）
 - 更新日期：2026-12-18
 
 ## 第三阶段已完成任务
@@ -889,6 +889,43 @@ rk3562/Android 13 与 172.16.14.9/18，KI-011/022 纪律全程零 panic）
    debug/release 零警告；测试产物清理（shots 目录、临时拼接文件、
    config theme_mode 还原 system）。
 
+## 第六阶段 macOS 适配返工（2026-12-18，响应用户 macOS 验收反馈两点，KI-025）
+
+用户在 macOS 上验收第三轮返工时发现两点失败（Windows 均正常）：
+① 顶部操作栏显示错误——右上角出现 Windows 式最小化/最大化/关闭按钮，
+且系统红绿灯盖住应用标题；② 设备信息页 CPU/内存/磁盘/网络四栏图表
+不渲染（数据文字正常显示）。
+
+根因与修复（本机无 macOS 环境，以 gpui 源码为依据修复 + Windows 回归验证，
+macOS 效果待用户复验）：
+
+- [x] M1 **标题栏平台分支**：macOS 红绿灯是系统原生按钮
+      （appears_transparent 只隐藏标题文字），自绘 min/max/close 属重复
+      且错位、内容区未留红绿灯边距。修复（title_bar.rs）：
+      `cfg!(target_os = "macos")` 时左内边距 80px 避让红绿灯
+      （同 gpui-component TITLE_BAR_LEFT_PADDING）且不渲染自绘窗口控制
+      按钮；非 macOS 行为完全不变。
+- [x] M2 **监控图表改用官方 plot 原语**：根因是手写
+      `PathBuilder::curve_to`（二次贝塞尔）+ 裸 `window.paint_path`
+      在 macOS 的 wgpu 后端 path 光栅化不产生可见输出（Windows d3d11
+      正常）；渐变填充本身无问题（gpui-component AreaChart 同用渐变且
+      macOS 正常，wgpu shader 有 LinearGradient 分支——源码确认）。
+      修复（device_info.rs area_chart）：改用 `gpui_kit::base::plot::shape`
+      的 `Area`（渐变填充，Catmull-Rom 三次贝塞尔，y0=底边闭合）+
+      `Line`（1.5px 描边）——gpui-component 图表内部同款原语、
+      双后端已验证；视觉规格（60 点/色值/渐变/无坐标轴）不变。
+
+Windows 回归实测（2026-12-18，debug，KI-011 纪律零 panic）：
+四栏图表改用官方原语后仍正常渲染（CPU 蓝 1242px/内存紫 59px/
+磁盘橙 468px/网络绿 44px 像素扫描确认）；主题按钮点击生效
+（theme_mode light→dark，config 断言）；最大化按钮生效
+（IsZoomed False→True，Win32 API 复查后还原）；窗口控制三键/
+侧栏折叠/设备下拉布局不变。测试 90/90、debug/release 零警告；
+config theme_mode 还原 system、shots 清理。
+
+**macOS 效果待用户复验**（本机无 macOS 环境，无法直接实测；修复依据为
+gpui/gpui-component 源码行为分析 + Windows 回归）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -899,10 +936,8 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第六阶段已验收通过（2026-12-18，用户确认）。进入第七阶段：截图和录屏
-（详见 DEVELOPMENT_PLAN.md 第七阶段）**：adb exec-out screencap 截图 +
-预览 + 保存、adb shell screenrecord 录屏 + 状态/时长显示 + 结束自动 pull +
-取消。流程：先读现有代码 → 真机采样命令输出格式 → 给实现方案 → 编码 →
-编译测试零警告 → 真机实测 → 更新文档 → git 提交 → 等验收。
-未经用户确认不得跨阶段实现第八阶段内容。
+**第六阶段 Windows 已验收通过（2026-12-18）；macOS 验收发现两点问题
+（标题栏/图表），已完成适配修复（KI-025，Windows 回归通过），
+等待用户 macOS 复验。** 复验通过后进入第七阶段：截图和录屏
+（详见 DEVELOPMENT_PLAN.md 第七阶段）。未经用户确认不得跨阶段实现。
 

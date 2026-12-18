@@ -450,9 +450,14 @@
   - 每栏三层：顶部（6px 主题色圆点 + 指标名 | 量程上限小字）、
     左数据区固定 115px（22px font_thin 主数值 + 11px 辅助小字，
     固定宽防挤压）、右图表区 flex_1（canvas 绘制）；
-  - 折线：60 点 VecDeque（新前旧后，绘制反转左旧右新）、二次贝塞尔
-    平滑（控制点取相邻点水平中点）、PathBuilder::stroke(1.5px) 描边 +
-    闭合路径 linear_gradient(180°, 主题色35%→透明) 渐变填充；
+  - 折线：60 点 VecDeque（新前旧后，绘制反转左旧右新）。**绘制原语
+    经 macOS 适配（返工 M2）从手写 PathBuilder::curve_to+裸 paint_path
+    改为 gpui_base::plot 官方 `Area`（渐变填充，Catmull-Rom 三次贝塞尔）
+    + `Line`（1.5px 描边）**——gpui-component 的 AreaChart/LineChart
+    内部同款原语，双渲染后端（Windows d3d11 / macOS wgpu）验证；
+    手写 curve_to 在 macOS wgpu 后端不渲染（KI-025）。填充仍用
+    linear_gradient(180°, 主题色35%→透明)（渐变非问题源，官方 AreaChart
+    也用渐变且 macOS 正常）；
   - 主题色硬编码用户指定值：CPU #0078D4 / 内存 #8764B8 /
     磁盘 #CA5010 / 网络 #107C10（gpui::rgb）；
   - 速率全部增量计算：差分 ÷ **实际采样间隔**（Instant 计时，
@@ -463,8 +468,10 @@
     （覆盖层/虚拟设备防重复计数），扇区按内核约定 512B；
   - 量程：百分比栏固定 100%，磁盘/网络取近期峰值动态上限（保底
     1 MB/s / 10 KB/s 防全零扁平）。
-- **原因：** 用户给出精确视觉规格且禁止私引第三方库；canvas+PathBuilder
-  是 gpui 原生低层绘图 API，完全够用且性能可控（每栏每帧 2 条路径）。
+- **原因：** 用户给出精确视觉规格且禁止私引第三方库；gpui_base::plot 的
+  Area/Line 是框架内建原语（非第三方），跨平台渲染已由 gpui-component
+  自身图表验证，比手写低层 path 更稳。
 - **影响：** 原 render_monitor（G6 柱状）与 render_network（接口/流量卡片）
   删除，网络接口 IP 信息并入网络栏辅助小字（动态取首个 UP 接口，
   严禁写死）；domain 新增 parse_diskstats/is_whole_disk + 单测。
+  Windows 回归实测通过（四栏图表色像素齐全，改用官方原语未退化）。
