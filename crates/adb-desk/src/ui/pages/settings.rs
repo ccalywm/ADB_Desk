@@ -153,7 +153,7 @@ fn render_adb_section(
                 } else {
                     IconName::Circle
                 })
-                .xsmall()
+                .small()
                 .text_color(if is_chosen {
                     hsla(0.38, 0.72, 0.45, 1.0)
                 } else {

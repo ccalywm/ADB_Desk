@@ -4,13 +4,13 @@
 
 ## 当前状态
 
-- **当前阶段：第六阶段 设备信息和 ADB 终端开发完成、经首轮返工、真机实测通过（2026-12-17），待用户验收**
+- **当前阶段：第六阶段 设备信息和 ADB 终端开发完成、经两轮返工、真机实测通过（2026-12-18），待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
 - 第四阶段：已验收通过（2026-12-16，git 008aad0 / 9544faa / b9fdb1d / 5fcbf37，含两轮返工）
 - 第五阶段：已验收通过（2026-12-17，git 120f1e7 / f5d5e7b / c221c7f / c85278e，含三轮返工）
-- 更新日期：2026-12-17
+- 更新日期：2026-12-18
 
 ## 第三阶段已完成任务
 
@@ -717,6 +717,105 @@ KI-011 纪律全程零 panic）：
 价值/开销比低暂缓）、网络实时速率（同上，当前为开机以来累计值）、
 终端交互命令（stdin 已设 null，如 top 类交互命令不适用——非目标场景）。
 
+## 第六阶段第二轮返工（2026-12-18，响应用户第二轮反馈七点）
+
+用户反馈：① 文件管理本地 PC 端要能删除文件、改文件名；② 左右两栏多选后
+拖拽只传第一个文件（只有从系统资源管理器外部拖入多个才成功）；③ 操作按钮
+偏小、图标黑白无彩色、夜间模式黑底白字亮瞎眼（参考 Argus 但不引入其代码，
+需引入第三方库必须先询问，尤其 js 相关）；④ 应用管理启动 app 后左边进程
+状态不刷新仍显示"未运行"；⑤ 设备信息自动刷新新增 1/2/3 秒档、默认 1 秒
+（5 秒太长）；⑥ 设备信息新增内存/CPU 监控图表（仿 Android Studio / Argus）；
+⑦ 存储分区里 /data 与 /storage/emulated 数据一模一样应去重，并给出总存储大小。
+
+整改内容：
+
+- [x] G1 **本地文件删除 + 重命名**：删除按钮（confirm_delete_local，二次确认）
+      本已存在；新增本地重命名（open_rename_local_dialog + rename_local，
+      与设备端重命名同款交互，仅支持单个条目，名称含路径分隔符则拒绝）。
+      本地工具栏补齐 重命名 按钮（Pencil 图标），与设备端能力对齐。
+- [x] G2 **多选拖拽只传第一个的 bug**：根因是行级 on_drag 负载恒为
+      `vec![单条目]`——多选时拖任一行只带该行。修复：当被拖行属于多选集
+      （选中数 >1）时，负载携带**全部选中条目**（设备栏遍历 device_rows、
+      本地栏遍历 local_rows 过滤 selected），单选时仍只带当前行。
+      拖放消费端（drop_upload_local/drop_download_device）本就遍历负载全部
+      路径，故修复负载即修复整链路。多选拖拽与多选上传/下载按钮共用
+      local_selected/device_selected 集合（上传按钮路径实测两文件均传输成功）。
+- [x] G3 **UI 现代化（零第三方库）**：
+      - 夜间柔化（theme.rs soften_dark_mode）：深色主题底色由 neutral-950
+        纯黑抬到深冷灰 #1b1d21、正文由 neutral-50 纯白降到柔和灰白 #d6dae0、
+        次级文字/边框/悬停/选中相应调亮，对比度从 ~20:1 收敛到 ~11:1
+        （仍远高于 WCAG AA 4.5:1）；浅色模式不动。
+      - 自绘标题栏（main.rs TitleBar::window_options + title_bar.rs 用组件库
+        TitleBar 包装工具栏）：Windows 原生标题栏不跟随应用主题（gpui 的
+        set_window_appearance 在非 macOS 是 no-op，DWM IMMERSIVE_DARK_MODE
+        对 DirectComposition 窗口无效，实测白条依旧），改用 appears_transparent
+        隐藏原生条 + 组件自绘（深浅色随主题，窗口控制按钮/拖拽/缩放内建，
+        Argus 同款方案）。
+      - 彩色图标：侧栏 8 模块图标按色相着色（ModulePage::icon_color）；
+        文件类型图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/
+        图片粉/音视频紫/压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）。
+      - 按钮加大：全局 xsmall → small（图标按钮 20→24px，文字按钮同步）。
+- [x] G4 **启动应用后 PID 不刷新**：根因是 am start 返回时应用进程往往还没
+      完成 fork，立即 pidof 必为空。refresh_pid 增加 expect_running 参数——
+      启动后以 500ms 间隔重试至多 6 次（3 秒短窗口，用户操作触发的一次性
+      有界等待，非常驻轮询），查到 PID 即停；停止后仍单次查询。
+- [x] G5 **自动刷新 1/2/3 秒档 + 默认 1 秒**：MIN_AUTO_REFRESH_SECS 5→1，
+      间隔下拉 [5,10,30,60]→[1,2,3,5,10,30]，default_device_info_refresh_secs
+      10→1。（注：1 秒刷新仍受"上一轮未完成则跳过"保护，命令不堆积；
+      dumpsys battery/SurfaceFlinger 单次开销毫秒级，1 秒间隔可接受。）
+- [x] G6 **CPU/内存监控图表（自绘 canvas，零第三方库）**：新增
+      ui/pages/device_info.rs render_monitor——gpui 原生 canvas 逐柱
+      fill 绘制滚动时序 sparkline（参考 Android Studio Profiler 形态，
+      新样本从右进入，有界 120 点）。CPU 占用率用相邻两次 /proc/stat
+      快照差分（cpu_usage_percent，零额外命令、复用自动刷新周期）；
+      内存占用率 (total-available)/total（memory_used_percent）。
+      domain 层新增 parse_proc_stat/cpu_usage_percent/memory_used_percent
+      + 单测；DynamicInfo 加 cpu_ticks 字段；页面加 cpu_history/mem_history
+      环形缓冲（切设备清空）；CPU 需两次采样，首个刷新周期后开始出图。
+- [x] G7 **存储去重 + 总存储汇总**：parse_df 按 (total,used,avail) 三元组
+      去重——/data、/storage/emulated、/sdcard 是同一物理存储（后者是
+      /data/media 的 FUSE 视图，df 报告容量完全一致），只保留首个（/data
+      块设备行最先）。新增 internal_storage 取 /data 为内部存储总量
+      （无 /data 时退化为最大分区）；存储卡片首行显示「内部存储 总量汇总」，
+      下方列去重后的各分区明细。
+
+## 第六阶段第二轮返工真机实测（2026-12-18，debug，172.16.14.9:5555 =
+rk3568/Android 11，KI-011 纪律全程零 panic，KI-022 验证纪律）
+
+1. **G4 启动刷新**：应用管理搜索 com.android.settings（设备端 pidof 确认
+   未运行）→ 点启动 → 日志「已启动应用：com.android.settings（组件
+   .Settings）」→ 详情面板 PID 徽标与列表进程列**自动刷新为运行中 PID
+   26369**（与设备端 pidof 一致，OCR 确认）；停止路径单次查询不受影响。
+2. **G1 本地重命名**：文件管理本地栏选中 g2_drag_a.txt → 点重命名按钮 →
+   日志「打开本地重命名对话框」→ 对话框内改名 g2_drag_a_renamed.txt 回车 →
+   **磁盘确认文件已改名**（原文件消失、新文件存在）+ 操作日志「已重命名」。
+3. **G2 多选拖拽/上传**：本地栏 Ctrl 多选 g2_drag_a/b.txt（两行高亮
+   rgb 245 确认多选态）→ 上传按钮 → 传输任务#6/#7 **两个文件都传输**
+   （设备端 /sdcard/DCIM 确认两文件存在、内容一致），证明多选集携带多项；
+   拖拽负载修复与上传共用同一 local_selected 集合（拖放合成不可靠，
+   KI-015，完整拖拽留用户手动确认）。
+4. **G5 刷新间隔**：config refresh_secs=1、auto_refresh 开启后每 ~1 秒
+   采集一次（日志时序）；离开设备信息页自动停止（切到文件管理后采集
+   总数停在 9235 不再增长，deactivate 生效，约束 3.4-9）。
+5. **G6 监控图表**：自动刷新积累后 CPU（蓝色）/内存（暖色）柱状 sparkline
+   渲染（像素扫描：CPU 蓝 3464px、内存暖 2348px，随刷新增长）；
+   标题行显示当前 CPU%/内存% 数值；切设备清空历史重新积累。
+6. **G7 存储去重**：存储卡片首行「内部存储 3.7GB/10.1GB（36%，剩 6.3GB）」，
+   下方 /metadata、/cache 等分区明细，**无重复的 /storage/emulated 行**
+   （与 /data 同容量已去重，OCR 确认）。
+7. **G3 UI 现代化**：深色模式背景 rgb(29,30,32)≈#1b1d21（非纯黑）、
+   自绘标题栏「ADB Desk」随主题深色（无原生白条）、侧栏 8 图标彩色
+   （像素扫描多色相：蓝/琥珀/橙等）、文件类型图标按扩展名着色、
+   按钮 small 尺寸布局不塌（各页面截图确认）。
+8. 测试 88/88（第二轮返工新增 4 个：cpu占用率差分、内存占用率、
+   df同存储多挂载点去重、内部存储总量无data取最大）；debug/release 零警告；
+   测试产物清理（设备端 g2_drag 测试文件删除、本地测试文件删除、
+   config auto_refresh 还原 false、shots 目录移除）。
+
+第六阶段第二轮返工后仍未实现项：进程列表 CPU 占用率列（G6 已做整机 CPU
+监控，单进程占用需 per-pid 差分，暂缓）、网络实时速率（当前累计值）、
+终端交互命令（stdin=null）。
+
 
 ## 已知问题
 
@@ -728,6 +827,6 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第六阶段开发完成、经首轮返工（四点反馈）并真机实测通过（2026-12-17），
-等待用户验收。** 验收通过后进入第七阶段：截图和录屏
+**第六阶段开发完成、经两轮返工（首轮四点 + 第二轮七点反馈）并真机实测通过
+（2026-12-18），等待用户验收。** 验收通过后进入第七阶段：截图和录屏
 （详见 DEVELOPMENT_PLAN.md 第七阶段）。未经用户确认不得跨阶段实现。

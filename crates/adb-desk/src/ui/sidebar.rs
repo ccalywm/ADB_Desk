@@ -20,8 +20,11 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
     let menu = SidebarMenu::new().children(
         ModulePage::nav_items().into_iter().map(|module| {
             let root = root.clone();
+            // 彩色导航图标（返工 G3：参考现代 IDE 侧栏，固定色相在深浅主题下
+            // 均清晰可辨；SidebarMenuItem 直接渲染 Icon 子元素，配色得以保留）
+            let colored_icon = Icon::new(module.icon()).text_color(module.icon_color());
             SidebarMenuItem::new(module.title())
-                .icon(module.icon())
+                .icon(colored_icon)
                 .active(module == active)
                 .on_click(move |_, window, cx| {
                     // on_click 回调自带 window 参数，直接传入；

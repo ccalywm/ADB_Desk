@@ -26,7 +26,7 @@ pub fn placeholder(title: &str, stage: &str, features: &[&str]) -> AnyElement {
                 .py_1()
                 .rounded_md()
                 .bg(badge_bg)
-                .child(Icon::new(IconName::Info).xsmall())
+                .child(Icon::new(IconName::Info).small())
                 .child(
                     Label::new(format!("占位页面 · 计划于{stage}实现 · 当前未实现任何真实功能"))
                         .text_sm(),
@@ -38,7 +38,7 @@ pub fn placeholder(title: &str, stage: &str, features: &[&str]) -> AnyElement {
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(Icon::new(IconName::CircleDot).xsmall().mt(gpui::px(3.)))
+                    .child(Icon::new(IconName::CircleDot).small().mt(gpui::px(3.)))
                     .child(Label::new(*f).text_sm())
             })),
         )

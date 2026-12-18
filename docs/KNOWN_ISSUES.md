@@ -347,3 +347,24 @@
      避开数据区（列表/计时器）；
   4. 拿不准时用 `has_active_dialog` 类 API 的日志断言兜底
      （open_alert_dialog 返回 DialogId + active 状态打日志）。
+
+## KI-023 Windows 原生标题栏不跟随 gpui 应用内主题（已规避：自绘 TitleBar）
+
+- **记录日期：** 2026-12-18（第六阶段第二轮返工 G3，用户反馈夜间模式刺眼时深挖）
+- **问题描述：** 应用内切到深色主题后，Windows 原生标题栏仍是白条。
+  两个常规手段都无效：① gpui 的 `App::set_window_appearance` 在非 macOS
+  平台是 no-op（源码确认）；② 直接调 DWM `DWMWA_USE_IMMERSIVE_DARK_MODE`
+  （attr 20/19 都试）返回 hr=0 成功，但标题栏像素仍是 255,255,255——
+  gpui-pre-windows 创建窗口时按系统外观调用过 configure_dwm_dark_mode，
+  且窗口用 DirectComposition 渲染，事后改属性不触发重绘。
+- **复现条件：** Windows + 系统浅色 + 应用内深色主题。
+- **影响范围：** 全部窗口的原生标题栏区域（约顶部 32px 白条）。
+- **当前状态：** 已规避（放弃改原生标题栏，改为隐藏它）。
+- **解决方案：** 与 Argus（同 gpui-kit 栈的参考项目）同款：
+  `WindowOptions = TitleBar::window_options()`（appears_transparent=true）
+  隐藏原生标题栏，工具栏用组件库 `TitleBar` 包装——自绘条随主题着色，
+  最小化/最大化/关闭按钮、拖拽移动、边缘缩放由组件与 gpui 内建
+  （hide_title_bar 模式下 NCHITTEST/NCCALCSIZE 自行处理，源码确认）。
+  实测深色模式标题栏区 rgb(33,34,37) 与内容区一体。
+- **教训：** 改窗口 chrome 外观优先找组件库既有方案（TitleBar），
+  平台 API 的"返回成功"不等于"视觉生效"，必须像素级验证。

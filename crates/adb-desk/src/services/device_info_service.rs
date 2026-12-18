@@ -18,9 +18,10 @@ use thiserror::Error;
 
 use crate::domain::device_info::{
     parse_battery, parse_cpu_cores, parse_df, parse_ip_addr, parse_meminfo, parse_net_dev,
-    parse_ps, parse_refresh_rate, parse_stat_f, parse_uptime_secs, parse_wm_density,
-    parse_wm_size, static_info_from_props, BatteryInfo, DeviceStaticInfo, DfEntry, DisplayInfo,
-    FsCapacity, MemoryInfo, NetDevStats, NetInterface, ProcessEntry,
+    parse_proc_stat, parse_ps, parse_refresh_rate, parse_stat_f, parse_uptime_secs,
+    parse_wm_density, parse_wm_size, static_info_from_props, BatteryInfo, CpuTicks,
+    DeviceStaticInfo, DfEntry, DisplayInfo, FsCapacity, MemoryInfo, NetDevStats, NetInterface,
+    ProcessEntry,
 };
 use crate::services::adb::{AdbError, AdbService};
 
@@ -35,8 +36,8 @@ pub enum DeviceInfoError {
 
 /// 查询类命令超时。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
-/// 自动刷新间隔下限（秒；防误配置导致频繁 dumpsys）。
-pub const MIN_AUTO_REFRESH_SECS: u32 = 5;
+/// 自动刷新间隔下限（秒；返工 G5：用户明确要求 1 秒档监控）。
+pub const MIN_AUTO_REFRESH_SECS: u32 = 1;
 
 /// 动态信息快照（一次刷新的聚合产物；单项失败不阻塞其余项——
 /// 工控板/定制 ROM 上部分命令可能不可用，字段保持 None 展示为"不可用"）。
@@ -56,6 +57,9 @@ pub struct DynamicInfo {
     pub uptime_secs: Option<f64>,
     /// 进程列表（ps -A）
     pub processes: Vec<ProcessEntry>,
+    /// CPU 累计 jiffies 快照（/proc/stat 首行；返工 G6：
+    /// 页面用相邻两次快照差分计算占用率并推入历史环形缓冲）
+    pub cpu_ticks: Option<CpuTicks>,
     /// 单项采集失败的中文说明（展示在对应卡片，不影响其余）
     pub partial_errors: Vec<String>,
 }
@@ -189,6 +193,11 @@ impl DeviceInfoService {
         match self.shell(serial, "cat /proc/uptime").await {
             Ok(out) => info.uptime_secs = parse_uptime_secs(&out),
             Err(err) => info.partial_errors.push(format!("开机时长读取失败：{err}")),
+        }
+        // CPU 累计 jiffies（返工 G6：监控图表数据源；只取首行，开销微秒级）
+        match self.shell(serial, "head -1 /proc/stat").await {
+            Ok(out) => info.cpu_ticks = parse_proc_stat(&out),
+            Err(err) => info.partial_errors.push(format!("CPU 采样读取失败：{err}")),
         }
         // 进程列表
         match self.shell(serial, "ps -A").await {

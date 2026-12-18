@@ -322,7 +322,7 @@ impl AppsView {
                             cx,
                             format!("已启动应用：{package}"),
                         );
-                        view.refresh_pid(cx);
+                        view.refresh_pid(true, cx);
                     }
                     Err(err) => {
                         // 失败原因（含 ADB 原始输出全文）同时进状态栏与右上角通知（整改 #4）
@@ -361,7 +361,7 @@ impl AppsView {
                             cx,
                             format!("已强制停止：{package}"),
                         );
-                        view.refresh_pid(cx);
+                        view.refresh_pid(false, cx);
                     }
                     Err(err) => {
                         view.error = Some(err.to_string().into());
@@ -636,13 +636,31 @@ impl AppsView {
     }
 
     /// 刷新选中应用的 PID（启动/停止后更新运行状态显示）。
-    fn refresh_pid(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// 返工 G4（用户反馈：启动后进程列仍显示「未运行」）：`am start` 返回时
+    /// 应用进程往往还没完成 fork（pidof 为空），立即查询必然扑空。
+    /// expect_running=true（启动后）时以 500ms 间隔重试至多 6 次（3 秒短窗口，
+    /// 用户操作触发的一次性有界等待，非常驻轮询）；查到即停。
+    /// expect_running=false（停止后）单次查询即可。
+    fn refresh_pid(&mut self, expect_running: bool, cx: &mut Context<Self>) {
         let Some((serial, package)) = self.target() else {
             return;
         };
         let service = self.service.clone();
         cx.spawn(async move |this, cx| {
-            let pid = service.pid_of(&serial, &package).await;
+            let attempts = if expect_running { 6 } else { 1 };
+            let mut pid = None;
+            for i in 0..attempts {
+                if i > 0 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                }
+                pid = service.pid_of(&serial, &package).await;
+                if pid.is_some() || !expect_running {
+                    break;
+                }
+            }
             let _ = this.update(cx, |view, cx| {
                 if let Some(pkg) = view.packages.iter_mut().find(|p| p.package == package) {
                     pkg.pid = pid;
@@ -1126,7 +1144,7 @@ impl Render for AppsView {
                     // 批量卸载勾选框（点击勾选也会经行 on_click 选中该行，无副作用）
                     .child(
                         Checkbox::new(SharedString::from(format!("app-check-{name}")))
-                            .xsmall()
+                            .small()
                             .checked(is_checked)
                             .on_change(move |value, _, cx| {
                                 let _ = check_weak.update(cx, |view, cx| {
@@ -1142,7 +1160,7 @@ impl Render for AppsView {
                         } else {
                             IconName::AppWindow
                         })
-                        .xsmall()
+                        .small()
                         .text_color(if pkg.disabled || pkg.is_system {
                             muted_fg
                         } else {
@@ -1202,7 +1220,7 @@ impl Render for AppsView {
                         .border_color(border)
                         // 勾选列占位（与行内 Checkbox 宽度对齐）
                         .child(div().w(px(16.)).flex_none())
-                        .child(Icon::new(IconName::AppWindow).xsmall().text_color(muted_fg))
+                        .child(Icon::new(IconName::AppWindow).small().text_color(muted_fg))
                         .child(
                             Label::new("包名")
                                 .text_xs()
@@ -1283,7 +1301,7 @@ impl Render for AppsView {
             .child(
                 Button::new("apps-refresh")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::RefreshCw)
                     .label("刷新")
                     .disabled(loading)
@@ -1294,7 +1312,7 @@ impl Render for AppsView {
             .child(
                 Button::new("apps-scope")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Funnel)
                     .label(scope_label)
                     .dropdown_caret(true)
@@ -1324,14 +1342,14 @@ impl Render for AppsView {
             .child(
                 div()
                     .w(px(200.))
-                    .child(Input::new(&self.search).xsmall().cleanable(true)),
+                    .child(Input::new(&self.search).small().cleanable(true)),
             )
             .when(checked_count > 0, |this| {
                 this.child(div().w(px(8.)))
                     .child(
                         Button::new("apps-check-all")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(if all_checked {
                                 IconName::SquareCheck
                             } else {
@@ -1354,7 +1372,7 @@ impl Render for AppsView {
                     .child(
                         Button::new("apps-check-clear")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label("清空勾选")
                             .on_click(move |_, _, cx| {
                                 let _ = weak_check_clear.update(cx, |view, cx| {
@@ -1365,7 +1383,7 @@ impl Render for AppsView {
                     .child(
                         Button::new("apps-batch-uninstall")
                             .danger()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Trash)
                             .label(format!("卸载选中（{checked_count}）"))
                             .tooltip("批量卸载勾选的应用（二次确认后逐个执行）")
@@ -1380,7 +1398,7 @@ impl Render for AppsView {
             .child(
                 Button::new("apps-install")
                     .primary()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Upload)
                     .label("安装 APK")
                     .tooltip("选择一个或多个 APK 安装（多选按 Split APK 处理，覆盖安装保留数据）")
@@ -1425,7 +1443,7 @@ impl Render for AppsView {
                         .min_w_0()
                         .gap_1()
                         .items_center()
-                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                        .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
                         .child(
                             Label::new(err.to_string())
                                 .text_xs()
@@ -1528,7 +1546,7 @@ impl AppsView {
             .child(
                 Button::new("app-launch")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Play)
                     .label("启动")
                     .disabled(is_disabled)
@@ -1539,7 +1557,7 @@ impl AppsView {
             .child(
                 Button::new("app-stop")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Square)
                     .label("停止")
                     .tooltip("am force-stop 强制停止应用进程")
@@ -1551,7 +1569,7 @@ impl AppsView {
             .child(
                 Button::new("app-export")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Download)
                     .label("导出")
                     .tooltip("导出 APK 到本地下载目录（split 应用逐个导出，进度见底部任务面板）")
@@ -1563,7 +1581,7 @@ impl AppsView {
             .child(if is_disabled {
                 Button::new("app-enable")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::CirclePower)
                     .label("启用")
                     .tooltip("pm enable 恢复应用（数据保留）")
@@ -1575,7 +1593,7 @@ impl AppsView {
             } else {
                 Button::new("app-disable")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Ban)
                     .label("停用")
                     .tooltip("pm disable-user 停用应用（数据保留，可启用恢复）：需二次确认")
@@ -1588,7 +1606,7 @@ impl AppsView {
             .child(
                 Button::new("app-clear")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Eraser)
                     .label("清数据")
                     .tooltip("危险操作：需二次确认")
@@ -1600,7 +1618,7 @@ impl AppsView {
             .child(
                 Button::new("app-uninstall")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Trash)
                     .label("卸载")
                     .tooltip("危险操作：需二次确认")
@@ -1701,7 +1719,7 @@ impl AppsView {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .child(Icon::new(IconName::Package).xsmall().text_color(muted_fg))
+                    .child(Icon::new(IconName::Package).small().text_color(muted_fg))
                     .child(
                         Label::new(package)
                             .text_sm()
@@ -1841,7 +1859,7 @@ impl AppsView {
                             this.child(
                                 Button::new(SharedString::from(format!("copy-field-{ix}")))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Copy)
                                     .tooltip("复制原始值")
                                     .on_click(move |_, window, cx| {
@@ -1898,7 +1916,7 @@ impl AppsView {
                             .child(
                                 Button::new(SharedString::from(format!("copy-apk-path-{ix}")))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Copy)
                                     .tooltip("复制设备端原始路径")
                                     .on_click(move |_, window, cx| {
@@ -1940,7 +1958,7 @@ impl AppsView {
                     .w_full()
                     .gap_1()
                     .items_center()
-                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(Icon::new(icon).small().text_color(color))
                     .child(
                         Label::new(name.clone())
                             .text_xs()
@@ -1998,7 +2016,7 @@ impl AppsView {
                         this.child(
                             Button::new("copy-all-permissions")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Copy)
                                 .label("复制全部")
                                 .tooltip("复制权限名与授予状态列表")

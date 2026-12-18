@@ -631,7 +631,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-history")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Clock)
                     .label(format!("历史（{}）", history_snapshot.len()))
                     .dropdown_caret(true)
@@ -667,7 +667,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-favorites")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Star)
                     .label(format!("收藏（{}）", favorites_snapshot.len()))
                     .dropdown_caret(true)
@@ -699,7 +699,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-templates")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ListOrdered)
                     .label("模板")
                     .dropdown_caret(true)
@@ -723,7 +723,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-fav-add")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Star)
                     .tooltip("收藏/取消收藏输入框中的当前命令")
                     .on_click(move |_, window, cx| {
@@ -733,7 +733,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-copy")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Copy)
                     .tooltip("复制全部输出")
                     .on_click(move |_, window, cx| {
@@ -743,7 +743,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-clear")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Trash)
                     .tooltip("清空输出")
                     .on_click(move |_, _, cx| {
@@ -800,12 +800,12 @@ impl Render for TerminalView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.command_input).xsmall()),
+                    .child(Input::new(&self.command_input).small()),
             )
             .child(
                 Button::new("term-exec")
                     .primary()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Play)
                     .label("执行")
                     .disabled(running)
@@ -816,7 +816,7 @@ impl Render for TerminalView {
             .child(
                 Button::new("term-cancel")
                     .danger()
-                    .xsmall()
+                    .small()
                     .icon(IconName::CircleX)
                     .label("取消")
                     .tooltip("终止运行中的命令进程")
@@ -845,14 +845,14 @@ impl Render for TerminalView {
             .child(
                 div()
                     .w(px(260.))
-                    .child(Input::new(&self.package_input).xsmall()),
+                    .child(Input::new(&self.package_input).small()),
             )
             .when(running, |this| {
                 this.child(
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(Icon::new(IconName::LoaderCircle).xsmall().text_color(warning))
+                        .child(Icon::new(IconName::LoaderCircle).small().text_color(warning))
                         .child(Label::new("命令执行中…").text_xs().text_color(warning)),
                 )
             });

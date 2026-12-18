@@ -86,7 +86,7 @@ pub fn render(
         .suffix(
             Button::new("collapse-bottom-panel")
                 .ghost()
-                .xsmall()
+                .small()
                 .icon(IconName::ChevronDown)
                 .tooltip("收起面板")
                 .on_click(move |_, _, cx| {
@@ -175,7 +175,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                     let transfers = transfers.clone();
                     Button::new("clear-finished-tasks")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Trash)
                         .label("清空已完成")
                         .on_click(move |_, _, cx| {
@@ -231,7 +231,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(Icon::new(dir_icon).xsmall().text_color(status_color))
+                        .child(Icon::new(dir_icon).small().text_color(status_color))
                         .child(
                             Label::new(task.display_name.clone())
                                 .text_sm()
@@ -263,7 +263,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                             this.child(
                                 Button::new(SharedStringId::cancel(task_id))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Close)
                                     .tooltip("取消传输")
                                     .on_click(move |_, _, cx| {
@@ -277,7 +277,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                             this.child(
                                 Button::new(SharedStringId::retry(task_id))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RotateCcw)
                                     .tooltip("重试")
                                     .on_click(move |_, _, cx| {
@@ -304,7 +304,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .child(Icon::new(IconName::ArrowRight).xsmall().text_color(muted_fg).flex_none())
+                        .child(Icon::new(IconName::ArrowRight).small().text_color(muted_fg).flex_none())
                         .child(
                             Label::new(target)
                                 .text_xs()
@@ -319,7 +319,7 @@ fn render_task_list(transfers: Entity<TransferCenter>, cx: &App) -> impl IntoEle
                     this.child(
                         Progress::new(SharedStringId::progress(task_id))
                             .value(progress.unwrap_or(0.0) * 100.0)
-                            .xsmall(),
+                            .small(),
                     )
                 })
                 // 失败原因
@@ -383,7 +383,7 @@ fn render_operation_log(
                     let log = operation_log.clone();
                     Button::new("clear-oplog")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::Trash)
                         .label("清空记录")
                         .on_click(move |_, _, cx| {
@@ -418,7 +418,7 @@ fn render_operation_log(
                         .flex_none()
                         .truncate(),
                 )
-                .child(Icon::new(icon).xsmall().text_color(color).mt(px(2.)).flex_none())
+                .child(Icon::new(icon).small().text_color(color).mt(px(2.)).flex_none())
                 .child(
                     Label::new(level_label(entry.level))
                         .text_xs()

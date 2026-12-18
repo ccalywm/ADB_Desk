@@ -47,7 +47,7 @@ ADB_Desk/
         ├── Cargo.toml
         ├── build.rs             # Windows 主线程栈 16MB（KI-012：gpui 深渲染栈需求）
         └── src/
-            ├── main.rs          # 入口：tracing → application().run → open_window
+            ├── main.rs          # 入口：tracing → application().run → open_window（TitleBar::window_options 隐藏原生标题栏）
             ├── config.rs        # AppConfig：TOML 读写（主题/窗口/侧栏/面板/adb_path/设备别名收藏）
             ├── domain/          # Domain 层：纯模型与解析，不依赖 gpui，可独立单测
             │   ├── mod.rs
@@ -77,11 +77,12 @@ ADB_Desk/
             └── ui/              # Presentation 层
                 ├── mod.rs
                 ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView 懒创建 + DirPickerView/OperationLog 长驻
-                ├── title_bar.rs     # 顶部工具栏（真实设备状态/折叠开关/主题/设置）
-                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块 + 设置）
+                ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
+                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
                 ├── dir_picker.rs    # 自绘目录选择器浮层（Root 长驻持有，应用管理导出/设置页共用，整改 #6/#8）
-                ├── theme.rs         # ThemeModeChoice → Theme::change 封装
+                ├── icon_colors.rs   # 文件类型图标调色板（按扩展名分类着色，返工 G3）
+                ├── theme.rs         # ThemeModeChoice → Theme::change 封装 + 夜间柔化（返工 G3）
                 └── pages/           # 各模块页面
                     ├── mod.rs           # ModulePage 枚举 + PageContext/RootSnapshot + render 分发
                     ├── placeholder.rs   # 占位页公共构建（明确标注未实现）
@@ -89,7 +90,7 @@ ADB_Desk/
                     ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
                     ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
                     ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
-                    ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+进程列表+网络+自动刷新）
+                    ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+CPU内存监控图表+进程列表+网络+自动刷新1~30秒）
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
                     ├── capture.rs       # 模块G（第七阶段）
                     ├── scrcpy.rs        # 模块I（第八阶段）
@@ -295,14 +296,22 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
      + wm size / wm density + dumpsys SurfaceFlinger | grep refresh
        （设备端 grep 过滤，回传体积从数百 KB 降到一行）
   → 动态信息（手动刷新 / 用户开启的自动刷新）：
-     cat /proc/meminfo + stat -f /data + df -k（白名单分区，返工 F2）
+     cat /proc/meminfo + stat -f /data + df -k（白名单分区去重，返工 F2/G7）
      + dumpsys battery + ip -4 addr + cat /proc/net/dev + /proc/uptime + ps -A
+     + head -1 /proc/stat（CPU 累计 jiffies，返工 G6）
      单项失败进 partial_errors（工控板缺电池/无权限时其余照常展示）
+  → 存储去重（返工 G7）：/data、/storage/emulated、/sdcard 是同一物理存储
+     （FUSE 视图，df 容量三元组一致），parse_df 按 (total,used,avail) 去重
+     只留 /data；internal_storage 取 /data 为内部存储总量（无则最大分区）
+  → CPU/内存监控（返工 G6）：页面持 cpu_history/mem_history 环形缓冲
+     （有界 120 点，切设备清空）；CPU 占用率用相邻两次 /proc/stat 快照差分
+     （cpu_usage_percent，零额外命令、复用刷新周期），内存 (total-available)/total；
+     render_monitor 用 gpui 原生 canvas 逐柱 fill 自绘 sparkline（零第三方图表库）
   → 结束进程：应用进程（名含点号）走 am force-stop <包名>（返工 F1：
      shell 用户 kill 应用进程必 Operation not permitted）；
      非应用进程走 kill，权限不足返回中文解释 + 原始输出保留
-  → 自动刷新：用户显式开启的监控语义（非无条件轮询），间隔下拉 5/10/30/60 秒
-     钳制 ≥5 秒（MIN_AUTO_REFRESH_SECS，防频繁 dumpsys）；代际号防旧任务竞态；
+  → 自动刷新：用户显式开启的监控语义（非无条件轮询），间隔下拉 1/2/3/5/10/30 秒
+     钳制 ≥1 秒（MIN_AUTO_REFRESH_SECS，返工 G5：默认 1 秒）；代际号防旧任务竞态；
      离开页面 deactivate（递增代际号）停止采集（约束 3.4-9）；
      上一轮未完成时跳过本轮（防命令堆积）
 ```
@@ -332,6 +341,22 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 - 历史（100 条）/收藏（toggle）持久化到 config [terminal]（低频写盘，D-009）；
   模板 11 条内置（变量占位，点击填充输入框不直接执行）。
 
+### 3.4d 全局 UI 视觉规范（返工 G3，零第三方库）
+
+- **自绘标题栏**：main.rs 用 `TitleBar::window_options()`（appears_transparent）
+  隐藏 Windows 原生标题栏（原生条不跟随应用主题——gpui 的 set_window_appearance
+  在非 macOS 是 no-op，DWM IMMERSIVE_DARK_MODE 对 DirectComposition 窗口无效，
+  实测白条依旧），工具栏由组件库 `TitleBar` 包装（title_bar.rs），
+  窗口控制按钮/拖拽移动/边缘缩放由组件与 gpui 内建（Argus 同款方案）。
+- **夜间柔化**（theme.rs soften_dark_mode）：深色主题底色 neutral-950 纯黑 →
+  深冷灰 #1b1d21、正文 neutral-50 纯白 → 柔和灰白 #d6dae0，对比度 ~20:1 收敛到
+  ~11:1（仍高于 WCAG AA 4.5:1）；必须在 Theme::change 之后单独 Theme::update
+  （change 会用注册主题覆盖全部颜色）；浅色模式不动。
+- **彩色图标**：侧栏 8 模块图标按色相着色（ModulePage::icon_color）；文件类型
+  图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/图片粉/音视频紫/
+  压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）；状态语义色仍走主题。
+- **按钮尺寸**：全局 xsmall → small（图标按钮 20→24px）。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -349,7 +374,7 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   `[terminal]`（TerminalConfig 子表：history 命令历史 100 条上限 +
   favorites 收藏 + history_limit，第六阶段新增）、
   `[device_info]`（DeviceInfoConfig 子表：auto_refresh 默认关闭 +
-  refresh_secs 默认 10 秒、服务层钳制 ≥5，第六阶段新增）、
+  refresh_secs 默认 1 秒、服务层钳制 ≥1，第六阶段新增，返工 G5）、
   `devices`（序列号 → {alias, favorite}）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/

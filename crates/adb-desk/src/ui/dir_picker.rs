@@ -192,7 +192,7 @@ impl Render for DirPickerView {
                         let path = path.clone();
                         Button::new(SharedString::from(format!("picker-quick-{}", label)))
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Folder)
                             .label(label.clone())
                             .on_click(move |_, _, cx| {
@@ -221,7 +221,7 @@ impl Render for DirPickerView {
                         let _ =
                             weak.update(cx, |view, cx| view.enter(click_name.clone(), cx));
                     })
-                    .child(Icon::new(IconName::Folder).xsmall().text_color(muted_fg))
+                    .child(Icon::new(IconName::Folder).small().text_color(muted_fg))
                     .child(
                         Label::new(name.clone())
                             .text_sm()
@@ -270,7 +270,7 @@ impl Render for DirPickerView {
                             .child(
                                 Button::new("picker-close")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Close)
                                     .on_click(move |_, window, cx| {
                                         let _ = weak_close.update(cx, |view, cx| {
@@ -290,7 +290,7 @@ impl Render for DirPickerView {
                             .child(
                                 Button::new("picker-up")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::ArrowUp)
                                     .tooltip("上级目录")
                                     .on_click(move |_, _, cx| {
@@ -341,7 +341,7 @@ impl Render for DirPickerView {
                                 .py_1()
                                 .gap_1()
                                 .items_center()
-                                .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                                .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
                                 .child(
                                     Label::new(err.to_string())
                                         .text_xs()
@@ -381,7 +381,7 @@ impl Render for DirPickerView {
                             .child(
                                 Button::new("picker-cancel")
                                     .outline()
-                                    .xsmall()
+                                    .small()
                                     .label("取消")
                                     .on_click(move |_, window, cx| {
                                         let _ = weak_cancel.update(cx, |view, cx| {
@@ -392,7 +392,7 @@ impl Render for DirPickerView {
                             .child(
                                 Button::new("picker-confirm")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Check)
                                     .label("选择此目录")
                                     .on_click(move |_, window, cx| {

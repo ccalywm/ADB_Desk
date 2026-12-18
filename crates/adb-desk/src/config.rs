@@ -80,9 +80,9 @@ fn default_terminal_history_limit() -> usize {
     100
 }
 
-/// 设备信息自动刷新默认间隔（秒；服务层钳制下限 5 秒防频繁 dumpsys）。
+/// 设备信息自动刷新默认间隔（秒；返工 G5：用户要求默认 1 秒实时感）。
 fn default_device_info_refresh_secs() -> u32 {
-    10
+    1
 }
 
 /// ADB 终端视图设置（第六阶段）：命令历史与收藏（持久化）。

@@ -110,7 +110,7 @@ impl Render for DeviceDragPayload {
             .rounded_md()
             .border_1()
             .bg(gpui::hsla(0.58, 0.7, 0.5, 0.9))
-            .child(Icon::new(IconName::Smartphone).xsmall())
+            .child(Icon::new(IconName::Smartphone).small())
             .child(Label::new(text).text_xs())
     }
 }
@@ -139,7 +139,7 @@ impl Render for LocalDragPayload {
             .rounded_md()
             .border_1()
             .bg(gpui::hsla(0.35, 0.7, 0.45, 0.9))
-            .child(Icon::new(IconName::HardDrive).xsmall())
+            .child(Icon::new(IconName::HardDrive).small())
             .child(Label::new(text).text_xs())
     }
 }
@@ -917,8 +917,7 @@ impl FileBrowser {
     }
 
     /// 删除设备端选中项（AlertDialog 二次确认——约束 3.5-2）。
-    fn confirm_delete_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.device_selected.is_empty() {
+    fn confirm_delete_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {        if self.device_selected.is_empty() {
             self.notify_warn(window, "请先在右侧选择要删除的条目", cx);
             return;
         }
@@ -1069,6 +1068,82 @@ impl FileBrowser {
                     true
                 })
         });
+    }
+
+    /// 本地重命名对话框（返工 G1：与设备端重命名同款交互，仅支持单个条目）。
+    fn open_rename_local_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.local_selected.iter().next().cloned() else {
+            self.notify_warn(window, "请先在左侧选择单个文件或文件夹", cx);
+            return;
+        };
+        if self.local_selected.len() != 1 {
+            self.notify_warn(window, "重命名仅支持单个条目", cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name.clone()));
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let input = input.clone();
+            let this = this.clone();
+            let name = name.clone();
+            alert
+                .title(format!("重命名：{name}"))
+                .width(px(420.))
+                .child(Input::new(&input).cleanable(true))
+                .show_cancel(true)
+                .ok_text("重命名")
+                .on_ok(move |_, window, cx| {
+                    let new_name = input.read(cx).value().trim().to_string();
+                    // 本地文件名不允许路径分隔符（Windows 反斜杠 + Unix 斜杠都拦）
+                    if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+                        crate::services::operation_log::notify_warn(
+                            window,
+                            cx,
+                            "名称不能为空且不能包含路径分隔符",
+                        );
+                        return false;
+                    }
+                    if new_name == name {
+                        return true;
+                    }
+                    let _ = this.update(cx, |browser, cx| {
+                        browser.rename_local(name.clone(), new_name, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 执行本地重命名（同步本地 IO，毫秒级；结果刷新列表）。
+    fn rename_local(
+        &mut self,
+        old_name: String,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = self.local_path.join(&old_name);
+        match file_service::rename_local(&from, &new_name) {
+            Ok(target) => {
+                crate::services::operation_log::notify_success(
+                    window,
+                    cx,
+                    format!("已重命名：{old_name} → {}（{}）", new_name, target.display()),
+                );
+                self.local_selected.clear();
+                self.local_selected.insert(new_name);
+            }
+            Err(err) => {
+                self.local_error = Some(err.to_string().into());
+                crate::services::operation_log::notify_error(
+                    window,
+                    cx,
+                    format!("重命名 {old_name} 失败：{err}"),
+                );
+            }
+        }
+        self.reload_local();
+        cx.notify();
     }
 
     // ---- SHA-256 校验 ----
@@ -1520,7 +1595,8 @@ impl Render for FileBrowser {
         let mono_font = cx.theme().mono_font_family.clone();
         let muted_bg = cx.theme().muted;
         let overlay_bg = cx.theme().overlay;
-        let dir_icon_color = gpui::hsla(0.58, 0.65, 0.55, 1.0);
+        // 文件类型图标彩色（返工 G3：目录蓝、文本绿、图片粉、压缩包橙、APK 绿、其他灰）
+        let dir_icon_color = crate::ui::icon_colors::FOLDER;
         let warn_bg = gpui::hsla(0.09, 0.85, 0.5, 0.15);
 
         let device_entries = self.visible_device_entries(cx);
@@ -1578,12 +1654,35 @@ impl Render for FileBrowser {
                     human_size(entry.size)
                 };
                 let modified = entry.modified.clone();
-                let icon_color = if is_dir { dir_icon_color } else { muted_fg };
+                let icon_color = if is_dir {
+                    dir_icon_color
+                } else {
+                    // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
+                    std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(crate::ui::icon_colors::color_for_extension)
+                        .unwrap_or(muted_fg)
+                };
 
                 let click_weak = weak_rows.clone();
                 let click_name = name.clone();
-                let drag_remote = device_path_join(&device_base_path, &name);
-                let drag_is_dir = is_dir;
+                // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带**全部**
+                // 选中条目；否则只带当前行。此前恒为单条目导致多选拖拽只传第一个。
+                let drag_payload = if device_selected.len() > 1 && device_selected.contains(&name) {
+                    let mut remote_paths = Vec::new();
+                    let mut is_dirs = Vec::new();
+                    for e in device_rows.iter().filter(|e| device_selected.contains(&e.name)) {
+                        remote_paths.push(device_path_join(&device_base_path, &e.name));
+                        is_dirs.push(e.kind == FileKind::Dir);
+                    }
+                    DeviceDragPayload { remote_paths, is_dirs }
+                } else {
+                    DeviceDragPayload {
+                        remote_paths: vec![device_path_join(&device_base_path, &name)],
+                        is_dirs: vec![is_dir],
+                    }
+                };
 
                 h_flex()
                     .id(SharedString::from(format!("dev-row-{name}")))
@@ -1601,13 +1700,10 @@ impl Render for FileBrowser {
                     })
                     // 拖拽设备条目 → 可拖到本地栏下载（预览实体直接克隆负载）
                     .on_drag(
-                        DeviceDragPayload {
-                            remote_paths: vec![drag_remote],
-                            is_dirs: vec![drag_is_dir],
-                        },
+                        drag_payload,
                         move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
                     )
-                    .child(Icon::new(kind_icon(entry.kind)).xsmall().text_color(icon_color))
+                    .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
                     .child(
                         Label::new(name)
                             .text_sm()
@@ -1645,7 +1741,7 @@ impl Render for FileBrowser {
                         .items_center()
                         .border_b_1()
                         .border_color(border)
-                        .child(Icon::new(IconName::Smartphone).xsmall().text_color(muted_fg))
+                        .child(Icon::new(IconName::Smartphone).small().text_color(muted_fg))
                         .child(
                             Label::new("Android 设备")
                                 .text_sm()
@@ -1670,7 +1766,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-up")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ArrowLeft)
                                 .tooltip("返回上级")
                                 .on_click(move |_, window, cx| {
@@ -1680,7 +1776,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .tooltip("刷新")
                                 .disabled(loading)
@@ -1691,7 +1787,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-shortcuts")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Star)
                                 .label("快捷路径")
                                 .dropdown_caret(true)
@@ -1744,7 +1840,7 @@ impl Render for FileBrowser {
                                                 "crumb-{ix}-{full_path}"
                                             )))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label(crumb_label.to_string())
                                             .when(is_last, |this| this.font_semibold())
                                             .on_click(move |_, window, cx| {
@@ -1756,7 +1852,7 @@ impl Render for FileBrowser {
                                         .when(!is_last, |this| {
                                             this.child(
                                                 Icon::new(IconName::ChevronRight)
-                                                    .xsmall()
+                                                    .small()
                                                     .text_color(muted_fg),
                                             )
                                         })
@@ -1777,14 +1873,14 @@ impl Render for FileBrowser {
                                 .min_w_0()
                                 .child(
                                     Input::new(&self.device_path_input)
-                                        .xsmall()
+                                        .small()
                                         .cleanable(true),
                                 ),
                         )
                         .child(
                             div()
                                 .w(px(150.))
-                                .child(Input::new(&self.device_filter).xsmall().cleanable(true)),
+                                .child(Input::new(&self.device_filter).small().cleanable(true)),
                         ),
                 )
                 // 操作按钮行
@@ -1804,7 +1900,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-new-dir")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .tooltip("新建文件夹")
                                 .on_click(move |_, window, cx| {
@@ -1816,7 +1912,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-rename")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Pencil)
                                 .tooltip("重命名（选中单个条目）")
                                 .on_click(move |_, window, cx| {
@@ -1828,7 +1924,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-delete")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .tooltip("删除（二次确认）")
                                 .on_click(move |_, window, cx| {
@@ -1840,7 +1936,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("device-sha256")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Hash)
                                 .tooltip("计算选中文件的 SHA-256")
                                 .on_click(move |_, window, cx| {
@@ -1868,7 +1964,7 @@ impl Render for FileBrowser {
                             .bg(warn_bg)
                             .child(
                                 Icon::new(IconName::CircleAlert)
-                                    .xsmall()
+                                    .small()
                                     .text_color(danger)
                                     .mt(px(2.)),
                             )
@@ -1952,11 +2048,33 @@ impl Render for FileBrowser {
                     human_size(entry.size)
                 };
                 let modified = format_unix_time(entry.modified_unix);
-                let icon_color = if is_dir { dir_icon_color } else { muted_fg };
+                let icon_color = if is_dir {
+                    dir_icon_color
+                } else {
+                    // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
+                    std::path::Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(crate::ui::icon_colors::color_for_extension)
+                        .unwrap_or(muted_fg)
+                };
 
                 let click_weak = weak_rows.clone();
                 let click_name = name.clone();
-                let drag_path = entry.path.clone();
+                // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带全部选中条目
+                let drag_payload = if local_selected.len() > 1 && local_selected.contains(&name) {
+                    LocalDragPayload {
+                        local_paths: local_rows
+                            .iter()
+                            .filter(|e| local_selected.contains(&e.name))
+                            .map(|e| e.path.clone())
+                            .collect(),
+                    }
+                } else {
+                    LocalDragPayload {
+                        local_paths: vec![entry.path.clone()],
+                    }
+                };
 
                 h_flex()
                     .id(SharedString::from(format!("loc-row-{name}")))
@@ -1974,12 +2092,10 @@ impl Render for FileBrowser {
                     })
                     // 拖拽本地条目 → 可拖到设备栏上传（预览实体直接克隆负载）
                     .on_drag(
-                        LocalDragPayload {
-                            local_paths: vec![drag_path],
-                        },
+                        drag_payload,
                         move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
                     )
-                    .child(Icon::new(kind_icon(entry.kind)).xsmall().text_color(icon_color))
+                    .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
                     .child(
                         Label::new(name)
                             .text_sm()
@@ -2016,7 +2132,7 @@ impl Render for FileBrowser {
                         .items_center()
                         .border_b_1()
                         .border_color(border)
-                        .child(Icon::new(IconName::HardDrive).xsmall().text_color(muted_fg))
+                        .child(Icon::new(IconName::HardDrive).small().text_color(muted_fg))
                         .child(
                             Label::new("电脑")
                                 .text_sm()
@@ -2040,7 +2156,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("local-up")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::ArrowLeft)
                                 .tooltip("返回上级")
                                 .on_click(move |_, window, cx| {
@@ -2050,7 +2166,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("local-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .tooltip("刷新")
                                 .on_click(move |_, _, cx| {
@@ -2063,7 +2179,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("local-roots")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::FolderOpen)
                                 .label("常用位置")
                                 .dropdown_caret(true)
@@ -2112,7 +2228,7 @@ impl Render for FileBrowser {
                                             path.display()
                                         )))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .label(label)
                                         .when(is_last, |this| this.font_semibold())
                                         .on_click(move |_, window, cx| {
@@ -2124,7 +2240,7 @@ impl Render for FileBrowser {
                                     .when(!is_last, |this| {
                                         this.child(
                                             Icon::new(IconName::ChevronRight)
-                                                .xsmall()
+                                                .small()
                                                 .text_color(muted_fg),
                                         )
                                     })
@@ -2143,19 +2259,20 @@ impl Render for FileBrowser {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.local_path_input).xsmall().cleanable(true)),
+                                .child(Input::new(&self.local_path_input).small().cleanable(true)),
                         )
                         .child(
                             div()
                                 .w(px(150.))
-                                .child(Input::new(&self.local_filter).xsmall().cleanable(true)),
+                                .child(Input::new(&self.local_filter).small().cleanable(true)),
                         ),
                 )
                 .child({
                     let w1 = weak_actions.clone();
                     let w2 = weak_actions.clone();
                     let w3 = weak_actions.clone();
-                    let w4 = weak_actions;
+                    let w4 = weak_actions.clone();
+                    let w5 = weak_actions;
                     h_flex()
                         .w_full()
                         .px_2()
@@ -2167,7 +2284,7 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("local-new-dir")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .tooltip("新建文件夹")
                                 .on_click(move |_, window, cx| {
@@ -2176,14 +2293,27 @@ impl Render for FileBrowser {
                                     });
                                 }),
                         )
+                        // 本地重命名（返工 G1：与设备端能力对齐）
+                        .child(
+                            Button::new("local-rename")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Pencil)
+                                .tooltip("重命名（选中单个条目）")
+                                .on_click(move |_, window, cx| {
+                                    let _ = w2.update(cx, |b, cx| {
+                                        b.open_rename_local_dialog(window, cx)
+                                    });
+                                }),
+                        )
                         .child(
                             Button::new("local-delete")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Trash)
                                 .tooltip("删除（二次确认）")
                                 .on_click(move |_, window, cx| {
-                                    let _ = w2.update(cx, |b, cx| {
+                                    let _ = w3.update(cx, |b, cx| {
                                         b.confirm_delete_local(window, cx)
                                     });
                                 }),
@@ -2191,11 +2321,11 @@ impl Render for FileBrowser {
                         .child(
                             Button::new("local-sha256")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Hash)
                                 .tooltip("计算选中文件的 SHA-256")
                                 .on_click(move |_, window, cx| {
-                                    let _ = w3.update(cx, |b, cx| {
+                                    let _ = w4.update(cx, |b, cx| {
                                         b.sha256_local_selected(window, cx)
                                     });
                                 }),
@@ -2214,7 +2344,7 @@ impl Render for FileBrowser {
                                 .icon(IconName::ArrowUpFromLine)
                                 .tooltip("上传选中文件/文件夹到右侧当前目录")
                                 .on_click(move |_, window, cx| {
-                                    let _ = w4.update(cx, |b, cx| b.upload_selected(window, cx));
+                                    let _ = w5.update(cx, |b, cx| b.upload_selected(window, cx));
                                 }),
                         )
                 })
@@ -2227,7 +2357,7 @@ impl Render for FileBrowser {
                             .gap_1()
                             .items_start()
                             .bg(warn_bg)
-                            .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                            .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
                             .child(
                                 Label::new(err.to_string())
                                     .text_xs()
@@ -2353,7 +2483,7 @@ impl Render for FileBrowser {
                                 .child(
                                     Button::new("close-preview")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
                                             let _ =
@@ -2396,7 +2526,7 @@ impl Render for FileBrowser {
                                 .child(
                                     Button::new("close-preview-img")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
                                             let _ =
@@ -2422,7 +2552,7 @@ impl Render for FileBrowser {
                                 .child(
                                     Button::new("close-preview-err")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Close)
                                         .on_click(move |_, _, cx| {
                                             let _ =

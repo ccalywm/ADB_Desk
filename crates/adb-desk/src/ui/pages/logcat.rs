@@ -891,7 +891,7 @@ impl Render for LogcatView {
 
         let run_button = Button::new("logcat-run")
             .ghost()
-            .xsmall()
+            .small()
             .icon(if running {
                 IconName::Square
             } else {
@@ -909,7 +909,7 @@ impl Render for LogcatView {
 
         let pause_button = Button::new("logcat-pause")
             .ghost()
-            .xsmall()
+            .small()
             .icon(if paused { IconName::Play } else { IconName::Pause })
             .label(if paused { "继续" } else { "暂停" })
             .disabled(!running)
@@ -920,7 +920,7 @@ impl Render for LogcatView {
 
         let clear_button = Button::new("logcat-clear")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Eraser)
             .tooltip("清空缓存与列表（进程不停止）")
             .on_click(move |_, _, cx| {
@@ -929,7 +929,7 @@ impl Render for LogcatView {
 
         let follow_button = Button::new("logcat-follow")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::ArrowDownToLine)
             .label("跟随尾部")
             .when(self.follow_tail, |b| b.primary())
@@ -940,7 +940,7 @@ impl Render for LogcatView {
 
         let export_button = Button::new("logcat-export")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Download)
             .label("导出 TXT")
             .tooltip("导出当前过滤后的可见日志（threadtime 原格式）")
@@ -950,7 +950,7 @@ impl Render for LogcatView {
 
         let copy_button = Button::new("logcat-copy")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Copy)
             .label("复制单条")
             .tooltip("复制选中日志（threadtime 原格式）")
@@ -960,7 +960,7 @@ impl Render for LogcatView {
 
         let stack_button = Button::new("logcat-copy-stack")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Braces)
             .label("复制堆栈")
             .tooltip("复制选中崩溃/错误所在的完整堆栈块")
@@ -973,7 +973,7 @@ impl Render for LogcatView {
         let current_level_label = current_level.label();
         let level_menu = Button::new("logcat-level")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Funnel)
             .label(current_level_label)
             .dropdown_caret(true)
@@ -999,7 +999,7 @@ impl Render for LogcatView {
 
         let regex_button = Button::new("logcat-regex-toggle")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Regex)
             .tooltip("启用/停用正则过滤（匹配 Tag 或消息）")
             .when(self.use_regex, |b| b.primary())
@@ -1009,7 +1009,7 @@ impl Render for LogcatView {
 
         let apply_button = Button::new("logcat-apply-filter")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::Check)
             .label("应用过滤")
             .tooltip("对已缓存日志重新过滤（不重新拉取；各输入框回车等效）")
@@ -1022,7 +1022,7 @@ impl Render for LogcatView {
         let cols_snapshot = self.cols.clone();
         let columns_button = Button::new("logcat-columns")
             .ghost()
-            .xsmall()
+            .small()
             .icon(IconName::ListFilter)
             .tooltip("列显示设置：时间格式 / PID / TID / 级别 / Tag")
             .dropdown_caret(true)
@@ -1112,24 +1112,24 @@ impl Render for LogcatView {
             .border_b_1()
             .border_color(border)
             .child(level_menu)
-            .child(div().w(px(70.)).child(Input::new(&self.pid_input).xsmall()))
+            .child(div().w(px(70.)).child(Input::new(&self.pid_input).small()))
             .child(
                 div().w(px(240.)).child(
                     // 进程名输入框挂包名补全弹窗：输入即过滤设备包名列表，
                     // 回车/点击选中写回（Input::list，HTML <input list> 等价物）。
                     // 弹窗宽度跟随输入框，240px 尽量多显示长包名。
                     Input::new(&self.process_input)
-                        .xsmall()
+                        .small()
                         .list(&self.package_list),
                 ),
             )
-            .child(div().w(px(120.)).child(Input::new(&self.tag_input).xsmall()))
-            .child(div().w(px(140.)).child(Input::new(&self.keyword_input).xsmall()))
+            .child(div().w(px(120.)).child(Input::new(&self.tag_input).small()))
+            .child(div().w(px(140.)).child(Input::new(&self.keyword_input).small()))
             .child(regex_button)
             .child(
                 div()
                     .w(px(160.))
-                    .child(Input::new(&self.regex_input).xsmall().disabled(!self.use_regex)),
+                    .child(Input::new(&self.regex_input).small().disabled(!self.use_regex)),
             )
             .child(apply_button);
 
@@ -1172,7 +1172,7 @@ impl Render for LogcatView {
                 .py_0p5()
                 .gap_1()
                 .items_center()
-                .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
                 .child(Label::new(err.to_string()).text_xs().text_color(danger))
         });
 

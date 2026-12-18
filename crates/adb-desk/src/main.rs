@@ -12,7 +12,7 @@ mod ui;
 
 use config::{AppConfig, ThemeModeChoice};
 use gpui::{
-    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, point, px,
     size,
 };
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -52,17 +52,25 @@ fn main() {
                 .map(|b| Bounds::new(point(px(b.x), px(b.y)), size(px(b.width), px(b.height))))
                 .unwrap_or_else(|| Bounds::centered(None, size(px(1280.), px(800.)), cx));
 
+            // 隐藏 Windows 原生标题栏（返工 G3：原生白条不跟随应用主题，
+            // 深色模式下刺眼；gpui 的 DirectComposition 渲染使 DWM 深色属性
+            // 无效，实测设置返回成功但标题栏仍白）。改用组件库 TitleBar 自绘
+            // 方案（Argus 同款）：title_bar_options 的 appears_transparent
+            // 隐藏原生条，Root::render 里用 TitleBar 包装工具栏，
+            // 窗口控制按钮/拖拽移动/边缘缩放由组件与 gpui 内建处理。
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("ADB Desk".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+                ..gpui_kit::component::TitleBar::window_options()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
+            // 主题模式先拷出（ThemeModeChoice 是 Copy），config 整体 move 进闭包
+            let startup_theme = config.theme_mode;
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 let root = cx.new(|cx| Root::new(config, cx));
+                // 窗口已创建：应用主题（含夜间柔化 + 原生标题栏深浅色同步）。
+                // 启动前的 Theme::change 在 HWND 创建前调用，柔化能生效但
+                // 标题栏同步无效，故此处用真实 window 再走一次完整 apply_theme。
+                ui::theme::apply_theme(startup_theme, Some(window), cx);
                 // 窗口关闭前同步保存位置与布局（返回 true 允许关闭）。
                 // 不能用 on_app_quit：窗口关闭先释放 Root，回调永远不触发（实测，KI-006）。
                 let weak_root = root.downgrade();

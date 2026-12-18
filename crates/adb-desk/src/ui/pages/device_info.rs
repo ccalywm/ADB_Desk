@@ -6,7 +6,7 @@
 // 采集纪律（约束 3.4-6 / 计划"禁止频繁 dumpsys"）：
 // - 静态信息（getprop/CPU/屏幕）进入页面采集一次并缓存，切设备才重查；
 // - 动态信息（内存/存储/电池/网络/进程）手动刷新，或用户开启自动刷新后
-//   按配置间隔（钳制 ≥5 秒）周期采集；离开页面停止自动刷新（Root 调 deactivate）；
+//   按配置间隔（钳制 ≥1 秒）周期采集；离开页面停止自动刷新（Root 调 deactivate）；
 // - 数据到达驱动 cx.notify；自动刷新是用户显式配置的监控语义，间隔下限保护。
 //
 // 渲染纪律（KI-011/012/013/014）：
@@ -14,12 +14,14 @@
 // - 布局只用 v_flex/h_flex；需要全高子元素的 h_flex 行加 items_stretch；
 // - 滚动容器 flex_1 + min_h_0；危险操作（结束进程）AlertDialog 二次确认（约束 3.5-2）。
 
+
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, InteractiveElement as _, IntoElement, ListAlignment, ListState,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
-    list, px,
+    point, size, App, AppContext as _, Bounds, Context, Hsla, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    Subscription, WeakEntity, Window, canvas, div, fill, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -35,7 +37,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::domain::device_info::{format_uptime, BatteryStatus, DeviceStaticInfo, ProcessEntry};
+use crate::domain::device_info::{
+    cpu_usage_percent, format_uptime, memory_used_percent, BatteryStatus, DeviceStaticInfo,
+    ProcessEntry,
+};
 use crate::domain::file::human_size;
 use crate::services::device_info_service::{DeviceInfoService, DynamicInfo, MIN_AUTO_REFRESH_SECS};
 use crate::ui::root::Root;
@@ -76,8 +81,18 @@ pub struct DeviceInfoView {
     /// 进程列表排序
     process_sort: ProcessSort,
 
+    /// CPU 占用率历史（%，返工 G6 监控图表；有界环形，新样本在前）
+    cpu_history: VecDeque<f32>,
+    /// 内存占用率历史（%）
+    mem_history: VecDeque<f32>,
+    /// 上一次 CPU jiffies 快照（相邻两次动态采集差分算占用率，零额外命令）
+    prev_cpu_ticks: Option<crate::domain::device_info::CpuTicks>,
+
     _subs: Vec<Subscription>,
 }
+
+/// 监控历史样本上限（1 秒间隔 ≈ 2 分钟窗口，有界缓存约束 3.4-7）。
+const HISTORY_LEN: usize = 120;
 
 /// 进程列表排序方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -139,6 +154,9 @@ impl DeviceInfoView {
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             process_filter: process_filter.clone(),
             process_sort: ProcessSort::default(),
+            cpu_history: VecDeque::new(),
+            mem_history: VecDeque::new(),
+            prev_cpu_ticks: None,
             _subs: Vec::new(),
         };
 
@@ -165,6 +183,10 @@ impl DeviceInfoView {
             self.static_info = None;
             self.dynamic = None;
             self.error = None;
+            // 监控历史属于旧设备，清空避免图表跨设备混样（返工 G6）
+            self.cpu_history.clear();
+            self.mem_history.clear();
+            self.prev_cpu_ticks = None;
             self.refresh_generation += 1;
             self.reload_all(cx);
         }
@@ -234,6 +256,29 @@ impl DeviceInfoView {
         .detach();
     }
 
+    /// 监控采样入历史（返工 G6）：CPU 用相邻两次 /proc/stat 快照差分算占用率
+    /// （零额外命令、无延迟——复用自动刷新周期），内存用 (total-available)/total。
+    /// 首次采样只有 CPU 快照无差分基线，跳过 CPU 点；历史上限 HISTORY_LEN 丢最旧。
+    fn push_monitor_samples(&mut self, info: &DynamicInfo) {
+        if let Some(cur) = info.cpu_ticks {
+            if let Some(prev) = self.prev_cpu_ticks {
+                if let Some(usage) = cpu_usage_percent(prev, cur) {
+                    self.cpu_history.push_front(usage);
+                    while self.cpu_history.len() > HISTORY_LEN {
+                        self.cpu_history.pop_back();
+                    }
+                }
+            }
+            self.prev_cpu_ticks = Some(cur);
+        }
+        if let Some(pct) = memory_used_percent(&info.memory) {
+            self.mem_history.push_front(pct);
+            while self.mem_history.len() > HISTORY_LEN {
+                self.mem_history.pop_back();
+            }
+        }
+    }
+
     /// 采集动态信息（手动刷新/自动刷新）。
     fn load_dynamic(&mut self, cx: &mut Context<Self>) {
         let Some(serial) = self.serial.clone() else {
@@ -250,6 +295,7 @@ impl DeviceInfoView {
                     Ok(info) => {
                         let procs = info.processes.len();
                         tracing::info!("设备动态信息采集成功：进程 {procs} 个");
+                        view.push_monitor_samples(&info);
                         view.dynamic = Some(info);
                         view.error = None;
                         view.last_refresh =
@@ -467,7 +513,7 @@ impl Render for DeviceInfoView {
             .child(
                 Button::new("devinfo-refresh")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::RefreshCw)
                     .label("刷新")
                     .tooltip("重新采集动态信息（内存/存储/电池/网络/进程）")
@@ -486,7 +532,7 @@ impl Render for DeviceInfoView {
                             .small()
                             .checked(auto_refresh)
                             .disabled(no_device)
-                            .tooltip("按设定间隔周期采集动态信息（最短 5 秒，防频繁 dumpsys）")
+                            .tooltip("按设定间隔周期采集动态信息（最短 1 秒）")
                             .on_change(move |checked, _, cx| {
                                 let _ = weak_auto.update(cx, |view, cx| {
                                     view.toggle_auto_refresh(*checked, cx)
@@ -497,14 +543,14 @@ impl Render for DeviceInfoView {
             .child(
                 Button::new("devinfo-interval")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::Timer)
                     .label(format!("{refresh_secs} 秒"))
                     .dropdown_caret(true)
                     .disabled(!auto_refresh)
                     .dropdown_menu(move |menu: PopupMenu, _, _| {
                         let mut menu = menu.min_w(px(120.));
-                        for secs in [5u32, 10, 30, 60] {
+                        for secs in [1u32, 2, 3, 5, 10, 30] {
                             let weak = weak_secs.clone();
                             let is_current = secs == refresh_secs;
                             menu = menu.item(
@@ -533,7 +579,7 @@ impl Render for DeviceInfoView {
             .child(
                 Button::new("devinfo-proc-sort")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ArrowUpDown)
                     .label(sort_label)
                     .tooltip("进程列表排序方式（内存/名称/PID 循环切换）")
@@ -604,7 +650,7 @@ impl Render for DeviceInfoView {
                 .child(
                     Button::new(SharedString::from(format!("proc-kill-{pid}")))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(IconName::CircleX)
                         .tooltip("结束进程（二次确认）")
                         .on_click(move |_, window, cx| {
@@ -635,7 +681,7 @@ impl Render for DeviceInfoView {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .child(Icon::new(IconName::Activity).xsmall().text_color(muted_fg))
+                    .child(Icon::new(IconName::Activity).small().text_color(muted_fg))
                     .child(
                         Label::new(format!("进程列表（{process_count}）"))
                             .text_xs()
@@ -646,7 +692,7 @@ impl Render for DeviceInfoView {
                     .child(
                         div()
                             .w(px(180.))
-                            .child(Input::new(&self.process_filter).xsmall().cleanable(true)),
+                            .child(Input::new(&self.process_filter).small().cleanable(true)),
                     ),
             )
             // 列标题
@@ -700,6 +746,7 @@ impl Render for DeviceInfoView {
 
         // ---------- 网络区 ----------
         let net_pane = self.render_network(cx);
+        let monitor_pane = self.render_monitor(cx);
 
         // ---------- 主体 ----------
         v_flex()
@@ -714,7 +761,7 @@ impl Render for DeviceInfoView {
                         .py_1()
                         .gap_1()
                         .items_center()
-                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(danger))
+                        .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
                         .child(
                             Label::new(err.to_string())
                                 .text_xs()
@@ -733,7 +780,7 @@ impl Render for DeviceInfoView {
                     .p_2()
                     .gap_2()
                     .items_stretch()
-                    // 左列：信息卡片（滚动）+ 网络区
+                    // 左列：信息卡片（滚动）+ CPU/内存监控 + 网络区
                     .child(
                         v_flex()
                             .flex_1()
@@ -748,6 +795,7 @@ impl Render for DeviceInfoView {
                                     .overflow_y_scrollbar()
                                     .child(cards),
                             )
+                            .child(monitor_pane)
                             .child(net_pane),
                     )
                     .child(process_pane),
@@ -884,14 +932,28 @@ impl DeviceInfoView {
 
         // ---- 存储卡片（返工 F2：df -k 全部用户相关分区，不再只看 /data）----
         let storage_rows: Vec<(&str, String)> = match dynamic.as_ref() {
-            Some(d) if !d.df_entries.is_empty() => d
-                .df_entries
-                .iter()
-                .map(|e| {
-                    (
-                        // 标签行用静态 &str 不行（挂载点是动态串），卡片闭包按
-                        // String 处理——此处用泄漏无关的方案：卡片行改传 owned
-                        // （下方 card 调用处统一用 storage_rows_owned）
+            Some(d) if !d.df_entries.is_empty() => {
+                let mut rows: Vec<(&str, String)> = Vec::new();
+                // 内部存储总量汇总（返工 G7：用户要看"总存储大小"，/data 为主体）
+                if let Some((total, used, avail)) =
+                    crate::domain::device_info::internal_storage(&d.df_entries)
+                {
+                    let pct = if total > 0 { used * 100 / total } else { 0 };
+                    rows.push((
+                        "内部存储",
+                        format!(
+                            "{} / {}（{}%，剩 {}）",
+                            human_size(used * 1024),
+                            human_size(total * 1024),
+                            pct,
+                            human_size(avail * 1024)
+                        ),
+                    ));
+                }
+                // 各分区明细（已按同物理存储去重：/data、/storage/emulated、
+                // /sdcard 只保留 /data 一条）
+                for e in &d.df_entries {
+                    rows.push((
                         e.mount.as_str(),
                         format!(
                             "{} / {}（{}%，剩 {}）",
@@ -900,9 +962,10 @@ impl DeviceInfoView {
                             e.used_percent,
                             human_size(e.avail_kb * 1024)
                         ),
-                    )
-                })
-                .collect(),
+                    ));
+                }
+                rows
+            }
             // df 失败回退：stat -f 的 /data 单项
             Some(d) => d
                 .data_fs
@@ -1007,7 +1070,7 @@ impl DeviceInfoView {
                         .items_center()
                         .border_b_1()
                         .border_color(border)
-                        .child(Icon::new(icon).xsmall().text_color(muted_fg))
+                        .child(Icon::new(icon).small().text_color(muted_fg))
                         .child(Label::new(title).text_xs().font_semibold()),
                 )
                 .child(
@@ -1058,7 +1121,7 @@ impl DeviceInfoView {
                                 .items_center()
                                 .child(
                                     Icon::new(IconName::TriangleAlert)
-                                        .xsmall()
+                                        .small()
                                         .text_color(warning),
                                 )
                                 .child(Label::new(msg).text_xs().text_color(warning))
@@ -1121,6 +1184,157 @@ impl DeviceInfoView {
             .into_any_element()
     }
 
+    /// CPU/内存监控（返工 G6）：当前占用 + 历史柱状图。
+    /// 图表用 gpui 原生 canvas 自绘（fill 矩形逐柱），**不引入任何第三方
+    /// 图表库**（依赖纪律：用户明确要求不得私自引入）；形态参考 Android
+    /// Studio Profiler 的滚动时序图——新样本从右侧进入，最多 120 点。
+    fn render_monitor(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let theme_bg = cx.theme().background;
+        let cpu_color = cx.theme().info;
+        let mem_color = cx.theme().warning;
+        let grid_color = cx.theme().border;
+
+        let cpu_now = self.cpu_history.front().copied();
+        let mem_now = self.mem_history.front().copied();
+        // 历史（新→旧）；图表从右向左绘制，右侧为最新样本
+        let cpu_data: Vec<f32> = self.cpu_history.iter().copied().collect();
+        let mem_data: Vec<f32> = self.mem_history.iter().copied().collect();
+        let enough = !cpu_data.is_empty();
+
+        /// 自绘柱状时序图（数据 0~100，右端最新）。
+        fn sparkline(data: Vec<f32>, color: Hsla, grid: Hsla) -> gpui::AnyElement {
+            canvas(
+                move |_bounds, _window, _cx| data,
+                move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
+                    let w = bounds.size.width;
+                    let h = bounds.size.height;
+                    // 背景参考线：50% / 100%（0% 即底边）
+                    for frac in [0.0f32, 0.5] {
+                        let y = bounds.origin.y + h * frac;
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.origin.x, y), size(w, px(1.0))),
+                            grid,
+                        ));
+                    }
+                    if data.is_empty() {
+                        return;
+                    }
+                    let n = data.len() as f32;
+                    let bar_w = (w / n).max(px(1.0));
+                    for (i, v) in data.iter().enumerate() {
+                        let bh = h * (v.clamp(0.0, 100.0) / 100.0);
+                        if bh <= px(0.5) {
+                            continue; // 近零样本不画（避免底边噪点）
+                        }
+                        // data[0] 最新 → 贴右缘；越旧越靠左
+                        let x = bounds.origin.x + w - bar_w * (i as f32 + 1.0);
+                        if x < bounds.origin.x {
+                            break;
+                        }
+                        let y = bounds.origin.y + h - bh;
+                        window.paint_quad(fill(
+                            Bounds::new(point(x, y), size(bar_w - px(0.5), bh)),
+                            color,
+                        ));
+                    }
+                },
+            )
+            .w_full()
+            .h(px(56.))
+            .into_any_element()
+        }
+
+        let cpu_text = cpu_now
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let mem_text = mem_now
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
+
+        v_flex()
+            .w_full()
+            .flex_none()
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .bg(theme_bg)
+            .overflow_hidden()
+            // 标题行：两列当前值
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::Gauge).small().text_color(muted_fg))
+                    .child(
+                        Label::new("CPU / 内存监控")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(format!("CPU {cpu_text}"))
+                            .text_xs()
+                            .text_color(cpu_color),
+                    )
+                    .child(
+                        Label::new(format!("内存 {mem_text}"))
+                            .text_xs()
+                            .text_color(mem_color),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_1()
+                    .when(!enough, |this| {
+                        this.child(
+                            Label::new(
+                                "开启自动刷新（建议 1 秒）后积累 CPU/内存监控曲线；CPU 需两次采样差分，首个刷新周期后开始出图",
+                            )
+                            .text_xs()
+                            .text_color(muted_fg),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(Label::new("CPU").text_xs().text_color(muted_fg).w(px(34.)).flex_none())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(56.))
+                                    .child(sparkline(cpu_data, cpu_color, grid_color)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(Label::new("内存").text_xs().text_color(muted_fg).w(px(34.)).flex_none())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(56.))
+                                    .child(sparkline(mem_data, mem_color, grid_color)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 网络区：接口 IP 表 + 累计流量表（左右两块，固定高度）。
     fn render_network(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let border = cx.theme().border;
@@ -1153,7 +1367,7 @@ impl DeviceInfoView {
                     .items_center()
                     .child(
                         Icon::new(IconName::Network)
-                            .xsmall()
+                            .small()
                             .text_color(if i.up { success } else { muted_fg }),
                     )
                     .child(
@@ -1196,7 +1410,7 @@ impl DeviceInfoView {
                             .flex_none()
                             .truncate(),
                     )
-                    .child(Icon::new(IconName::ArrowDownToLine).xsmall().text_color(success))
+                    .child(Icon::new(IconName::ArrowDownToLine).small().text_color(success))
                     .child(
                         Label::new(human_size(s.rx_bytes))
                             .text_xs()
@@ -1204,7 +1418,7 @@ impl DeviceInfoView {
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(Icon::new(IconName::ArrowUpFromLine).xsmall().text_color(muted_fg))
+                    .child(Icon::new(IconName::ArrowUpFromLine).small().text_color(muted_fg))
                     .child(
                         Label::new(human_size(s.tx_bytes))
                             .text_xs()
@@ -1240,7 +1454,7 @@ impl DeviceInfoView {
                             .items_center()
                             .border_b_1()
                             .border_color(border)
-                            .child(Icon::new(IconName::Wifi).xsmall().text_color(muted_fg))
+                            .child(Icon::new(IconName::Wifi).small().text_color(muted_fg))
                             .child(Label::new("网络接口 / IP").text_xs().font_semibold()),
                     )
                     .child(
@@ -1283,7 +1497,7 @@ impl DeviceInfoView {
                             .items_center()
                             .border_b_1()
                             .border_color(border)
-                            .child(Icon::new(IconName::Gauge).xsmall().text_color(muted_fg))
+                            .child(Icon::new(IconName::Gauge).small().text_color(muted_fg))
                             .child(Label::new("流量（开机以来累计）").text_xs().font_semibold()),
                     )
                     .child(

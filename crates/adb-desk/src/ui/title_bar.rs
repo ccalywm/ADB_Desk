@@ -1,12 +1,14 @@
 // 顶部工具栏：应用名称、面板开关、设备下拉选择器与连接状态、刷新、主题切换、设置入口。
 // 设备选择器为全局设备切换入口（文件管理/Logcat 等模块共用当前设备）。
+// 返工 G3：整个工具栏由组件库 TitleBar 包裹（自绘标题栏，替代 Windows 原生白条；
+// 窗口控制按钮/拖拽移动由 TitleBar 内建，配合 main.rs 的 TitleBar::window_options）。
 use gpui::{Context, IntoElement, ParentElement as _, Styled as _, div, hsla, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_flex,
 };
 
 use crate::config::ThemeModeChoice;
@@ -116,7 +118,6 @@ pub fn render(
     let manage_root = root;
 
     let border = cx.theme().border;
-    let title_bar_bg = cx.theme().title_bar;
     let muted_fg = cx.theme().muted_foreground;
 
     // 设备选择器：Button + dropdown_menu（PopupMenu 列出全部设备，当前设备打勾）。
@@ -173,15 +174,18 @@ pub fn render(
             )
         });
 
-    h_flex()
-        .w_full()
-        .h(px(44.))
-        .px_3()
-        .gap_3()
-        .flex_shrink_0()
-        .bg(title_bar_bg)
-        .border_b_1()
-        .border_color(border)
+    // 返工 G3：用组件库 TitleBar 自绘标题栏（隐藏 Windows 原生白条，
+    // 深浅色随主题；最小化/最大化/关闭按钮与拖拽移动由组件内建）。
+    // 组件固定高 34px，内部 bar 容器 flex_1 承载本工具栏（h_full 自适应）。
+    TitleBar::new().child(
+        h_flex()
+            .w_full()
+            .h_full()
+            .px_3()
+            .gap_3()
+            .items_center()
+            .flex_1()
+            .min_w_0()
         // 侧栏折叠开关
         .child(
             Button::new("toggle-sidebar")
@@ -286,5 +290,6 @@ pub fn render(
                         root.set_module(crate::ui::pages::ModulePage::Settings, window, cx);
                     });
                 }),
-        )
+        ),
+    )
 }

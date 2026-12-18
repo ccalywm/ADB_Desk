@@ -100,6 +100,32 @@ impl ModulePage {
         }
     }
 
+    /// 页面图标配色（返工 G3：侧栏彩色图标，参考现代 IDE 导航风格；
+    /// 固定 HSL 色相在深浅主题下均清晰可辨，不引入第三方图标/主题库）。
+    pub fn icon_color(&self) -> gpui::Hsla {
+        use gpui::hsla;
+        match self {
+            // 蓝：设备
+            Self::Devices => hsla(0.58, 0.72, 0.55, 1.0),
+            // 琥珀：文件
+            Self::FileManager => hsla(0.1, 0.8, 0.55, 1.0),
+            // 绿：日志
+            Self::Logcat => hsla(0.35, 0.65, 0.48, 1.0),
+            // 紫：应用
+            Self::Apps => hsla(0.75, 0.6, 0.6, 1.0),
+            // 青：信息
+            Self::DeviceInfo => hsla(0.5, 0.7, 0.5, 1.0),
+            // 橙红：终端
+            Self::Terminal => hsla(0.05, 0.75, 0.55, 1.0),
+            // 粉：截屏
+            Self::Capture => hsla(0.9, 0.6, 0.6, 1.0),
+            // 靛：投屏
+            Self::Scrcpy => hsla(0.65, 0.65, 0.58, 1.0),
+            // 灰：设置
+            Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
+        }
+    }
+
     /// 左侧导航展示的模块（不含设置页）。
     pub fn nav_items() -> [ModulePage; 8] {
         [

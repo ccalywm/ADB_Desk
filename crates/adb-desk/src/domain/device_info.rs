@@ -243,8 +243,15 @@ const DF_INTERESTING_MOUNTS: &[&str] = &[
 /// /dev/fuse              10594304 3887868   6575364  38% /storage/emulated
 /// ```
 /// 挂载点可能含空格（理论形态），按 Use% 列定位后取剩余部分。
+///
+/// **去重（返工 G7）**：`/data`、`/storage/emulated`、`/sdcard` 是同一物理
+/// 存储——`/storage/emulated` 是 `/data/media` 的 FUSE 视图，`/sdcard` 又指向
+/// 前者，df 报告的 total/used/avail 三元组完全一致，并列显示会让用户误以为
+/// 有两块相同容量的盘。按 (total, used, avail) 三元组去重，保留首次出现者
+/// （df 输出中 /data 块设备行在 /dev/fuse 行之前，故规范名 /data 胜出）。
 pub fn parse_df(output: &str) -> Vec<DfEntry> {
     let mut result = Vec::new();
+    let mut seen_capacities: Vec<(u64, u64, u64)> = Vec::new();
     for line in output.lines() {
         let line = line.trim().trim_end_matches('\r');
         if line.starts_with("Filesystem") || line.is_empty() {
@@ -268,6 +275,12 @@ pub fn parse_df(output: &str) -> Vec<DfEntry> {
         if !DF_INTERESTING_MOUNTS.iter().any(|m| mount == *m || mount.starts_with(&format!("{m}/"))) {
             continue;
         }
+        // 同一物理存储的多个挂载点（/data == /storage/emulated == /sdcard）去重
+        let signature = (total_kb, used_kb, avail_kb);
+        if seen_capacities.contains(&signature) {
+            continue;
+        }
+        seen_capacities.push(signature);
         result.push(DfEntry {
             filesystem: cols[0].to_string(),
             mount,
@@ -278,6 +291,16 @@ pub fn parse_df(output: &str) -> Vec<DfEntry> {
         });
     }
     result
+}
+
+/// 内部存储总量（返工 G7：用户要看"总存储大小"）。
+///
+/// 取 /data 分区（Android 内部存储主体；去重后 /storage/emulated、/sdcard
+/// 已合并进来）。无 /data 时退化为容量最大的分区。返回 (总量, 已用, 可用) KB。
+pub fn internal_storage(entries: &[DfEntry]) -> Option<(u64, u64, u64)> {
+    let data = entries.iter().find(|e| e.mount == "/data");
+    let picked = data.or_else(|| entries.iter().max_by_key(|e| e.total_kb));
+    picked.map(|e| (e.total_kb, e.used_kb, e.avail_kb))
 }
 
 /// 屏幕信息（wm size / wm density / SurfaceFlinger 刷新率）。
@@ -505,6 +528,54 @@ pub fn parse_uptime_secs(output: &str) -> Option<f64> {
         .ok()
 }
 
+/// CPU 累计 jiffies（/proc/stat 首行；单调递增，两次采样差分得占用率）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuTicks {
+    /// 全部模式累计（user+nice+system+idle+iowait+irq+softirq+steal）
+    pub total: u64,
+    /// 空闲累计（idle+iowait）
+    pub idle: u64,
+}
+
+/// 解析 `/proc/stat` 首行 `cpu  user nice system idle iowait irq softirq steal ...`。
+pub fn parse_proc_stat(output: &str) -> Option<CpuTicks> {
+    let line = output.lines().next()?.trim_end_matches('\r');
+    let mut cols = line.split_whitespace();
+    if cols.next()? != "cpu" {
+        return None;
+    }
+    let mut vals = [0u64; 8];
+    for v in vals.iter_mut() {
+        *v = cols.next()?.parse().ok()?;
+    }
+    // user nice system idle iowait irq softirq steal
+    let idle = vals[3] + vals[4];
+    let total = vals.iter().sum();
+    Some(CpuTicks { total, idle })
+}
+
+/// 两次采样差分 → CPU 占用率百分比 0~100（采样间隔内非空闲 jiffies 占比）。
+/// 前值不小于后值（计数器回绕/重启）时返回 None。
+pub fn cpu_usage_percent(prev: CpuTicks, cur: CpuTicks) -> Option<f32> {
+    let total_delta = cur.total.checked_sub(prev.total)?;
+    let idle_delta = cur.idle.checked_sub(prev.idle)?;
+    if total_delta == 0 {
+        return None;
+    }
+    let busy = total_delta.saturating_sub(idle_delta);
+    Some((busy as f32 / total_delta as f32 * 100.0).clamp(0.0, 100.0))
+}
+
+/// 内存占用率百分比（(total-available)/total；缺字段返回 None）。
+pub fn memory_used_percent(mem: &MemoryInfo) -> Option<f32> {
+    match (mem.total_kb, mem.available_kb) {
+        (Some(total), Some(avail)) if total > 0 => {
+            Some(((total - avail) as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    }
+}
+
 /// 开机时长友好格式化：X 天 X 小时 X 分（不足 1 分显示 X 秒）。
 pub fn format_uptime(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -645,15 +716,42 @@ tmpfs                   1000688       0   1000688   0% /dev\n\
 tmpfs                   1000688       0   1000688   0% /data_mirror\n\
 /dev/fuse              10594304 2412864   8050368  24% /storage/emulated\n";
         let entries = parse_df(output);
-        // /cache、/data、/storage/emulated 保留；tmpfs//、/vendor、/data_mirror 过滤
+        // /cache、/data 保留；tmpfs//、/vendor、/data_mirror 过滤；
+        // /storage/emulated 与 /data 同容量三元组 → 去重（返工 G7）
         let mounts: Vec<&str> = entries.iter().map(|e| e.mount.as_str()).collect();
-        assert_eq!(mounts, vec!["/cache", "/data", "/storage/emulated"]);
+        assert_eq!(mounts, vec!["/cache", "/data"]);
         let data = entries.iter().find(|e| e.mount == "/data").unwrap();
         assert_eq!(data.filesystem, "/dev/block/dm-5");
         assert_eq!(data.total_kb, 10594304);
         assert_eq!(data.used_kb, 2412864);
         assert_eq!(data.avail_kb, 8050368);
         assert_eq!(data.used_percent, 24);
+    }
+
+    #[test]
+    fn df同存储多挂载点去重() {
+        // /sdcard → /storage/emulated → /data 三者同一物理存储，容量三元组一致，
+        // 只保留首个（df 输出顺序中 /data 块设备行最先）
+        let output = "Filesystem            1K-blocks    Used Available Use% Mounted on\n\
+/dev/block/dm-5        10594304 2412864   8050368  24% /data\n\
+/dev/fuse              10594304 2412864   8050368  24% /storage/emulated\n\
+/dev/fuse              10594304 2412864   8050368  24% /sdcard\n";
+        let entries = parse_df(output);
+        assert_eq!(entries.len(), 1, "同容量多挂载点应去重为一条");
+        assert_eq!(entries[0].mount, "/data");
+        // 内部存储总量取 /data
+        let (total, used, avail) = internal_storage(&entries).unwrap();
+        assert_eq!((total, used, avail), (10594304, 2412864, 8050368));
+    }
+
+    #[test]
+    fn 内部存储总量无data时取最大分区() {
+        let output = "Filesystem            1K-blocks    Used Available Use% Mounted on\n\
+/dev/block/mmcblk2p10    364504     444    352264   1% /cache\n\
+/dev/block/sda1        30000000 5000000  25000000  17% /mnt/expand/abcd/data\n";
+        let entries = parse_df(output);
+        let (total, _, _) = internal_storage(&entries).unwrap();
+        assert_eq!(total, 30000000, "无 /data 时取容量最大分区");
     }
 
     #[test]
@@ -746,6 +844,38 @@ tmpfs                   1000688       0   1000688   0% /data_mirror\n\
         assert_eq!(format_uptime(3661.0), "1 小时 1 分");
         assert_eq!(format_uptime(125.0), "2 分");
         assert_eq!(format_uptime(42.0), "42 秒");
+    }
+
+    #[test]
+    fn cpu占用率差分() {
+        // 真机采样形态：cpu  user nice system idle iowait irq softirq steal 0 0
+        let prev = parse_proc_stat("cpu  359249 17577 162306 5845766 3462 103364 62329 0 0 0\n").unwrap();
+        let cur = parse_proc_stat("cpu  359262 17577 162318 5846236 3462 103372 62333 0 0 0\n").unwrap();
+        // total Δ=507，idle Δ=470（5846236-5845766），busy Δ=37 → ≈7.3%
+        let usage = cpu_usage_percent(prev, cur).unwrap();
+        assert!((usage - 7.3).abs() < 0.5, "usage={usage}");
+        // 全空闲：Δtotal=100 Δidle=100 → 0%
+        let a = CpuTicks { total: 1000, idle: 900 };
+        let b = CpuTicks { total: 1100, idle: 1000 };
+        assert_eq!(cpu_usage_percent(a, b), Some(0.0));
+        // 全忙：Δidle=0 → 100%
+        let c = CpuTicks { total: 1200, idle: 1000 };
+        assert_eq!(cpu_usage_percent(b, c), Some(100.0));
+        // 计数器回绕（后值更小）→ None
+        assert_eq!(cpu_usage_percent(c, a), None);
+    }
+
+    #[test]
+    fn 内存占用率() {
+        let mem = MemoryInfo {
+            total_kb: Some(2012508),
+            free_kb: Some(184952),
+            available_kb: Some(888248),
+        };
+        let pct = memory_used_percent(&mem).unwrap();
+        // (2012508-888248)/2012508 ≈ 55.9%
+        assert!((pct - 55.9).abs() < 0.2, "pct={pct}");
+        assert_eq!(memory_used_percent(&MemoryInfo::default()), None);
     }
 
     #[test]

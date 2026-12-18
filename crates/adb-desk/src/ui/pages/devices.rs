@@ -157,7 +157,7 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
             .py_2()
             .rounded_md()
             .bg(hsla(0.58, 0.6, 0.5, 0.12))
-            .child(Icon::new(IconName::Info).xsmall().flex_shrink_0())
+            .child(Icon::new(IconName::Info).small().flex_shrink_0())
             .child(Label::new(msg.to_string()).text_xs())
     });
 
@@ -254,7 +254,7 @@ fn device_card(
                 .child(
                     Button::new(format!("fav-{serial}"))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(if favorite {
                             IconName::StarFill
                         } else {
@@ -282,7 +282,7 @@ fn device_card(
                     .items_center()
                     .child(
                         Icon::new(IconName::CircleAlert)
-                            .xsmall()
+                            .small()
                             .text_color(danger),
                     )
                     .child(Label::new(hint).text_xs().text_color(danger)),
@@ -292,7 +292,7 @@ fn device_card(
         .child(
             Button::new(format!("alias-{serial}"))
                 .ghost()
-                .xsmall()
+                .small()
                 .icon(IconName::Pencil)
                 .label("重命名")
                 .on_click(move |_, window, cx| {
