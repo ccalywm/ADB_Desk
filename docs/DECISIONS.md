@@ -404,3 +404,67 @@
 - **影响：** 标题栏高度 32+44 → 34px 一体（侧栏等布局坐标整体上移 36px，
   自动化脚本坐标需重标定）；深色主题所有页面观感统一柔化；
   主题切换/启动路径均经 apply_theme（change → soften 两步，顺序不可颠倒）。
+
+## D-024 自建标题栏取代组件 TitleBar：交互控件不得进 Drag 控制区
+
+- **日期：** 2026-12-18（第六阶段第三轮返工 P1）
+- **问题：** G3 用组件库 `TitleBar::new().child(工具栏)` 实现自绘标题栏后，
+  用户反馈右上角按钮（刷新/底部面板/主题）点击全部无反应。实测复现：
+  点击零响应、零日志、零配置变化、零 panic。
+- **根因：** TitleBar 的 children 容器整体注册
+  `window_control_area(WindowControlArea::Drag)`；Windows 平台
+  NCHITTEST 对 Drag 区返回 HTCAPTION，WM_NCLBUTTONDOWN 进入系统
+  拖动窗口流程，gpui 收不到该区域的任何 click——**事件层静默失效**，
+  渲染截图完全正常（比 KI-015 的拖放失效更难察觉）。
+- **备选方案：** 1) 每个按钮再单独注册反向控制区（无此 API）；
+  2) 给按钮加 on_mouse_down 手动处理（NC 消息不走 gpui 分发，收不到）；
+  3) 弃用组件 TitleBar，自建标题栏。
+- **决定：** 采用方案 3（title_bar.rs 重写）：
+  - 普通按钮/下拉直接放 h_flex 行内（正常客户区，click 正常分发）；
+  - 仅一处空白间隔 `div().id(…).flex_1().h_full()` 设 Drag（拖空白移动窗口）；
+  - 右侧自绘最小化/最大化/关闭三按钮，各设
+    `window_control_area(Min/Max/Close)`——gpui NC 命中测试映射
+    HTMINBUTTON/HTMAXBUTTON/HTCLOSE，原生行为触发（关闭仍走 WM_CLOSE →
+    on_window_should_close 保存配置，KI-006 路径不变）；
+  - main.rs 保留 `TitleBar::window_options()`（appears_transparent 隐藏
+    原生白条，KI-023 结论不变），只是不再用组件 TitleBar 渲染内容；
+  - 顺带移除右上角「设置」按钮（与侧栏底部入口重复，用户要求精简）。
+- **实测验证：** 侧栏折叠（sidebar_collapsed 翻转持久化）、主题切换
+  （theme_mode system→light）、最小化（IsIconic=True）、最大化
+  （IsZoomed=True）全部恢复；窗口拖动经 Drag 间隔仍可用（NC 命中）。
+- **影响：** 记 KI-024；**布局重构后必须逐个按钮做点击→状态断言的
+  交互验证**（只看渲染截图无法发现事件层缺陷）——纳入验证纪律。
+
+## D-025 设备监控可视化：Win11 任务管理器风格 4 栏 + canvas 自绘折线
+
+- **日期：** 2026-12-18（第六阶段第三轮返工 P4）
+- **问题：** 原 CPU/内存监控（G6 柱状 sparkline）+ 网络接口/流量卡片
+  上下分散占空间，用户要求重构为 Windows 11 任务管理器风格的单行
+  4 栏横向监控条，并给出精确视觉规格（色值/字号/布局/平滑面积折线）。
+- **备选方案：** 1) 引入第三方图表库（用户明令禁止未经询问引入）；
+  2) 用 gpui-component 的 chart 组件（样式固定，无法精确满足 Win11 规格）；
+  3) gpui 原生 canvas + PathBuilder 全自绘。
+- **决定：** 采用方案 3（零新增依赖）：
+  - 单行 4 等分（CPU/内存/磁盘/网络），130px 高，浅色 #E5E5E5 外框
+    白底、栏间 1px 竖线（深色模式随主题）；
+  - 每栏三层：顶部（6px 主题色圆点 + 指标名 | 量程上限小字）、
+    左数据区固定 115px（22px font_thin 主数值 + 11px 辅助小字，
+    固定宽防挤压）、右图表区 flex_1（canvas 绘制）；
+  - 折线：60 点 VecDeque（新前旧后，绘制反转左旧右新）、二次贝塞尔
+    平滑（控制点取相邻点水平中点）、PathBuilder::stroke(1.5px) 描边 +
+    闭合路径 linear_gradient(180°, 主题色35%→透明) 渐变填充；
+  - 主题色硬编码用户指定值：CPU #0078D4 / 内存 #8764B8 /
+    磁盘 #CA5010 / 网络 #107C10（gpui::rgb）；
+  - 速率全部增量计算：差分 ÷ **实际采样间隔**（Instant 计时，
+    secs>0.05 防抖），非固定周期假设——采集耗时抖动不影响速率准确性；
+    计数器回绕/切设备（新值<旧值）跳过该采样点；
+  - 磁盘吞吐新增 /proc/diskstats 采集：整盘设备（mmcblkN/sdX/vdX/
+    nvmeXnY）读写扇区求和，排除分区（pN 后缀）与 dm-/loop/ram
+    （覆盖层/虚拟设备防重复计数），扇区按内核约定 512B；
+  - 量程：百分比栏固定 100%，磁盘/网络取近期峰值动态上限（保底
+    1 MB/s / 10 KB/s 防全零扁平）。
+- **原因：** 用户给出精确视觉规格且禁止私引第三方库；canvas+PathBuilder
+  是 gpui 原生低层绘图 API，完全够用且性能可控（每栏每帧 2 条路径）。
+- **影响：** 原 render_monitor（G6 柱状）与 render_network（接口/流量卡片）
+  删除，网络接口 IP 信息并入网络栏辅助小字（动态取首个 UP 接口，
+  严禁写死）；domain 新增 parse_diskstats/is_whole_disk + 单测。

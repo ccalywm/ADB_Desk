@@ -17,11 +17,11 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::domain::device_info::{
-    parse_battery, parse_cpu_cores, parse_df, parse_ip_addr, parse_meminfo, parse_net_dev,
-    parse_proc_stat, parse_ps, parse_refresh_rate, parse_stat_f, parse_uptime_secs,
-    parse_wm_density, parse_wm_size, static_info_from_props, BatteryInfo, CpuTicks,
-    DeviceStaticInfo, DfEntry, DisplayInfo, FsCapacity, MemoryInfo, NetDevStats, NetInterface,
-    ProcessEntry,
+    parse_battery, parse_cpu_cores, parse_df, parse_diskstats, parse_ip_addr, parse_meminfo,
+    parse_net_dev, parse_proc_stat, parse_ps, parse_refresh_rate, parse_stat_f,
+    parse_uptime_secs, parse_wm_density, parse_wm_size, static_info_from_props, BatteryInfo,
+    CpuTicks, DeviceStaticInfo, DfEntry, DiskSectors, DisplayInfo, FsCapacity, MemoryInfo,
+    NetDevStats, NetInterface, ProcessEntry,
 };
 use crate::services::adb::{AdbError, AdbService};
 
@@ -60,6 +60,8 @@ pub struct DynamicInfo {
     /// CPU 累计 jiffies 快照（/proc/stat 首行；返工 G6：
     /// 页面用相邻两次快照差分计算占用率并推入历史环形缓冲）
     pub cpu_ticks: Option<CpuTicks>,
+    /// 磁盘累计读写扇区（/proc/diskstats；返工 P4：两次采样差分得实时吞吐）
+    pub disk_sectors: Option<DiskSectors>,
     /// 单项采集失败的中文说明（展示在对应卡片，不影响其余）
     pub partial_errors: Vec<String>,
 }
@@ -198,6 +200,11 @@ impl DeviceInfoService {
         match self.shell(serial, "head -1 /proc/stat").await {
             Ok(out) => info.cpu_ticks = parse_proc_stat(&out),
             Err(err) => info.partial_errors.push(format!("CPU 采样读取失败：{err}")),
+        }
+        // 磁盘累计扇区（返工 P4：磁盘栏实时吞吐；失败不阻塞，UI 显示 0 占位）
+        match self.shell(serial, "cat /proc/diskstats").await {
+            Ok(out) => info.disk_sectors = Some(parse_diskstats(&out)),
+            Err(err) => info.partial_errors.push(format!("磁盘吞吐读取失败：{err}")),
         }
         // 进程列表
         match self.shell(serial, "ps -A").await {

@@ -303,6 +303,65 @@ pub fn internal_storage(entries: &[DfEntry]) -> Option<(u64, u64, u64)> {
     picked.map(|e| (e.total_kb, e.used_kb, e.avail_kb))
 }
 
+/// 磁盘累计读写扇区（/proc/diskstats；返工 P4 实时吞吐用，两次采样差分得速率）。
+/// 扇区固定 512 字节（内核约定，与设备物理扇区无关）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskSectors {
+    /// 累计读扇区（field 6：sectors read）
+    pub read: u64,
+    /// 累计写扇区（field 10：sectors written）
+    pub written: u64,
+}
+
+/// 是否为整盘设备名（排除分区，避免整盘+分区重复计数）。
+/// mmcblk2 是整盘、mmcblk2p1 是分区；sda 整盘、sda1 分区；nvme0n1 整盘、nvme0n1p1 分区。
+fn is_whole_disk(name: &str) -> bool {
+    // 只统计常见块设备前缀；跳过 dm-/loop/ram/zram（覆盖层或虚拟设备，会重复计数）
+    let known = name.starts_with("mmcblk")
+        || name.starts_with("sd")
+        || name.starts_with("vd")
+        || name.starts_with("nvme");
+    if !known {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        // mmcblkN 为整盘；mmcblkNpM 为分区
+        !rest.contains('p')
+    } else if let Some(rest) = name.strip_prefix("nvme") {
+        // nvme0n1 整盘；nvme0n1p1 分区（p 后接数字）
+        !rest.contains('p')
+    } else {
+        // sd*/vd*：末尾非数字为整盘（sda），末尾数字为分区（sda1）
+        !name.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(true)
+    }
+}
+
+/// 解析 `/proc/diskstats`，汇总所有整盘设备的累计读写扇区。
+///
+/// 真机采样行格式（字段以空白分隔）：
+/// `major minor name reads reads_merged sectors_read ms_read writes writes_merged
+///  sectors_written ms_write ios_in_progress ms_doing_io weighted_ms`
+/// 其中 sectors_read 是第 6 列（0 基索引 5）、sectors_written 是第 10 列（索引 9）。
+pub fn parse_diskstats(output: &str) -> DiskSectors {
+    let mut total = DiskSectors::default();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // major minor name + 至少 11 个统计字段
+        if cols.len() < 14 {
+            continue;
+        }
+        let name = cols[2];
+        if !is_whole_disk(name) {
+            continue;
+        }
+        let read = cols[5].parse::<u64>().unwrap_or(0);
+        let written = cols[9].parse::<u64>().unwrap_or(0);
+        total.read += read;
+        total.written += written;
+    }
+    total
+}
+
 /// 屏幕信息（wm size / wm density / SurfaceFlinger 刷新率）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DisplayInfo {
@@ -876,6 +935,33 @@ tmpfs                   1000688       0   1000688   0% /data_mirror\n\
         // (2012508-888248)/2012508 ≈ 55.9%
         assert!((pct - 55.9).abs() < 0.2, "pct={pct}");
         assert_eq!(memory_used_percent(&MemoryInfo::default()), None);
+    }
+
+    #[test]
+    fn 磁盘扇区解析只取整盘() {
+        // 真机采样：mmcblk2 整盘 + 分区 + dm-（应跳过）+ loop（应跳过）
+        let output = "\
+   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+ 179       0 mmcblk2 34548 46929 2924882 73512 318049 3891 5150264 659352 0 182400 273684 42358 0 6848912 187088\n\
+ 179       1 mmcblk2p1 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150\n\
+ 253       0 dm-0 8301 0 1512458 23048 0 0 0 0 0 7554 23094 0 0 0 0\n";
+        let d = parse_diskstats(output);
+        // 只取 mmcblk2 整盘：sectors_read=2924882（第6列），sectors_written=5150264（第10列）
+        assert_eq!(d.read, 2924882);
+        assert_eq!(d.written, 5150264);
+    }
+
+    #[test]
+    fn 磁盘整盘判定() {
+        assert!(super::is_whole_disk("mmcblk2"));
+        assert!(!super::is_whole_disk("mmcblk2p1"));
+        assert!(super::is_whole_disk("sda"));
+        assert!(!super::is_whole_disk("sda1"));
+        assert!(super::is_whole_disk("nvme0n1"));
+        assert!(!super::is_whole_disk("nvme0n1p1"));
+        // dm-/loop/ram 虚拟或覆盖设备跳过（避免重复计数）
+        assert!(!super::is_whole_disk("dm-0"));
+        assert!(!super::is_whole_disk("loop0"));
     }
 
     #[test]

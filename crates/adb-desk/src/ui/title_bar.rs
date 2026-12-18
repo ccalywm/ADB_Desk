@@ -1,18 +1,29 @@
-// 顶部工具栏：应用名称、面板开关、设备下拉选择器与连接状态、刷新、主题切换、设置入口。
+// 顶部工具栏：应用名称、面板开关、设备下拉选择器与连接状态、刷新、主题切换。
 // 设备选择器为全局设备切换入口（文件管理/Logcat 等模块共用当前设备）。
-// 返工 G3：整个工具栏由组件库 TitleBar 包裹（自绘标题栏，替代 Windows 原生白条；
-// 窗口控制按钮/拖拽移动由 TitleBar 内建，配合 main.rs 的 TitleBar::window_options）。
-use gpui::{Context, IntoElement, ParentElement as _, Styled as _, div, hsla, px};
+//
+// 自绘标题栏（返工 P1，修复 G3 引入的按钮点击失效）：
+// 根因——组件库 TitleBar 把 children 整个包进 `window_control_area(Drag)` 区域，
+// Windows 下该区域命中测试返回 HTCAPTION，内核把按下当"拖动窗口"直接吞掉，
+// 导致区内所有按钮（刷新/面板/主题/设备下拉）收不到 click。
+// 修复：不用组件 TitleBar 包裹工具栏，改为自建 bar——
+//   - 普通按钮不设 window_control_area，处于正常客户区，可正常点击；
+//   - 仅在空白间隔 div 上设 `WindowControlArea::Drag`（拖空白处移动窗口）；
+//   - 右侧最小化/最大化/关闭各自设 `WindowControlArea::Minimize/Maximize/Close`，
+//     点击经 gpui 的 NC 命中测试触发原生最小化/缩放/关闭（关闭走 WM_CLOSE →
+//     on_window_should_close 保存，KI-006 路径不变）。
+// 窗口装饰仍由 main.rs 的 TitleBar::window_options（appears_transparent）隐藏原生白条。
+use gpui::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    WindowControlArea, div, hsla, px,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex};
 
 use crate::config::ThemeModeChoice;
-use crate::domain::device::DeviceState;
+use crate::domain::device::{ConnectionType, DeviceState};
 use crate::ui::pages::PageContext;
 use crate::ui::root::Root;
 
@@ -47,12 +58,12 @@ pub fn render(
     let selected_device = devices.iter().find(|d| Some(&d.serial) == selected_serial.as_ref());
     let (device_label, status_label, status_color) = match &selected_device {
         Some(device) => (
-            device.display_name().to_string(),
+            device_display_label(device),
             format!("{online_count} 台在线"),
             {
                 let (h, s, l) = device.state.color_hsl();
                 hsla(h, s, l, 1.0)
-            }
+            },
         ),
         None => {
             if has_abnormal {
@@ -89,7 +100,7 @@ pub fn render(
         .map(|d| {
             (
                 d.serial.clone(),
-                d.display_name().to_string(),
+                device_display_label(d),
                 d.state.label(),
                 matches!(d.state, DeviceState::Online),
                 Some(d.serial.as_str()) == selected_serial.as_deref(),
@@ -113,12 +124,12 @@ pub fn render(
     let refresh_root = root.clone();
     let refresh_service = ctx.device_service.clone();
     let theme_root = root.clone();
-    let settings_root = root.clone();
     let menu_root = root.clone();
     let manage_root = root;
 
     let border = cx.theme().border;
     let muted_fg = cx.theme().muted_foreground;
+    let title_bg = cx.theme().title_bar;
 
     // 设备选择器：Button + dropdown_menu（PopupMenu 列出全部设备，当前设备打勾）。
     // 注意：dropdown_menu 闭包是 Fn（每次打开重新构建菜单），内部使用捕获变量必须 clone。
@@ -130,7 +141,7 @@ pub fn render(
         .dropdown_caret(true)
         .tooltip("切换当前设备（对文件管理、Logcat 等模块全局生效）")
         .dropdown_menu(move |menu: PopupMenu, _, _| {
-            let mut menu = menu.min_w(px(300.));
+            let mut menu = menu.min_w(px(320.));
             if menu_devices.is_empty() {
                 return menu
                     .item(PopupMenuItem::new("未检测到设备").disabled(true))
@@ -141,7 +152,11 @@ pub fn render(
                                 let manage_root = manage_root.clone();
                                 move |_, window, cx| {
                                     let _ = manage_root.update(cx, |r, cx| {
-                                        r.set_module(crate::ui::pages::ModulePage::Devices, window, cx)
+                                        r.set_module(
+                                            crate::ui::pages::ModulePage::Devices,
+                                            window,
+                                            cx,
+                                        )
                                     });
                                 }
                             }),
@@ -174,46 +189,47 @@ pub fn render(
             )
         });
 
-    // 返工 G3：用组件库 TitleBar 自绘标题栏（隐藏 Windows 原生白条，
-    // 深浅色随主题；最小化/最大化/关闭按钮与拖拽移动由组件内建）。
-    // 组件固定高 34px，内部 bar 容器 flex_1 承载本工具栏（h_full 自适应）。
-    TitleBar::new().child(
-        h_flex()
-            .w_full()
-            .h_full()
-            .px_3()
-            .gap_3()
-            .items_center()
-            .flex_1()
-            .min_w_0()
+    // 自绘标题栏（返工 P1）：普通按钮在正常客户区可点击；空白间隔设 Drag 拖拽区；
+    // 右侧窗口控制按钮各自设对应 WindowControlArea（经 gpui NC 命中测试触发原生行为）。
+    h_flex()
+        .w_full()
+        .h(px(38.))
+        .flex_shrink_0()
+        .items_center()
+        .bg(title_bg)
+        .border_b_1()
+        .border_color(border)
         // 侧栏折叠开关
         .child(
-            Button::new("toggle-sidebar")
-                .small()
-                .ghost()
-                .icon(if sidebar_collapsed {
-                    IconName::PanelLeftOpen
-                } else {
-                    IconName::PanelLeftClose
-                })
-                .tooltip(if sidebar_collapsed {
-                    "展开侧栏"
-                } else {
-                    "折叠侧栏"
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = sidebar_root.update(cx, |r, cx| r.toggle_sidebar(cx));
-                }),
+            div().pl_2().child(
+                Button::new("toggle-sidebar")
+                    .small()
+                    .ghost()
+                    .icon(if sidebar_collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    })
+                    .tooltip(if sidebar_collapsed {
+                        "展开侧栏"
+                    } else {
+                        "折叠侧栏"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = sidebar_root.update(cx, |r, cx| r.toggle_sidebar(cx));
+                    }),
+            ),
         )
         // 应用名称
         .child(
             h_flex()
                 .gap_2()
                 .items_center()
+                .pl_1()
                 .child(Icon::new(IconName::Blocks).small())
                 .child(Label::new("ADB Desk").font_semibold()),
         )
-        .child(div().w(px(1.)).h_5().bg(border))
+        .child(div().mx_2().w(px(1.)).h_5().bg(border))
         // 设备下拉选择器（全局设备切换）
         .child(device_selector)
         // 连接状态指示
@@ -222,6 +238,7 @@ pub fn render(
                 .gap_1p5()
                 .items_center()
                 .min_w_0()
+                .pl_2()
                 .child(div().size_2().rounded_full().bg(status_color).flex_shrink_0())
                 .child(
                     Label::new(status_label)
@@ -230,8 +247,14 @@ pub fn render(
                         .truncate(),
                 ),
         )
-        // 右侧弹性占位
-        .child(div().flex_1())
+        // 弹性拖拽区（空白处拖动窗口；带 id 才注册 hitbox，KI-015）
+        .child(
+            div()
+                .id("titlebar-drag-spacer")
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
         // 刷新设备
         .child(
             Button::new("refresh-devices")
@@ -265,31 +288,89 @@ pub fn render(
                     let _ = panel_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
                 }),
         )
-        // 主题切换
+        // 主题切换（返工 P1：移除右侧「设置」按钮，与左下角侧栏设置入口重复）
         .child(
             Button::new("toggle-theme")
                 .small()
                 .ghost()
                 .icon(theme_icon)
                 .tooltip(theme_tip)
+                .mr_1()
                 .on_click(move |_, window, cx| {
                     let _ = theme_root.update(cx, |root, cx| {
                         root.cycle_theme(window, cx);
                     });
                 }),
         )
-        // 设置入口
-        .child(
-            Button::new("open-settings")
-                .small()
-                .ghost()
-                .icon(IconName::Settings)
-                .tooltip("设置")
-                .on_click(move |_, window, cx| {
-                    let _ = settings_root.update(cx, |root, cx| {
-                        root.set_module(crate::ui::pages::ModulePage::Settings, window, cx);
-                    });
-                }),
-        ),
-    )
+        .child(div().mx_1().w(px(1.)).h_4().bg(border))
+        // 窗口控制按钮（最小化/最大化/关闭）——各自 window_control_area，
+        // 点击经 gpui NC 命中测试触发原生行为（关闭走 WM_CLOSE → 保存，KI-006）
+        .child(window_button(
+            "win-minimize",
+            IconName::WindowMinimize,
+            WindowControlArea::Min,
+            false,
+            cx,
+        ))
+        .child(window_button(
+            "win-maximize",
+            IconName::WindowMaximize,
+            WindowControlArea::Max,
+            false,
+            cx,
+        ))
+        .child(window_button(
+            "win-close",
+            IconName::WindowClose,
+            WindowControlArea::Close,
+            true,
+            cx,
+        ))
+}
+
+/// 设备显示名（返工 P2）：无线连接（serial 为 IP:端口）时在名称/别名后追加
+/// `(IP:端口)`，便于区分多台同型号设备；名称本身已是 serial 时不重复追加。
+fn device_display_label(device: &crate::domain::device::Device) -> String {
+    let name = device.display_name().to_string();
+    if device.connection == ConnectionType::Wireless && name != device.serial {
+        format!("{} ({})", name, device.serial)
+    } else {
+        name
+    }
+}
+
+/// 自绘窗口控制按钮（最小化/最大化/关闭）。
+/// danger=true 用于关闭按钮（悬停红底白字，符合平台惯例）。
+fn window_button(
+    id: &'static str,
+    icon: IconName,
+    area: WindowControlArea,
+    danger: bool,
+    cx: &mut Context<Root>,
+) -> impl IntoElement {
+    let fg = cx.theme().foreground;
+    let hover_bg = if danger {
+        cx.theme().danger
+    } else {
+        cx.theme().accent
+    };
+    let hover_fg = if danger {
+        cx.theme().danger_foreground
+    } else {
+        fg
+    };
+    // window_control_area 让该元素的 hitbox 命中测试返回对应 NC 区域码，
+    // gpui 的 NC 鼠标处理据此触发原生最小化/缩放/关闭（无需自己绑 on_click）。
+    div()
+        .id(id)
+        .w(px(44.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(fg)
+        .hover(|s| s.bg(hover_bg).text_color(hover_fg))
+        .window_control_area(area)
+        .child(Icon::new(icon).small())
 }

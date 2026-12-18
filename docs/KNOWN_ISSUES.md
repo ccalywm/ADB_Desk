@@ -368,3 +368,45 @@
   实测深色模式标题栏区 rgb(33,34,37) 与内容区一体。
 - **教训：** 改窗口 chrome 外观优先找组件库既有方案（TitleBar），
   平台 API 的"返回成功"不等于"视觉生效"，必须像素级验证。
+- **后续更正（第三轮返工 P1，2026-12-18）：** 上述"用组件库 TitleBar
+  包装工具栏"的方案在 Windows 上**不可用于含大量自定义子控件的工具栏**——
+  组件 TitleBar 把 children 整个包进 `window_control_area(Drag)` 区域，
+  Windows 命中测试返回 HTCAPTION 后内核把按下当拖动窗口，**区内所有
+  按钮点击被吞掉**（详见 KI-024）。隐藏原生标题栏（appears_transparent）
+  的做法保留，但标题栏内容改为自建（按钮区不设 Drag、仅空白间隔设 Drag、
+  窗口控制按钮各设 Min/Max/Close 区域）。
+
+## KI-024 组件库 TitleBar 拖拽区吞掉 children 按钮点击（Windows，已踩坑）
+
+- **记录日期：** 2026-12-18（第六阶段第三轮返工 P1，用户反馈右上角按钮全部点不动）
+- **问题描述：** gpui-component `TitleBar::new().child(工具栏)` 后，工具栏内
+  所有 Button（刷新/底部面板/主题/设备下拉/侧栏折叠）点击完全无响应——
+  无日志、无配置变化、无 panic。根因：TitleBar 的 children 容器调用
+  `window_control_area(WindowControlArea::Drag)`，Windows 平台
+  `handle_hit_test_msg` 对 Drag 区返回 `HTCAPTION`，随后
+  `WM_NCLBUTTONDOWN` 进入系统拖动窗口流程（DefWindowProc），
+  **gpui 永远收不到该区域的 click 事件**。组件自带的 min/max/close
+  按钮能用是因为它们在 children 之外、各自注册了 Min/Max/Close 区域。
+- **复现条件：** Windows + 组件 TitleBar 包裹任何含可点击子元素的自定义工具栏。
+  macOS/Linux 不受影响（标题栏拖拽实现不同）。
+- **影响范围：** 所有把交互控件放进组件 TitleBar 的窗口（本项目顶部
+  工具栏整排按钮，第二轮返工 G3 引入、第三轮用户实测发现）。
+- **当前状态：** 已解决（第三轮返工 P1：弃用组件 TitleBar 包裹，
+  自建标题栏；appears_transparent 隐藏原生标题栏保留）。
+- **解决方案（模式）：**
+  ```
+  h_flex()  // 自建标题栏容器
+    .child(按钮组…)            // 正常客户区，可点击
+    .child(div().id("drag")    // 仅空白间隔可拖动
+        .flex_1().h_full()
+        .window_control_area(WindowControlArea::Drag))
+    .child(div().id("min").window_control_area(WindowControlArea::Min)…)
+    .child(div().id("max").window_control_area(WindowControlArea::Max)…)
+    .child(div().id("close").window_control_area(WindowControlArea::Close)…)
+  ```
+  窗口控制区点击经 gpui NC 命中测试触发原生最小化/缩放/关闭，无需自绑
+  on_click（关闭走 WM_CLOSE → on_window_should_close 保存，KI-006 不变）。
+- **教训：** ① 交互控件绝不能放进 Drag 窗口控制区（Windows 下点击被
+  内核吞掉且无任何日志痕迹，比 KI-015 的静默失效更难察觉）；
+  ② 布局重构后必须**逐个按钮**做点击→日志/配置断言的交互验证，
+  只看渲染截图无法发现此类事件层缺陷。

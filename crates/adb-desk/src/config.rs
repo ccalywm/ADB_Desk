@@ -111,16 +111,17 @@ impl Default for TerminalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceInfoConfig {
-    /// 是否开启自动刷新（默认关闭：按需采集纪律，约束 3.4-6）
+    /// 是否开启自动刷新（返工 P3：默认开启——用户要求启动后立即监控；
+    /// 间隔默认 1 秒，采集为一次性命令且上一轮未完成自动跳过，不堆积）
     pub auto_refresh: bool,
-    /// 自动刷新间隔（秒；服务层钳制 ≥5）
+    /// 自动刷新间隔（秒；服务层钳制 ≥1）
     pub refresh_secs: u32,
 }
 
 impl Default for DeviceInfoConfig {
     fn default() -> Self {
         Self {
-            auto_refresh: false,
+            auto_refresh: true,
             refresh_secs: default_device_info_refresh_secs(),
         }
     }

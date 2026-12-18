@@ -56,7 +56,7 @@ ADB_Desk/
             │   ├── log.rs           # LogEntry/LogLevel + threadtime 解析 + LineFramer（终端页复用）+ ps 解析
             │   ├── log_filter.rs    # LogFilter 多维过滤（regex 可选，D-017）
             │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
-            │   └── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程解析（第六阶段）
+            │   └── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
@@ -90,7 +90,7 @@ ADB_Desk/
                     ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
                     ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
                     ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
-                    ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+CPU内存监控图表+进程列表+网络+自动刷新1~30秒）
+                    ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+Win11风格4栏监控条+进程列表+自动刷新1~30秒默认开启）
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
                     ├── capture.rs       # 模块G（第七阶段）
                     ├── scrcpy.rs        # 模块I（第八阶段）
@@ -299,14 +299,16 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
      cat /proc/meminfo + stat -f /data + df -k（白名单分区去重，返工 F2/G7）
      + dumpsys battery + ip -4 addr + cat /proc/net/dev + /proc/uptime + ps -A
      + head -1 /proc/stat（CPU 累计 jiffies，返工 G6）
+     + cat /proc/diskstats（整盘累计扇区，返工 P4 磁盘吞吐）
      单项失败进 partial_errors（工控板缺电池/无权限时其余照常展示）
   → 存储去重（返工 G7）：/data、/storage/emulated、/sdcard 是同一物理存储
      （FUSE 视图，df 容量三元组一致），parse_df 按 (total,used,avail) 去重
      只留 /data；internal_storage 取 /data 为内部存储总量（无则最大分区）
-  → CPU/内存监控（返工 G6）：页面持 cpu_history/mem_history 环形缓冲
-     （有界 120 点，切设备清空）；CPU 占用率用相邻两次 /proc/stat 快照差分
-     （cpu_usage_percent，零额外命令、复用刷新周期），内存 (total-available)/total；
-     render_monitor 用 gpui 原生 canvas 逐柱 fill 自绘 sparkline（零第三方图表库）
+  → 监控采样（返工 P4 重写）：页面持 cpu/mem/disk/net 四条 60 点环形缓冲
+     （新样本在前，切设备清空）；速率类指标 = 累计计数器差分 ÷ **实际采样
+     间隔**（secs>0.05 防抖；计数器回绕/换设备跳过该点）——CPU jiffies、
+     网络全接口字节、磁盘整盘扇区（512B/扇区）；内存为瞬时占比。
+     渲染为 Win11 风格 4 栏监控条（见 3.4d，零第三方图表库）
   → 结束进程：应用进程（名含点号）走 am force-stop <包名>（返工 F1：
      shell 用户 kill 应用进程必 Operation not permitted）；
      非应用进程走 kill，权限不足返回中文解释 + 原始输出保留
@@ -341,13 +343,21 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 - 历史（100 条）/收藏（toggle）持久化到 config [terminal]（低频写盘，D-009）；
   模板 11 条内置（变量占位，点击填充输入框不直接执行）。
 
-### 3.4d 全局 UI 视觉规范（返工 G3，零第三方库）
+### 3.4d 全局 UI 视觉规范（返工 G3 + 第三轮 P1/P4，零第三方库）
 
-- **自绘标题栏**：main.rs 用 `TitleBar::window_options()`（appears_transparent）
-  隐藏 Windows 原生标题栏（原生条不跟随应用主题——gpui 的 set_window_appearance
-  在非 macOS 是 no-op，DWM IMMERSIVE_DARK_MODE 对 DirectComposition 窗口无效，
-  实测白条依旧），工具栏由组件库 `TitleBar` 包装（title_bar.rs），
-  窗口控制按钮/拖拽移动/边缘缩放由组件与 gpui 内建（Argus 同款方案）。
+- **自建标题栏（第三轮返工 P1 重写）**：main.rs 用 `TitleBar::window_options()`
+  （appears_transparent）隐藏 Windows 原生标题栏（原生条不跟随应用主题——
+  gpui 的 set_window_appearance 在非 macOS 是 no-op，DWM IMMERSIVE_DARK_MODE
+  对 DirectComposition 窗口无效，实测白条依旧，KI-023）；但**不用组件库
+  TitleBar 包裹工具栏**——它把 children 整个放进 Drag 窗口控制区，Windows
+  下 HTCAPTION 吞掉区内所有按钮点击（KI-024）。title_bar.rs 自建：
+  普通按钮处于正常客户区可点击；仅空白间隔 div（带 .id()）设
+  `window_control_area(Drag)` 拖动窗口；右侧自绘最小化/最大化/关闭按钮
+  各设 Min/Max/Close 区域（gpui NC 命中测试触发原生行为，关闭走
+  WM_CLOSE → on_window_should_close 保存，KI-006 路径不变）；
+  右上角「设置」按钮已移除（与侧栏底部入口重复，返工 P1）。
+  设备名显示：无线设备（serial 含 IP:端口）追加 `名称 (IP:端口)`
+  区分同型号设备（返工 P2）。
 - **夜间柔化**（theme.rs soften_dark_mode）：深色主题底色 neutral-950 纯黑 →
   深冷灰 #1b1d21、正文 neutral-50 纯白 → 柔和灰白 #d6dae0，对比度 ~20:1 收敛到
   ~11:1（仍高于 WCAG AA 4.5:1）；必须在 Theme::change 之后单独 Theme::update
@@ -356,6 +366,17 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   图标按扩展名分类着色（ui/icon_colors.rs：目录蓝/文本绿/图片粉/音视频紫/
   压缩包橙/APK 青绿/可执行红棕，未知回退中性灰）；状态语义色仍走主题。
 - **按钮尺寸**：全局 xsmall → small（图标按钮 20→24px）。
+- **Win11 任务管理器风格监控条（第三轮返工 P4）**：设备信息页的 CPU/内存/
+  磁盘/网络合并为单行 4 等分横向容器（render_monitor_strip，高 130px，
+  1px #E5E5E5 外框、栏间 1px 竖线、无圆角无间距）；每栏=顶部（6px 主题色
+  圆点+11px 指标名 | 量程上限）+ 左数据区（固定 115px：22px font_thin
+  主数值 + 11px 辅助小字）+ 右图表区（flex_1，canvas + PathBuilder 平滑
+  面积折线：二次贝塞尔、1.5px 描边、linear_gradient 渐变填充 35%→透明、
+  60 点左旧右新、无坐标轴）；主题色 CPU #0078D4/内存 #8764B8/
+  磁盘 #CA5010/网络 #107C10。速率均增量计算：CPU=jiffies 差分、
+  网络=/proc/net/dev 全接口累计字节差分、磁盘=/proc/diskstats 整盘
+  （mmcblkN/sdX/nvmeXnY，排除分区与 dm-/loop 防重复计数）扇区差分，
+  除以**实际采样间隔**（secs>0.05 防抖；计数器回绕/换设备跳过该点）。
 
 ### 3.5 配置持久化（第六阶段实际实现）
 
@@ -373,8 +394,8 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   show_pid/show_tid/show_level/show_tag 列开关，返工新增，serde default 兼容）、
   `[terminal]`（TerminalConfig 子表：history 命令历史 100 条上限 +
   favorites 收藏 + history_limit，第六阶段新增）、
-  `[device_info]`（DeviceInfoConfig 子表：auto_refresh 默认关闭 +
-  refresh_secs 默认 1 秒、服务层钳制 ≥1，第六阶段新增，返工 G5）、
+  `[device_info]`（DeviceInfoConfig 子表：auto_refresh 默认开启 +
+  refresh_secs 默认 1 秒、服务层钳制 ≥1，第六阶段新增，返工 G5/P3）、
   `devices`（序列号 → {alias, favorite}）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/

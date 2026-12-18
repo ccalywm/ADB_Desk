@@ -16,12 +16,13 @@
 
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    point, size, App, AppContext as _, Bounds, Context, Hsla, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, ParentElement as _, Pixels, Render, SharedString, Styled as _,
-    Subscription, WeakEntity, Window, canvas, div, fill, list, px,
+    linear_color_stop, linear_gradient, point, rgb, App, AppContext as _, Bounds, Context,
+    Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
+    PathBuilder, Pixels, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
+    canvas, div, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -81,18 +82,41 @@ pub struct DeviceInfoView {
     /// 进程列表排序
     process_sort: ProcessSort,
 
-    /// CPU 占用率历史（%，返工 G6 监控图表；有界环形，新样本在前）
-    cpu_history: VecDeque<f32>,
+    // ---- Win11 任务管理器风格监控条（返工 P4）----
+    // 四通道各 60 点历史（新样本在前；折线图从右向左绘制，右侧最新）
+    /// CPU 占用率历史（%）
+    cpu_hist: VecDeque<f32>,
     /// 内存占用率历史（%）
-    mem_history: VecDeque<f32>,
-    /// 上一次 CPU jiffies 快照（相邻两次动态采集差分算占用率，零额外命令）
+    mem_hist: VecDeque<f32>,
+    /// 磁盘总吞吐历史（MB/s，/proc/diskstats 扇区差分）
+    disk_hist: VecDeque<f32>,
+    /// 网络总速率历史（KB/s，/proc/net/dev 累计字节差分）
+    net_hist: VecDeque<f32>,
+    /// 网络收/发分速（KB/s，最新值，辅助文字用）
+    net_rx_kbps: f32,
+    net_tx_kbps: f32,
+    /// 磁盘读/写分速（MB/s，最新值）
+    disk_read_mbps: f32,
+    disk_write_mbps: f32,
+    /// 差分基线快照
     prev_cpu_ticks: Option<crate::domain::device_info::CpuTicks>,
+    prev_disk_sectors: Option<crate::domain::device_info::DiskSectors>,
+    prev_net_bytes: Option<(u64, u64)>,
+    /// 上次采样时刻（速率 = 增量 / 实际间隔，间隔抖动不影响数值）
+    prev_sample_at: Option<Instant>,
 
     _subs: Vec<Subscription>,
 }
 
-/// 监控历史样本上限（1 秒间隔 ≈ 2 分钟窗口，有界缓存约束 3.4-7）。
-const HISTORY_LEN: usize = 120;
+/// 监控历史点数（返工 P4：Win11 任务管理器风格，60 个采样点，
+/// 1 秒间隔 ≈ 1 分钟窗口；有界缓存约束 3.4-7）。
+const HISTORY_LEN: usize = 60;
+
+/// Win11 任务管理器四栏主题色（返工 P4 用户指定色值）。
+const CHART_CPU: u32 = 0x0078D4; // 蓝
+const CHART_MEM: u32 = 0x8764B8; // 紫
+const CHART_DISK: u32 = 0xCA5010; // 橙
+const CHART_NET: u32 = 0x107C10; // 绿
 
 /// 进程列表排序方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,9 +178,18 @@ impl DeviceInfoView {
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             process_filter: process_filter.clone(),
             process_sort: ProcessSort::default(),
-            cpu_history: VecDeque::new(),
-            mem_history: VecDeque::new(),
+            cpu_hist: VecDeque::new(),
+            mem_hist: VecDeque::new(),
+            disk_hist: VecDeque::new(),
+            net_hist: VecDeque::new(),
+            net_rx_kbps: 0.0,
+            net_tx_kbps: 0.0,
+            disk_read_mbps: 0.0,
+            disk_write_mbps: 0.0,
             prev_cpu_ticks: None,
+            prev_disk_sectors: None,
+            prev_net_bytes: None,
+            prev_sample_at: None,
             _subs: Vec::new(),
         };
 
@@ -183,13 +216,27 @@ impl DeviceInfoView {
             self.static_info = None;
             self.dynamic = None;
             self.error = None;
-            // 监控历史属于旧设备，清空避免图表跨设备混样（返工 G6）
-            self.cpu_history.clear();
-            self.mem_history.clear();
-            self.prev_cpu_ticks = None;
+            // 监控历史与差分基线属于旧设备，清空避免跨设备混样（返工 G6/P4）
+            self.reset_monitor();
             self.refresh_generation += 1;
             self.reload_all(cx);
         }
+    }
+
+    /// 清空监控历史与差分基线（切设备时调用，避免跨设备数据混淆）。
+    fn reset_monitor(&mut self) {
+        self.cpu_hist.clear();
+        self.mem_hist.clear();
+        self.disk_hist.clear();
+        self.net_hist.clear();
+        self.net_rx_kbps = 0.0;
+        self.net_tx_kbps = 0.0;
+        self.disk_read_mbps = 0.0;
+        self.disk_write_mbps = 0.0;
+        self.prev_cpu_ticks = None;
+        self.prev_disk_sectors = None;
+        self.prev_net_bytes = None;
+        self.prev_sample_at = None;
     }
 
     /// 离开页面：停止自动刷新（Root set_module 调用，约束 3.4-9）。
@@ -256,27 +303,62 @@ impl DeviceInfoView {
         .detach();
     }
 
-    /// 监控采样入历史（返工 G6）：CPU 用相邻两次 /proc/stat 快照差分算占用率
-    /// （零额外命令、无延迟——复用自动刷新周期），内存用 (total-available)/total。
-    /// 首次采样只有 CPU 快照无差分基线，跳过 CPU 点；历史上限 HISTORY_LEN 丢最旧。
+    /// 监控采样入历史（返工 P4：Win11 风格四通道，60 点有界环形）。
+    ///
+    /// 速率类指标（磁盘/网络）用累计计数器差分 ÷ 实际采样间隔——间隔抖动
+    /// （命令耗时不均）不影响数值准确性；CPU 用 jiffies 差分（自带时间归一）；
+    /// 内存为瞬时占比。首次采样只存基线不产点（无差分依据）。
     fn push_monitor_samples(&mut self, info: &DynamicInfo) {
+        let now = Instant::now();
+        let elapsed = self.prev_sample_at.map(|t| now.duration_since(t).as_secs_f32());
+        self.prev_sample_at = Some(now);
+
+        // CPU：jiffies 差分（cpu_usage_percent 内部已按 busy/total 归一）
         if let Some(cur) = info.cpu_ticks {
             if let Some(prev) = self.prev_cpu_ticks {
                 if let Some(usage) = cpu_usage_percent(prev, cur) {
-                    self.cpu_history.push_front(usage);
-                    while self.cpu_history.len() > HISTORY_LEN {
-                        self.cpu_history.pop_back();
-                    }
+                    push_hist(&mut self.cpu_hist, usage);
                 }
             }
             self.prev_cpu_ticks = Some(cur);
         }
+
+        // 内存：瞬时占比
         if let Some(pct) = memory_used_percent(&info.memory) {
-            self.mem_history.push_front(pct);
-            while self.mem_history.len() > HISTORY_LEN {
-                self.mem_history.pop_back();
+            push_hist(&mut self.mem_hist, pct);
+        }
+
+        // 磁盘：扇区差分 ÷ 实际间隔 → MB/s（扇区固定 512 字节）
+        if let Some(cur) = info.disk_sectors {
+            if let (Some(prev), Some(secs)) = (self.prev_disk_sectors, elapsed) {
+                if secs > 0.05 && cur.read >= prev.read && cur.written >= prev.written {
+                    let read_mbps =
+                        (cur.read - prev.read) as f32 * 512.0 / secs / (1024.0 * 1024.0);
+                    let write_mbps =
+                        (cur.written - prev.written) as f32 * 512.0 / secs / (1024.0 * 1024.0);
+                    self.disk_read_mbps = read_mbps;
+                    self.disk_write_mbps = write_mbps;
+                    push_hist(&mut self.disk_hist, read_mbps + write_mbps);
+                }
+            }
+            self.prev_disk_sectors = Some(cur);
+        }
+
+        // 网络：全接口累计字节差分 ÷ 实际间隔 → KB/s（收+发合计驱动折线）
+        let (rx, tx): (u64, u64) = info
+            .net_stats
+            .iter()
+            .fold((0u64, 0u64), |(r, t), s| (r + s.rx_bytes, t + s.tx_bytes));
+        if let (Some((prev_rx, prev_tx)), Some(secs)) = (self.prev_net_bytes, elapsed) {
+            if secs > 0.05 && rx >= prev_rx && tx >= prev_tx {
+                let rx_kbps = (rx - prev_rx) as f32 / secs / 1024.0;
+                let tx_kbps = (tx - prev_tx) as f32 / secs / 1024.0;
+                self.net_rx_kbps = rx_kbps;
+                self.net_tx_kbps = tx_kbps;
+                push_hist(&mut self.net_hist, rx_kbps + tx_kbps);
             }
         }
+        self.prev_net_bytes = Some((rx, tx));
     }
 
     /// 采集动态信息（手动刷新/自动刷新）。
@@ -744,9 +826,8 @@ impl Render for DeviceInfoView {
                     }),
             );
 
-        // ---------- 网络区 ----------
-        let net_pane = self.render_network(cx);
-        let monitor_pane = self.render_monitor(cx);
+        // ---------- Win11 任务管理器风格监控条（返工 P4：4 栏横向） ----------
+        let monitor_strip = self.render_monitor_strip(cx);
 
         // ---------- 主体 ----------
         v_flex()
@@ -780,7 +861,7 @@ impl Render for DeviceInfoView {
                     .p_2()
                     .gap_2()
                     .items_stretch()
-                    // 左列：信息卡片（滚动）+ CPU/内存监控 + 网络区
+                    // 左列：信息卡片（滚动）+ 监控条
                     .child(
                         v_flex()
                             .flex_1()
@@ -795,8 +876,7 @@ impl Render for DeviceInfoView {
                                     .overflow_y_scrollbar()
                                     .child(cards),
                             )
-                            .child(monitor_pane)
-                            .child(net_pane),
+                            .child(monitor_strip),
                     )
                     .child(process_pane),
             )
@@ -1184,344 +1264,376 @@ impl DeviceInfoView {
             .into_any_element()
     }
 
-    /// CPU/内存监控（返工 G6）：当前占用 + 历史柱状图。
-    /// 图表用 gpui 原生 canvas 自绘（fill 矩形逐柱），**不引入任何第三方
-    /// 图表库**（依赖纪律：用户明确要求不得私自引入）；形态参考 Android
-    /// Studio Profiler 的滚动时序图——新样本从右侧进入，最多 120 点。
-    fn render_monitor(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Win11 任务管理器风格监控条（返工 P4）：单行 4 等分横向容器，
+    /// 从左到右 CPU / 内存 / 磁盘 / 网络；子栏间仅 1px 竖线分隔（无圆角无间距）。
+    /// 浅色模式白底 + #E5E5E5 外框（用户指定），深色模式随主题（夜间柔化一致）。
+    fn render_monitor_strip(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let border = cx.theme().border;
-        let muted_fg = cx.theme().muted_foreground;
         let theme_bg = cx.theme().background;
-        let cpu_color = cx.theme().info;
-        let mem_color = cx.theme().warning;
-        let grid_color = cx.theme().border;
-
-        let cpu_now = self.cpu_history.front().copied();
-        let mem_now = self.mem_history.front().copied();
-        // 历史（新→旧）；图表从右向左绘制，右侧为最新样本
-        let cpu_data: Vec<f32> = self.cpu_history.iter().copied().collect();
-        let mem_data: Vec<f32> = self.mem_history.iter().copied().collect();
-        let enough = !cpu_data.is_empty();
-
-        /// 自绘柱状时序图（数据 0~100，右端最新）。
-        fn sparkline(data: Vec<f32>, color: Hsla, grid: Hsla) -> gpui::AnyElement {
-            canvas(
-                move |_bounds, _window, _cx| data,
-                move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
-                    let w = bounds.size.width;
-                    let h = bounds.size.height;
-                    // 背景参考线：50% / 100%（0% 即底边）
-                    for frac in [0.0f32, 0.5] {
-                        let y = bounds.origin.y + h * frac;
-                        window.paint_quad(fill(
-                            Bounds::new(point(bounds.origin.x, y), size(w, px(1.0))),
-                            grid,
-                        ));
-                    }
-                    if data.is_empty() {
-                        return;
-                    }
-                    let n = data.len() as f32;
-                    let bar_w = (w / n).max(px(1.0));
-                    for (i, v) in data.iter().enumerate() {
-                        let bh = h * (v.clamp(0.0, 100.0) / 100.0);
-                        if bh <= px(0.5) {
-                            continue; // 近零样本不画（避免底边噪点）
-                        }
-                        // data[0] 最新 → 贴右缘；越旧越靠左
-                        let x = bounds.origin.x + w - bar_w * (i as f32 + 1.0);
-                        if x < bounds.origin.x {
-                            break;
-                        }
-                        let y = bounds.origin.y + h - bh;
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, y), size(bar_w - px(0.5), bh)),
-                            color,
-                        ));
-                    }
-                },
-            )
-            .w_full()
-            .h(px(56.))
-            .into_any_element()
-        }
-
-        let cpu_text = cpu_now
-            .map(|v| format!("{v:.0}%"))
-            .unwrap_or_else(|| "—".to_string());
-        let mem_text = mem_now
-            .map(|v| format!("{v:.0}%"))
-            .unwrap_or_else(|| "—".to_string());
-
-        v_flex()
-            .w_full()
-            .flex_none()
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .bg(theme_bg)
-            .overflow_hidden()
-            // 标题行：两列当前值
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(Icon::new(IconName::Gauge).small().text_color(muted_fg))
-                    .child(
-                        Label::new("CPU / 内存监控")
-                            .text_xs()
-                            .font_semibold(),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(format!("CPU {cpu_text}"))
-                            .text_xs()
-                            .text_color(cpu_color),
-                    )
-                    .child(
-                        Label::new(format!("内存 {mem_text}"))
-                            .text_xs()
-                            .text_color(mem_color),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_2()
-                    .gap_1()
-                    .when(!enough, |this| {
-                        this.child(
-                            Label::new(
-                                "开启自动刷新（建议 1 秒）后积累 CPU/内存监控曲线；CPU 需两次采样差分，首个刷新周期后开始出图",
-                            )
-                            .text_xs()
-                            .text_color(muted_fg),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_center()
-                            .child(Label::new("CPU").text_xs().text_color(muted_fg).w(px(34.)).flex_none())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(56.))
-                                    .child(sparkline(cpu_data, cpu_color, grid_color)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_center()
-                            .child(Label::new("内存").text_xs().text_color(muted_fg).w(px(34.)).flex_none())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(56.))
-                                    .child(sparkline(mem_data, mem_color, grid_color)),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// 网络区：接口 IP 表 + 累计流量表（左右两块，固定高度）。
-    fn render_network(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
         let muted_fg = cx.theme().muted_foreground;
-        let theme_bg = cx.theme().background;
-        let success = cx.theme().success;
-
-        let Some(dynamic) = &self.dynamic else {
-            return v_flex()
-                .w_full()
-                .h(px(130.))
-                .flex_none()
-                .border_1()
-                .border_color(border)
-                .rounded_lg()
-                .bg(theme_bg)
-                .items_center()
-                .justify_center()
-                .child(Label::new("网络信息：点击刷新采集").text_xs().text_color(muted_fg))
-                .into_any_element();
+        let frame = if cx.theme().mode.is_dark() {
+            border
+        } else {
+            rgb(0xE5E5E5).into()
         };
 
-        let iface_rows: Vec<gpui::AnyElement> = dynamic
-            .interfaces
-            .iter()
-            .map(|i| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Network)
-                            .small()
-                            .text_color(if i.up { success } else { muted_fg }),
-                    )
-                    .child(
-                        Label::new(i.name.clone())
-                            .text_xs()
-                            .w(px(80.))
-                            .flex_none()
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(i.ipv4.clone())
-                            .text_xs()
-                            .text_color(if i.up { success } else { muted_fg })
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(if i.up { "UP" } else { "DOWN" })
-                            .text_xs()
-                            .text_color(if i.up { success } else { muted_fg })
-                            .flex_none(),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        // 内存量程上限：物理总内存
+        let mem_total_text = self
+            .dynamic
+            .as_ref()
+            .and_then(|d| d.memory.total_kb)
+            .map(|kb| human_size(kb * 1024))
+            .unwrap_or_else(|| "—".to_string());
 
-        let net_rows: Vec<gpui::AnyElement> = dynamic
-            .net_stats
-            .iter()
-            .map(|s| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Label::new(s.name.clone())
-                            .text_xs()
-                            .w(px(70.))
-                            .flex_none()
-                            .truncate(),
-                    )
-                    .child(Icon::new(IconName::ArrowDownToLine).small().text_color(success))
-                    .child(
-                        Label::new(human_size(s.rx_bytes))
-                            .text_xs()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(Icon::new(IconName::ArrowUpFromLine).small().text_color(muted_fg))
-                    .child(
-                        Label::new(human_size(s.tx_bytes))
-                            .text_xs()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .into_any_element()
+        // 磁盘/网络量程上限：近期峰值动态计算（下限保底防全零扁平）
+        let disk_peak = self.disk_hist.iter().fold(1.0f32, |m, v| m.max(*v));
+        let net_peak = self.net_hist.iter().fold(10.0f32, |m, v| m.max(*v));
+
+        // CPU 辅助小字：核数 + 最大频率（静态缓存）
+        let cpu_sub = {
+            let si = self.static_info.as_ref();
+            let cores = si.and_then(|s| s.cpu_cores).map(|c| format!("{c} 核"));
+            let freq = si
+                .and_then(|s| s.cpu_max_freq_khz)
+                .map(|f| format!("{:.2} GHz", f as f64 / 1_000_000.0));
+            match (cores, freq) {
+                (Some(c), Some(f)) => format!("{c} · {f}"),
+                (Some(c), None) => c,
+                (None, Some(f)) => f,
+                (None, None) => "—".to_string(),
+            }
+        };
+        // 内存辅助小字：占用百分比
+        let mem_sub = self
+            .mem_hist
+            .front()
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
+        // 磁盘辅助小字：读/写分速
+        let disk_sub = format!(
+            "读 {} · 写 {}",
+            format_rate_mbps(self.disk_read_mbps),
+            format_rate_mbps(self.disk_write_mbps)
+        );
+        // 网络辅助小字：活跃网卡 · IP（动态取首个 UP 接口，严禁写死）+ 收/发分速
+        let (net_iface_sub, net_rate_sub) = self
+            .dynamic
+            .as_ref()
+            .map(|d| {
+                let iface = d
+                    .interfaces
+                    .iter()
+                    .find(|i| i.up)
+                    .map(|i| format!("{} · {}", i.name, i.ipv4))
+                    .unwrap_or_else(|| "无活跃网卡".to_string());
+                (
+                    iface,
+                    format!(
+                        "收 {} · 发 {}",
+                        format_rate_kbps(self.net_rx_kbps),
+                        format_rate_kbps(self.net_tx_kbps)
+                    ),
+                )
             })
-            .collect();
+            .unwrap_or_else(|| ("—".to_string(), "—".to_string()));
+
+        // 主数值（22px 细体）
+        let cpu_main = self
+            .cpu_hist
+            .front()
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let mem_main = self
+            .dynamic
+            .as_ref()
+            .and_then(|d| {
+                let total = d.memory.total_kb?;
+                let avail = d.memory.available_kb?;
+                Some(format!(
+                    "{:.1} / {:.1} GB",
+                    total.saturating_sub(avail) as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0
+                ))
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let disk_main = format_rate_mbps(*self.disk_hist.front().unwrap_or(&0.0));
+        let net_main = format_rate_kbps(*self.net_hist.front().unwrap_or(&0.0));
+
+        // 图表数据：存储为新在前，rev 成旧→新（画布左旧右新）
+        let cpu_hist: Vec<f32> = self.cpu_hist.iter().rev().copied().collect();
+        let mem_hist: Vec<f32> = self.mem_hist.iter().rev().copied().collect();
+        let disk_hist: Vec<f32> = self.disk_hist.iter().rev().copied().collect();
+        let net_hist: Vec<f32> = self.net_hist.iter().rev().copied().collect();
 
         h_flex()
             .w_full()
             .h(px(130.))
             .flex_none()
-            .gap_2()
-            .items_stretch()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .bg(theme_bg)
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .gap_1()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(Icon::new(IconName::Wifi).small().text_color(muted_fg))
-                            .child(Label::new("网络接口 / IP").text_xs().font_semibold()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scrollbar()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .p_2()
-                                    .gap_0p5()
-                                    .when(iface_rows.is_empty(), |this| {
-                                        this.child(
-                                            Label::new("无 IPv4 接口")
-                                                .text_xs()
-                                                .text_color(muted_fg),
-                                        )
-                                    })
-                                    .children(iface_rows),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_lg()
-                    .bg(theme_bg)
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .gap_1()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(Icon::new(IconName::Gauge).small().text_color(muted_fg))
-                            .child(Label::new("流量（开机以来累计）").text_xs().font_semibold()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scrollbar()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .p_2()
-                                    .gap_0p5()
-                                    .when(net_rows.is_empty(), |this| {
-                                        this.child(
-                                            Label::new("无流量数据")
-                                                .text_xs()
-                                                .text_color(muted_fg),
-                                        )
-                                    })
-                                    .children(net_rows),
-                            ),
-                    ),
-            )
+            .border_1()
+            .border_color(frame)
+            .bg(theme_bg)
+            .overflow_hidden()
+            .child(monitor_column(
+                "CPU",
+                rgb(CHART_CPU).into(),
+                "100%".to_string(),
+                cpu_main,
+                cpu_sub,
+                None,
+                cpu_hist,
+                100.0,
+                (fg, muted_fg),
+            ))
+            .child(column_divider(border))
+            .child(monitor_column(
+                "内存",
+                rgb(CHART_MEM).into(),
+                mem_total_text,
+                mem_main,
+                mem_sub,
+                None,
+                mem_hist,
+                100.0,
+                (fg, muted_fg),
+            ))
+            .child(column_divider(border))
+            .child(monitor_column(
+                "磁盘",
+                rgb(CHART_DISK).into(),
+                format!("{}/s", format_rate_mbps(disk_peak)),
+                disk_main,
+                disk_sub,
+                None,
+                disk_hist,
+                disk_peak,
+                (fg, muted_fg),
+            ))
+            .child(column_divider(border))
+            .child(monitor_column(
+                "网络",
+                rgb(CHART_NET).into(),
+                format!("{}/s", format_rate_kbps(net_peak)),
+                net_main,
+                net_iface_sub,
+                Some(net_rate_sub),
+                net_hist,
+                net_peak,
+                (fg, muted_fg),
+            ))
             .into_any_element()
     }
+}
+
+// ---- Win11 风格监控条自由函数（返工 P4） ----
+
+/// 历史入队（新样本在前，有界 HISTORY_LEN 丢最旧）。
+fn push_hist(hist: &mut VecDeque<f32>, value: f32) {
+    hist.push_front(value);
+    while hist.len() > HISTORY_LEN {
+        hist.pop_back();
+    }
+}
+
+/// KB/s 速率友好格式。
+fn format_rate_kbps(v: f32) -> String {
+    if v < 1024.0 {
+        format!("{v:.0} KB/s")
+    } else {
+        format!("{:.1} MB/s", v / 1024.0)
+    }
+}
+
+/// MB/s 速率友好格式（小值降级 KB/s 保可读）。
+fn format_rate_mbps(v: f32) -> String {
+    if v < 0.1 {
+        format!("{:.0} KB/s", v * 1024.0)
+    } else {
+        format!("{v:.1} MB/s")
+    }
+}
+
+/// 栏间 1px 竖线分隔（无圆角无间距，Win11 任务管理器同款）。
+fn column_divider(border: Hsla) -> gpui::AnyElement {
+    div()
+        .w(px(1.))
+        .h_full()
+        .bg(border)
+        .flex_none()
+        .into_any_element()
+}
+
+/// 单个监控栏：顶部（色点+指标名 | 量程上限）+ 左数据区（固定 115px 防挤压）
+/// + 右图表区（flex_1 + h_full，平滑面积折线）。
+///
+/// scale_max 为纵轴量程（百分比栏固定 100，速率栏为近期峰值动态上限）。
+#[allow(clippy::too_many_arguments)]
+fn monitor_column(
+    name: &'static str,
+    color: Hsla,
+    scale_text: String,
+    main_text: String,
+    sub_text: String,
+    sub_text2: Option<String>,
+    history: Vec<f32>,
+    scale_max: f32,
+    theme: (Hsla, Hsla),
+) -> gpui::AnyElement {
+    let (fg, muted_fg) = theme;
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px_3()
+        .py_2()
+        .gap_1()
+        // 顶部栏：左 6px 色点+指标名，右 11px 浅灰量程
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .child(div().size(px(6.)).rounded_full().bg(color).flex_none())
+                .child(
+                    Label::new(name)
+                        .text_size(px(11.))
+                        .text_color(fg)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    Label::new(scale_text)
+                        .text_size(px(11.))
+                        .text_color(muted_fg)
+                        .flex_none(),
+                ),
+        )
+        // 主体：左数据区（固定宽防挤压）+ 右图表区
+        .child(
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .w(px(115.))
+                        .flex_none()
+                        .justify_center()
+                        .gap_0p5()
+                        .child(
+                            Label::new(main_text)
+                                .text_size(px(22.))
+                                .font_thin()
+                                .text_color(fg)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .child(
+                            Label::new(sub_text)
+                                .text_size(px(11.))
+                                .text_color(muted_fg)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .when_some(sub_text2, |this, t| {
+                            this.child(
+                                Label::new(t)
+                                    .text_size(px(11.))
+                                    .text_color(muted_fg)
+                                    .w_full()
+                                    .truncate(),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(area_chart(history, color, scale_max)),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 平滑连续面积折线图（gpui 原生 canvas + PathBuilder，零第三方图表库）。
+///
+/// - 数据左旧右新，最近 60 点；
+/// - 相邻点二次贝塞尔平滑（控制点取水平中点，曲线连续无折角）；
+/// - 1.5px 描边 + 底部线性渐变填充（主题色 35% → 透明，自上而下）；
+/// - 无坐标轴无网格线（Win11 任务管理器同款极简风格）。
+fn area_chart(history: Vec<f32>, color: Hsla, scale_max: f32) -> gpui::AnyElement {
+    canvas(
+        move |_bounds, _window, _cx| history,
+        move |bounds: Bounds<Pixels>, data: Vec<f32>, window: &mut Window, _cx: &mut App| {
+            if data.len() < 2 {
+                return;
+            }
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= px(1.0) || h <= px(1.0) {
+                return;
+            }
+            let max = if scale_max > 0.0 { scale_max } else { 1.0 };
+            let n = data.len();
+            let step_x = w / (n - 1) as f32;
+
+            // 数据点 → 画布坐标（值钳制 [0, max]；底边为 0 值线）
+            let points: Vec<gpui::Point<Pixels>> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let x = bounds.origin.x + step_x * i as f32;
+                    let ratio = (v / max).clamp(0.0, 1.0);
+                    let y = bounds.origin.y + h * (1.0 - ratio);
+                    point(x, y)
+                })
+                .collect();
+
+            // 1) 渐变填充：平滑折线 + 底边闭合
+            let mut fill_path = PathBuilder::fill();
+            fill_path.move_to(points[0]);
+            for pair in points.windows(2) {
+                let (p0, p1) = (pair[0], pair[1]);
+                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
+                fill_path.curve_to(p1, ctrl);
+            }
+            let last = *points.last().unwrap();
+            let bottom_y = bounds.origin.y + h;
+            fill_path.line_to(point(last.x, bottom_y));
+            fill_path.line_to(point(points[0].x, bottom_y));
+            fill_path.close();
+            if let Ok(path) = fill_path.build() {
+                let mut top = color;
+                top.a = 0.35;
+                let mut bottom_color = color;
+                bottom_color.a = 0.0;
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(top, 0.0),
+                        linear_color_stop(bottom_color, 1.0),
+                    ),
+                );
+            }
+
+            // 2) 1.5px 描边（同一条平滑折线，不闭合）
+            let mut stroke_path = PathBuilder::stroke(px(1.5));
+            stroke_path.move_to(points[0]);
+            for pair in points.windows(2) {
+                let (p0, p1) = (pair[0], pair[1]);
+                let ctrl = point((p0.x + p1.x) / 2.0, p0.y);
+                stroke_path.curve_to(p1, ctrl);
+            }
+            if let Ok(path) = stroke_path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
 }
