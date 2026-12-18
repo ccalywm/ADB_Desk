@@ -315,7 +315,11 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   → 自动刷新：用户显式开启的监控语义（非无条件轮询），间隔下拉 1/2/3/5/10/30 秒
      钳制 ≥1 秒（MIN_AUTO_REFRESH_SECS，返工 G5：默认 1 秒）；代际号防旧任务竞态；
      离开页面 deactivate（递增代际号）停止采集（约束 3.4-9）；
-     上一轮未完成时跳过本轮（防命令堆积）
+     上一轮未完成时跳过本轮（防命令堆积，auto_inflight 与 dynamic_loading
+     双标志互斥）；自动采集走 load_dynamic(silent=true)——不置
+     dynamic_loading、不发起始 notify，刷新按钮无禁用态闪烁
+     （返工 M5）；手动来源（刷新按钮/进页/切设备/结束进程后）
+     silent=false 保留按钮禁用与卡片「采集中…」
 ```
 
 ### 3.4c ADB 终端数据流（command_service.rs + terminal.rs，第六阶段已实现）

@@ -62,7 +62,13 @@ pub struct DeviceInfoView {
     static_loading: bool,
     /// 动态信息（手动/自动刷新）
     dynamic: Option<DynamicInfo>,
+    /// 动态采集进行中（**仅手动刷新**）——驱动刷新按钮禁用态与卡片
+    /// 「采集中…」；自动刷新不置位，避免按钮随采集周期反复禁用/恢复
+    /// 产生闪烁（返工 M5）
     dynamic_loading: bool,
+    /// 动态采集进行中（**仅自动刷新**）——仅供自动循环防命令堆积，
+    /// 不参与任何 UI 渲染
+    auto_inflight: bool,
     /// 采集错误（中文）
     error: Option<SharedString>,
     /// 上次刷新时间（本地时间戳展示）
@@ -169,6 +175,7 @@ impl DeviceInfoView {
             static_loading: false,
             dynamic: None,
             dynamic_loading: false,
+            auto_inflight: false,
             error: None,
             last_refresh: None,
             auto_refresh,
@@ -260,7 +267,7 @@ impl DeviceInfoView {
     /// 全量刷新：静态 + 动态（进入页面/切设备）。
     fn reload_all(&mut self, cx: &mut Context<Self>) {
         self.load_static(cx);
-        self.load_dynamic(cx);
+        self.load_dynamic(false, cx);
         if self.auto_refresh {
             self.spawn_auto_refresh(cx);
         }
@@ -360,18 +367,31 @@ impl DeviceInfoView {
         self.prev_net_bytes = Some((rx, tx));
     }
 
-    /// 采集动态信息（手动刷新/自动刷新）。
-    fn load_dynamic(&mut self, cx: &mut Context<Self>) {
+    /// 采集动态信息。
+    ///
+    /// 返工 M5：`silent=true`（自动刷新循环专用）**不置 dynamic_loading、
+    /// 不发起始 notify**——否则刷新按钮随采集周期反复「禁用变暗→恢复」
+    /// 产生闪烁。手动来源（刷新按钮/进页/切设备/结束进程后）一律
+    /// `silent=false`，行为不变（按钮禁用防重复点击 + 卡片「采集中…」）。
+    fn load_dynamic(&mut self, silent: bool, cx: &mut Context<Self>) {
         let Some(serial) = self.serial.clone() else {
             return;
         };
         let service = self.service.clone();
-        self.dynamic_loading = true;
-        cx.notify();
+        if silent {
+            self.auto_inflight = true;
+        } else {
+            self.dynamic_loading = true;
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let result = service.collect_dynamic(&serial).await;
             let _ = this.update(cx, |view, cx| {
-                view.dynamic_loading = false;
+                if silent {
+                    view.auto_inflight = false;
+                } else {
+                    view.dynamic_loading = false;
+                }
                 match result {
                     Ok(info) => {
                         let procs = info.processes.len();
@@ -412,9 +432,10 @@ impl DeviceInfoView {
                         if view.refresh_generation != generation || !view.auto_refresh {
                             return false;
                         }
-                        // 上一轮采集未完成时跳过本轮（防命令堆积）
-                        if !view.dynamic_loading {
-                            view.load_dynamic(cx);
+                        // 上一轮采集未完成时跳过本轮（防命令堆积；
+                        // 手动刷新进行中同样跳过）
+                        if !view.auto_inflight && !view.dynamic_loading {
+                            view.load_dynamic(true, cx);
                         }
                         true
                     })
@@ -483,7 +504,7 @@ impl DeviceInfoView {
                             cx,
                             format!("已结束进程：{name}（PID {pid}，设备 {serial}）"),
                         );
-                        view.load_dynamic(cx);
+                        view.load_dynamic(false, cx);
                     }
                     Err(err) => {
                         view.error = Some(err.to_string().into());
@@ -600,7 +621,8 @@ impl Render for DeviceInfoView {
                     .tooltip("重新采集动态信息（内存/存储/电池/网络/进程）")
                     .disabled(dynamic_loading || no_device)
                     .on_click(move |_, _, cx| {
-                        let _ = weak_refresh.update(cx, |view, cx| view.load_dynamic(cx));
+                        let _ =
+                            weak_refresh.update(cx, |view, cx| view.load_dynamic(false, cx));
                     }),
             )
             .child(
