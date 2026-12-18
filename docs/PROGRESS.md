@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第六阶段已验收通过（Windows + macOS，2026-12-18）；待进入第七阶段：截图和录屏**
+- **当前阶段：第七阶段（截图和录屏）编码与真机实测完成，待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -12,6 +12,7 @@
 - 第五阶段：已验收通过（2026-12-17，git 120f1e7 / f5d5e7b / c221c7f / c85278e，含三轮返工）
 - 第六阶段：已验收通过（2026-12-18，git 84992a2 / 8c23379 / b75a3e6 / 7c234e4 / 94c4e28 /
       f4289f3 / 803d57c / d37da54，含三轮返工 + macOS 四轮适配返工 KI-025 + M5 闪烁修复）
+- 第七阶段：编码 + 真机实测完成（2026-12-18），待用户验收
 - 更新日期：2026-12-18
 
 ## 第三阶段已完成任务
@@ -1057,6 +1058,106 @@ debug_assert panic（仅读屏器/UIA 客户端连入即 Accessibility activated
 （未增删元素/未改 id），属 gpui 框架层既有问题，仅 debug 构建+辅助
 功能激活的罕见组合触发，记录备查。
 
+## 第七阶段已完成任务（2026-12-18）
+
+- [x] 7.1 `domain/capture.rs`（纯函数+单测，无 gpui 依赖）：
+      `sanitize_file_component`（文件名非法字符替换，无线序列号 172.16.14.9:5555
+      的冒号必须处理）、`compact_stamp`（含秒紧凑时间戳 20261218_153045，
+      自带 civil 换算——format_unix_time 只到分钟，同分钟多次截图会重名）、
+      `screenshot_file_name`/`recording_file_name`/`recording_remote_path`
+      （设备端临时文件固定前缀 /data/local/tmp/adbdesk_record_）、
+      `is_png`（PNG 魔数 8 字节校验）、`mp4_has_moov`（MP4 顶层 box 扫描，
+      含 64 位 largesize 与损坏数据护栏；moov 缺失 = 不可播放）、
+      `explain_record_failure`（存储不足/编码器错误/权限/断线中文解释）
+- [x] 7.2 `infra/process.rs`：新增 `BytesOutput`（stdout: Vec<u8> 原始字节）
+      + `run_bytes`（与 run 同构的二进制安全一次性执行，stderr 仍转字符串）
+- [x] 7.3 `services/adb/service.rs`：`run_bytes_for_device`（截图专用：
+      exec-out screencap -p 输出 PNG 字节流；超时/kill/错误中文化复用，D-028）
+- [x] 7.4 `services/screen_capture_service.rs`：ScreenCaptureService
+      （Root 长驻 Entity，EventEmitter）——
+      截图（take_screenshot：run_bytes → PNG 校验 → latest_screenshot）、
+      录屏状态机（RecordPhase::Recording/Stopping/Cancelling/Pulling）：
+      start_recording（pidof screenrecord 预检防双录 + spawn_streaming
+      `shell screenrecord --time-limit N <临时路径>`，钳制 ≤180 秒，
+      代际号防竞态）、stop/cancel_recording（SIGINT：pkill -2 -x screenrecord
+      让 muxer 收尾，D-027；失败才 kill 兜底）、on_record_exit（到时 Exit(0)
+      与用户停止同路径自动保存；异常退出 explain_record_failure 中文解释 +
+      尽力清理）、enter_pulling（发 NeedPull 事件）、pull_finished
+      （moov 完整性初检 + 删除设备端临时文件）、set_serial（录屏中拒绝切换，
+      pending_serial 挂起会话结束自动应用）、Drop 即 kill（约束 3.4-5）
+- [x] 7.5 `ui/pages/capture.rs`：CaptureView 实体页（D-014 形态）——
+      左预览区（截图按钮 + Image::from_bytes 解码预览 + 保存到…
+      （export_dir 直接落地 / 未设走 prompt_for_new_path 系统保存框，
+      写盘在后台执行器）+ 重新预览/打开所在目录（explorer /select、
+      open -R））、右控制区（时长下拉 30/60/180 秒 + 开始录屏 +
+      录屏中红点/已录时长（1 秒展示性 tick）/停止并保存/取消
+      （AlertDialog 二次确认）+ 完成后路径与打开目录 + 本次会话
+      已保存历史列表（有界 20 条））；订阅服务事件（StatusChanged/
+      ScreenshotTaken/NeedPull）与 TransferCenter TaskFinished（按
+      task_id 识别自己发起的拉取任务）；布局 1280×800 不塌缩
+      （左 flex_1+min_w(360px) 保底、右固定 400px，KI-025 纪律）
+- [x] 7.6 `services/transfer.rs`：download 返回 task_id（录屏页据
+      TaskFinished 识别）；TaskFinished 事件新增 task_id 字段
+      （file_manager 匹配处补 `..` 兼容）
+- [x] 7.7 Root 接线 + pages/mod.rs：screen_capture_service 长驻实体 +
+      capture_view 懒创建（set_module 事件上下文，创建后经 sync 推入
+      设备/导出目录，非构造期）；observe/select_device/set_export_dir
+      三路同步；Capture 分支改占位防御
+- [x] 7.8 编码前真机命令链路预采样（172.16.14.9 rk3568/Android 11）：
+      pkill/pidof 可用性（toybox 自带，-2/-x 语法正确）、exec-out
+      screencap 二进制流魔数完整（256755 字节）、SIGINT 收尾后 mp4
+      moov 位于文件头（87589 字节完整可拉取）——避免基于假设编码
+
+## 第七阶段真机实测记录（2026-12-18，Windows，debug + release 双构建，
+172.16.14.9:5555 = rk3568/Android 11 与 172.16.14.18:5555 = yilaidun13，
+全程 KI-011 验证纪律：每次交互后 Get-Process 确认存活 + grep panic 零命中）
+
+1. **截图 + 预览 + 保存**：点击截图 → 日志「截图成功：设备 172.16.14.9:5555
+   （256590 字节）」→ 预览区像素采样 34 种不同颜色（纯背景仅 1-2 种，
+   图像渲染确认）→ 保存到 export_dir → 落地 PNG 字节数与日志**完全一致**
+   （256590）→ PNG 魔数校验 + System.Drawing 解码成功 1280×800 →
+   与设备直采截图（adb exec-out screencap 256893 字节，尺寸一致）对照。
+2. **录屏到时自动结束**（用户手动操作与自动化互为印证）：上限 30 秒到时 →
+   日志「录屏进程退出：code=Some(0)，阶段=Recording，已录 30.6s」→
+   自动拉取「传输任务#1 完成」→「录屏保存完成（89.0 KB，moov 完整性 true）」→
+   「设备端录屏临时文件已清理」→ 设备 /data/local/tmp 复查无残留。
+3. **停止并保存（SIGINT 路径）**：录屏 7.7 秒时点停止 → 日志「录屏 SIGINT
+   已发送」→「code=Some(0)，阶段=Stopping」→ 拉取 →「moov 完整性 true」
+   → 设备端 pidof screenrecord 为空（rc=1）+ tmp 清理确认。
+4. **取消（二次确认 + 资源清理）**：录屏中点取消 → AlertDialog「取消录屏？」
+   （OCR 确认标题与描述）→ Escape 取消零副作用（录屏继续）→ 再点取消 →
+   确认 → 日志「阶段=Cancelling，已录 9.3s」→ **不产生拉取任务、本地无
+   新 mp4**（取消前 4 个文件数量不变）→ 设备端 tmp_clean。
+5. **录屏中设备断开**：录屏 4.1 秒时 adb disconnect → 日志「录屏进程退出：
+   code=Some(255)，阶段=Recording」→ 页面状态条「录屏中断：设备已断开」
+   （OCR 确认）→ 尽力清理失败仅 WARN（device not found，设备不在属预期）；
+   重连后设备端残留文件人工清理（断线时无法清理属边界，重连后新会话正常）。
+6. **录屏中切设备拒绝 + pending 自动应用**：.18 录屏中切到 .9 →
+   Root 日志「切换当前设备：172.16.14.9」但服务状态条「录屏进行中
+   （设备 172.16.14.18），设备切换将在录屏结束后自动生效」（OCR 确认）→
+   录屏在 .18 上继续（不打断）→ 停止保存完成后日志「录屏结束，应用挂起
+   的设备切换：Some("172.16.14.9:5555")」——pending 机制闭环。
+7. **录屏跨页面继续**：录屏中切到设备管理页再切回 → 状态栏显示同一临时
+   文件仍在录制、已录时长连续（服务 Root 长驻，页面重建不影响会话）。
+8. **WM_CLOSE 退出零残留**：debug 与 release 各一次正常关闭 → 应用干净
+   退出 → 测试期间拉起的 adb 子进程全部消失（任务管理器对照：剩余 5 个
+   adb 进程启动时间均早于测试）。
+9. **release 构建复验**：截图保存（256677 字节落地一致）+ 录屏停止并保存
+   （6.8 秒，Stopping 阶段，moov true，tmp_clean）全链路通过，零 panic。
+10. **1280×800 布局回归**（KI-025 纪律）：窗口调至 macOS 默认尺寸 1280 宽 →
+    OCR 确认左右两栏元素全部渲染（截图/保存到/开始录屏/历史列表齐全，
+    按钮无重叠）→ 左预览区 ~612px > min_w(360px) 不塌缩。
+11. 测试 97/97 通过（第七阶段新增 7 个：文件名非法字符/紧凑时间戳/
+    命名与临时路径/PNG 魔数/mp4 moov 检测（正常+缺 moov+largesize+损坏）/
+    录屏失败中文解释）；debug/release 零警告。
+12. 测试产物清理：设备端两台 /data/local/tmp 无 adbdesk 残留、本地
+    测试 mp4/png 全部删除、config（theme_mode=system、selected_device=.9、
+    窗口 1484×801 @329,162）还原、shots 目录清空。
+
+第七阶段未实现项：截图区域选择（screencap 全屏，无裁剪）、录屏参数
+（分辨率/码率/旋转，screenrecord 支持 --size/--bit-rate，当前用默认值）、
+录屏实时缩略图预览。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1067,11 +1168,9 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第六阶段全部验收通过（2026-12-18，Windows + macOS 双平台；M5 刷新
-按钮闪烁修复同日获用户验收「暂时验收通过」）。** 下一阶段为第七阶段：
-截图和录屏（adb exec-out screencap 截图+预览+保存、adb shell
-screenrecord 录屏+状态/时长显示+结束自动 pull+取消；详见
-DEVELOPMENT_PLAN.md 第七阶段）。按开发流程纪律：先阅读现有代码 →
-确认阶段任务与验收标准 → 分析要改的文件 → 说明实现方案 → 编码 →
-编译检查 → 测试 → 修复 → 更新文档 → 汇报 → 等用户确认。
+**第七阶段（截图和录屏）编码与真机实测完成，等用户验收。** 验收通过后
+进入第八阶段：scrcpy 集成（第一阶段：仅集成官方可执行程序——检测与
+手动指定路径（本机已有 D:\app\scrcpy-win64-v3.2\）、启动/关闭投屏、
+分辨率/码率/帧率参数、进程生命周期管理、多设备投屏、--record 录屏；
+详见 DEVELOPMENT_PLAN.md 第八阶段）。
 

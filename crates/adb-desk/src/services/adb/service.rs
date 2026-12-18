@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gpui::BackgroundExecutor;
 
-use crate::infra::process::{self, CommandOutput, ProcessError, ProcessHandle};
+use crate::infra::process::{self, BytesOutput, CommandOutput, ProcessError, ProcessHandle};
 
 // futures::select_biased 需要 FutureExt
 use futures::FutureExt as _;
@@ -148,6 +148,47 @@ impl AdbService {
             } else {
                 result.stdout.trim().to_string()
             };
+            return Err(AdbError::CommandFailed {
+                explain: explain_failure(args, &raw),
+                raw,
+            });
+        }
+        Ok(result)
+    }
+
+    /// 二进制安全的一次性执行（第七阶段：`exec-out screencap -p` 输出 PNG 字节流）。
+    /// stdout 保留原始字节，不做 UTF-8 有损转换；超时/取消/错误处理与 run_with 同构。
+    pub async fn run_bytes_for_device(
+        &self,
+        serial: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<BytesOutput, AdbError> {
+        let Some(adb_path) = self.adb_path() else {
+            return Err(AdbError::NoAdbPath);
+        };
+        let argv = self.build_args(Some(serial), args);
+        let program = adb_path.to_string_lossy().to_string();
+
+        let (handle, future) = process::run_bytes(&program, &argv)?;
+
+        let timeout_ms = timeout.as_millis() as u64;
+        let kill_handle = handle.clone();
+        let command_future = std::pin::pin!(future);
+        let timer_future = self.executor.timer(timeout);
+        let result = futures::select_biased! {
+            output = command_future.fuse() => output?,
+            _ = timer_future.fuse() => {
+                kill_handle.kill();
+                return Err(AdbError::Timeout {
+                    args: argv.join(" "),
+                    timeout_ms,
+                });
+            }
+        };
+
+        if !result.success() && !result.killed {
+            let raw = result.stderr.trim().to_string();
             return Err(AdbError::CommandFailed {
                 explain: explain_failure(args, &raw),
                 raw,

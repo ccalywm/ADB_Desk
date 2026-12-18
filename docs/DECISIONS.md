@@ -511,3 +511,53 @@
   （paint_quad 柱）三版全部废弃。Windows 1280/1500 双宽度像素扫描
   实测四色曲线渲染确认；macOS 待用户复验（布局塌缩与平台无关，
   预期修复）。
+
+## D-027 录屏结束经 SIGINT（pkill -2）收尾，不直接 kill 本地 adb 进程
+
+- **日期：** 2026-12-18（第七阶段：截图和录屏）
+- **问题：** 录屏「停止并保存」需要终止设备端 `screenrecord`。直接
+  kill 本地 `adb shell screenrecord` 进程时，adbd 到 screenrecord 的
+  管道断开，screenrecord 收到的是非 SIGINT 的终止方式，MP4 muxer
+  不执行收尾——moov 原子缺失，文件不可播放（mp4 的时长/索引全在
+  moov 中，缺 moov 即无法解码）。
+- **备选方案：** 1) kill 本地 adb 进程（简单但产物不可播放）；
+  2) `adb shell pkill -2 -x screenrecord`（SIGINT，screenrecord
+  注册了 SIGINT 处理函数做 muxer 收尾）；3) `input keyevent` 或
+  Ctrl+C 模拟（stdin 已 null，不可行）。
+- **决定：** 采用方案 2。停止/取消一律先经
+  `adb -s <serial> shell pkill -2 -x screenrecord` 发 SIGINT，
+  等待本地进程自然 Exit（muxer 收尾完成后退出码 0），再决定拉取
+  （停止）或删除（取消）设备端临时文件。SIGINT 发送失败（设备断开
+  等）时才 kill 本地进程兜底，并按失败处理（产物大概率不可播放，
+  如实报告不冒充成功）。到时（--time-limit）自然结束与 SIGINT 同
+  路径收尾（真机预采样：SIGINT 后 moov 位于文件头，文件完整）。
+- **原因：** pkill/pidof 在 Android 11/13 真机（rk3568 rk3562）均可用
+  （预采样确认，toybox 自带）；`-x` 精确匹配进程名防止误伤；SIGINT
+  是 screenrecord 官方支持的中断方式（等同 Ctrl+C）。
+- **影响：** ScreenCaptureService 的停止/取消均为两段式（SIGINT →
+  等待 Exit → 拉取/清理）；拉取后由 domain::capture::mp4_has_moov
+  做完整性初检（moov 缺失时中文警示「可能无法播放」）。
+
+## D-028 截图走二进制安全执行通道 run_bytes，不经 UTF-8 有损转换
+
+- **日期：** 2026-12-18（第七阶段：截图和录屏）
+- **问题：** `adb exec-out screencap -p` 输出 PNG 原始字节流。既有
+  `process::run` 的 stdout 做 `String::from_utf8_lossy` 有损转换
+  （为文本命令设计），PNG 二进制经此转换必然损坏（非法字节被替换
+  为 U+FFFD）。旧方案 `adb shell screencap` 在 Windows 有 \n→\r\n
+  转换问题（exec-out 无此问题），落盘设备临时文件再 pull 则多两次
+  IO 且需清理。
+- **备选方案：** 1) exec-out + 新增 run_bytes 二进制通道（stdout
+  保留 Vec<u8>）；2) 设备端 screencap 落盘 → pull → rm（三步，慢且
+  有残留风险）；3) spawn_streaming 收字节块（长驻语义不匹配一次性
+  命令）。
+- **决定：** 采用方案 1：`infra::process::run_bytes`（与 run 同构，
+  stdout: Vec<u8>，stderr 仍转字符串供报错）+
+  `AdbService::run_bytes_for_device`（超时/kill/错误中文化复用现有
+  机制）。exec-out 在 Windows 下无换行转换（真机预采样：PNG 魔数
+  完整，256755 字节可解码 1280×800）。
+- **原因：** 一次进程调用、内存直传、零设备端残留；PNG 魔数校验
+  （is_png）确保输出有效性——设备端错误信息混入 stdout 时给出中文
+  提示而非保存损坏文件。
+- **影响：** run_bytes 通道后续可复用于任何二进制输出场景（如
+  screencap JPEG、cat 二进制文件）。

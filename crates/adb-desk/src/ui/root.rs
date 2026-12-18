@@ -86,6 +86,10 @@ pub struct Root {
     command_service: crate::services::command_service::CommandService,
     /// ADB 终端页面实体（首次进入终端页时在 set_module 中懒创建）。
     terminal_view: Option<Entity<crate::ui::pages::terminal::TerminalView>>,
+    /// 截图录屏服务（阶段七，长驻实体：录屏跨页面继续，与传输任务同语义）。
+    screen_capture_service: Entity<crate::services::screen_capture_service::ScreenCaptureService>,
+    /// 截图录屏页面实体（首次进入截图页时在 set_module 中懒创建）。
+    capture_view: Option<Entity<crate::ui::pages::capture::CaptureView>>,
     /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
     operation_log: Entity<OperationLog>,
     /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
@@ -115,7 +119,12 @@ impl Root {
         // 设备信息采集服务 + 终端命令服务（阶段六，无状态 Clone，共享 adb 路径）。
         let device_info_service =
             crate::services::device_info_service::DeviceInfoService::new(adb.clone());
-        let command_service = crate::services::command_service::CommandService::new(adb);
+        let command_service = crate::services::command_service::CommandService::new(adb.clone());
+        // 截图录屏服务（阶段七，长驻实体：录屏进程生命周期由服务管理，
+        // 跨页面切换继续，与传输任务同语义；Drop 即 kill，约束 3.4-5）。
+        let screen_capture_service = cx.new(|_| {
+            crate::services::screen_capture_service::ScreenCaptureService::new(adb)
+        });
         // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
         // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
         let operation_log = cx.new(|_| OperationLog::new());
@@ -148,7 +157,12 @@ impl Root {
             // 终端跟随全局设备切换与导出目录变化（${device_serial} 变量取值）
             if let Some(view) = &root.terminal_view {
                 let export_dir = root.config.export_dir.clone();
-                view.update(cx, |view, _| view.sync(serial, export_dir));
+                view.update(cx, |view, _| view.sync(serial.clone(), export_dir.clone()));
+            }
+            // 截图录屏页跟随全局设备切换（录屏进行中服务内部拒绝并提示）
+            if let Some(view) = &root.capture_view {
+                let export_dir = root.config.export_dir.clone();
+                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
             }
             cx.notify();
         });
@@ -190,6 +204,8 @@ impl Root {
             device_info_view: None,
             command_service,
             terminal_view: None,
+            screen_capture_service,
+            capture_view: None,
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
@@ -275,7 +291,12 @@ impl Root {
         }
         if let Some(view) = &self.terminal_view {
             let export_dir = self.config.export_dir.clone();
-            view.update(cx, |view, _| view.sync(Some(serial), export_dir));
+            view.update(cx, |view, _| view.sync(Some(serial.clone()), export_dir));
+        }
+        // 截图录屏页（录屏进行中服务拒绝切换并提示，页面状态如实展示）
+        if let Some(view) = &self.capture_view {
+            let export_dir = self.config.export_dir.clone();
+            view.update(cx, |view, cx| view.sync(Some(serial), export_dir, cx));
         }
         cx.notify();
     }
@@ -583,6 +604,27 @@ impl Root {
             });
             self.terminal_view = Some(view);
         }
+        // 截图录屏页（阶段七）：懒创建；服务长驻，录屏不因切页面中断。
+        // 再次进入时只同步设备与导出目录（服务内录屏会话状态原样保留）。
+        if module == ModulePage::Capture {
+            let serial = self.selected_device_serial(cx);
+            let export_dir = self.config.export_dir.clone();
+            if self.capture_view.is_none() {
+                let service = self.screen_capture_service.clone();
+                let transfers = self.transfer_center.clone();
+                let service_for_view = service.clone();
+                let view = cx.new(|cx| {
+                    crate::ui::pages::capture::CaptureView::new(
+                        service_for_view, transfers, serial.clone(), export_dir.clone(), window, cx,
+                    )
+                });
+                // 创建后把当前设备同步给长驻服务（事件上下文，非构造期）
+                service.update(cx, |svc, cx| svc.set_serial(serial, cx));
+                self.capture_view = Some(view);
+            } else if let Some(view) = &self.capture_view {
+                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+            }
+        }
         cx.notify();
     }
 
@@ -626,7 +668,12 @@ impl Root {
         // 终端 ${output_directory} 变量跟随默认导出目录（保留当前设备）
         if let Some(view) = &self.terminal_view {
             let serial = self.selected_device_serial(cx);
-            view.update(cx, |view, _| view.sync(serial, dir));
+            view.update(cx, |view, _| view.sync(serial, dir.clone()));
+        }
+        // 截图录屏页的保存/拉取目标目录跟随默认导出目录
+        if let Some(view) = &self.capture_view {
+            let serial = self.selected_device_serial(cx);
+            view.update(cx, |view, cx| view.sync(serial, dir, cx));
         }
         cx.notify();
     }
@@ -777,6 +824,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Terminal => match &self.terminal_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::Capture => match &self.capture_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

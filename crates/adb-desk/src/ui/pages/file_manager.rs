@@ -304,6 +304,7 @@ impl FileBrowser {
                         serial,
                         direction,
                         succeeded,
+                        ..
                     } => {
                         if *succeeded && this.serial.as_deref() == Some(serial.as_str()) {
                             match direction {

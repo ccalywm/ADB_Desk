@@ -178,7 +178,12 @@ pub fn render(
             "第六阶段",
             &["终端页加载中……"],
         ),
-        ModulePage::Capture => capture::render(),
+        // Capture 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::Capture => placeholder::placeholder(
+            "截图与录屏",
+            "第七阶段",
+            &["截图录屏页加载中……"],
+        ),
         ModulePage::Scrcpy => scrcpy::render(),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }

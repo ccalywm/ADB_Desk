@@ -56,10 +56,12 @@ ADB_Desk/
             │   ├── log.rs           # LogEntry/LogLevel + threadtime 解析 + LineFramer（终端页复用）+ ps 解析
             │   ├── log_filter.rs    # LogFilter 多维过滤（regex 可选，D-017）
             │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
-            │   └── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
+            │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
+            │   ├── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
+            │   └── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
-            │   └── process.rs       # run() 一次性命令 + spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
+            │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（第七阶段，D-028）+ spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
             ├── services/        # Application 层：业务服务
             │   ├── mod.rs
             │   ├── adb/
@@ -73,10 +75,11 @@ ADB_Desk/
             │   ├── device_info_service.rs # DeviceInfoService：静态/动态信息采集 + kill_process（am force-stop 回退，返工 F1）
             │   ├── command_service.rs # CommandService：终端命令拆分/变量替换/危险识别/流式执行（第六阶段）
             │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，record=只记录不弹通知，有界500条）
+            │   ├── screen_capture_service.rs # ScreenCaptureService：截图（exec-out screencap 二进制通道）+ 录屏状态机（Recording/Stopping/Cancelling/Pulling，SIGINT 收尾 D-027，pidof 预检，临时文件清理，EventEmitter，第七阶段）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView 懒创建 + DirPickerView/OperationLog 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
@@ -92,7 +95,7 @@ ADB_Desk/
                     ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
                     ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+Win11风格4栏监控条+进程列表+自动刷新1~30秒默认开启）
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
-                    ├── capture.rs       # 模块G（第七阶段）
+                    ├── capture.rs       # 模块G（第七阶段：CaptureView 实体页面，截图预览/保存 + 录屏控制 + 已保存历史列表）
                     ├── scrcpy.rs        # 模块I（第八阶段）
                     └── settings.rs      # 设置页（主题 + ADB 路径管理 + 后台任务演示）
 ```
@@ -110,6 +113,8 @@ ADB_Desk/
   - `file_browser: Option<Entity<FileBrowser>>`（阶段三，懒创建：首次进入文件管理页时在 set_module 事件上下文创建，约束 3.4-10）
   - `logcat_service: Entity<LogcatService>`（阶段四，长驻：进程生命周期由服务管理）
     + `logcat_view: Option<Entity<LogcatView>>`（懒创建；进入页自动 start、离开页自动 stop，约束 3.4-9）
+  - `screen_capture_service: Entity<ScreenCaptureService>`（阶段七，长驻：录屏跨页面继续，与传输任务同语义）
+    + `capture_view: Option<Entity<CaptureView>>`（懒创建；离开页面录屏不中断，回来状态如实恢复）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
   - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步 FileBrowser/LogcatView 的设备序列号；持有防释放）
 - 两种页面形态：
@@ -406,6 +411,46 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   监听接 App::quit/hide——gpui_kit 从不设默认菜单，macOS 无主菜单时
   苹果菜单不可点（KI-025）；Windows/Linux 下无视觉效果无害。
 
+### 3.4e 截图与录屏数据流（screen_capture_service.rs + capture.rs，第七阶段已实现）
+
+```
+截图（一次性命令，二进制安全通道 D-028）：
+  点击「截图」→ ScreenCaptureService::take_screenshot
+    → adb -s <serial> exec-out screencap -p（run_bytes_for_device，
+      stdout 原始 Vec<u8>，30s 超时）
+    → PNG 魔数校验（is_png；非法输出给中文提示，不保存损坏数据）
+    → ScreenshotTaken 事件 → 页面 Image::from_bytes 解码预览
+    → 保存：已设 export_dir 直接落地 / 未设走系统保存对话框
+      （prompt_for_new_path，同 Logcat 导出；写盘在后台执行器）
+    → 入历史列表（有界 20 条，可重新预览/打开目录）
+
+录屏（长驻流式进程，状态机 Recording/Stopping/Cancelling/Pulling）：
+  开始 → pidof screenrecord 预检（已有录屏在跑则中文报错拒绝，防双录）
+    → spawn_streaming：adb -s <serial> shell screenrecord
+      --time-limit N /data/local/tmp/adbdesk_record_<时间戳>.mp4
+      （时长下拉 30/60/180 秒，钳制 ≤180 = screenrecord 硬上限）
+    → 代际号防旧任务竞态（同 LogcatService）；页面 1 秒 tick 仅刷新
+      已录时长显示（展示性定时器，不做数据采集）
+  停止并保存 → pkill -2 -x screenrecord（SIGINT 让 muxer 正常收尾，
+    D-027：直接 kill 本地 adb 会缺 moov 不可播放）→ 等进程 Exit(0)
+    → 阶段 Stopping → NeedPull 事件 → 页面经 TransferCenter::download
+    统一拉取（进度/取消/操作日志复用；download 返回 task_id，
+    TaskFinished 事件按 id 识别自己的任务）→ pull_finished：
+    moov 完整性初检（缺失如实警示）+ 删除设备端临时文件
+  到时（--time-limit）自然结束 → Exit(0) 阶段 Recording → 与停止同路径自动保存
+  取消 → AlertDialog 二次确认（约束 3.5-2）→ SIGINT 收尾 → 不拉取，
+    直接删除设备端临时文件（验收标准：取消资源正确清理）
+  设备断开 → Exit(255) → explain_record_failure 中文解释 + 原始 stderr
+    保留（约束 3.3-5）+ 尽力清理（设备不在时失败仅记日志）
+  录屏中切设备 → 拒绝且不打断：记入 pending_serial，会话结束自动应用
+  Drop 即 kill 本地进程（adbd 随之终止设备端 screenrecord，约束 3.4-5）
+```
+
+- 录屏跨页面切换**继续**（服务 Root 长驻，与传输任务同语义；Logcat 是
+  离开页即停的对比形态）；回到页面状态如实恢复。
+- 布局：左预览区 flex_1 + min_w(360px) 保底、右控制区固定 400px——
+  1280×800（macOS 默认窗口）下预览区仍有 ~600px，不塌缩（KI-025 纪律）。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -504,7 +549,12 @@ pub struct LogFilter { min_level, pid, process, pid_set, tag, keyword, regex, re
 `LogcatParser::feed_line`（threadtime 表头解析 + 续行归属）、
 `LineFramer::push`（字节流分帧）、`parse_ps_pids`（ps -A → PID 集合）、
 `stack_block_range`（堆栈块聚合范围）、`LogEntry::to_threadtime`（原格式重建）、
-`LogFilter::matches`（多维 AND 过滤，无分配大小写不敏感子串匹配）。
+`LogFilter::matches`（多维 AND 过滤，无分配大小写不敏感子串匹配）、
+`sanitize_file_component`（文件名非法字符替换，无线序列号含冒号）、
+`compact_stamp`（含秒紧凑时间戳，同分钟多次截图不重名）、
+`is_png`（PNG 魔数校验）、`mp4_has_moov`（MP4 顶层 box 扫描，moov
+缺失 = 不可播放，D-027 收尾校验）、`explain_record_failure`（录屏
+失败中文解释）。
 
 ## 5. 服务依赖关系
 
@@ -517,12 +567,15 @@ AppsView(实体页) ──► ApkManagerService ──► AdbService
         └──────────► TransferCenter(导出 APK 复用统一传输通道)
 DeviceInfoView(实体页) ──► DeviceInfoService ──► AdbService
 TerminalView(实体页) ──► CommandService ──► AdbService(executor) ──► infra::process
+CaptureView(实体页) ──► ScreenCaptureService(Entity, Root 长驻) ──► AdbService
+        └───────────► TransferCenter(录屏结束自动拉取复用统一传输通道)
 ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
   所有克隆（DeviceService/FileManagerService/TransferCenter/LogcatService/
-  ApkManagerService/DeviceInfoService/CommandService 各自持有）共享同一路径，
+  ApkManagerService/DeviceInfoService/CommandService/ScreenCaptureService
+  各自持有）共享同一路径，
   ADB 检测完成后设置一次全局生效；`executor()` 访问器供 CommandService
   直接 spawn_streaming adb 进程（终端命令不走 run_with 的一次性语义）。
 - DeviceService 是设备信息唯一来源；FileBrowser/LogcatView/AppsView/
@@ -542,4 +595,10 @@ ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不
   页面级缓存、动态信息手动/用户配置的自动刷新（间隔钳制 ≥5 秒、离开页面
   deactivate 停止，见 3.4b）；终端单命令模型，运行中的 adb 进程句柄由
   TerminalView 持有（Drop 即 kill），历史/收藏经 Root 持久化到 config。
+- ScreenCaptureService 由 Root 长驻持有（Entity），**录屏跨页面继续**（与
+  TransferCenter 同语义，区别于 LogcatService 的会话随页面激活）：录屏中
+  拒绝切设备（pending_serial 挂起，会话结束自动应用）；CaptureView 是其
+  订阅者（StatusChanged/ScreenshotTaken/NeedPull 事件驱动）；拉取经
+  TransferCenter::download 统一通道（返回 task_id，TaskFinished 按 id
+  识别）。见 3.4e。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

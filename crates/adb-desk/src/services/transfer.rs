@@ -129,7 +129,9 @@ pub enum TransferEvent {
     /// 某个任务进入终态（完成/失败/取消）。
     /// 文件浏览器据此刷新对应一侧列表：上传成功 → 刷新设备目录，
     /// 下载成功 → 刷新本地目录（不靠定时器猜测，事件驱动）。
+    /// 录屏页据 task_id 识别自己发起的拉取任务（第七阶段）。
     TaskFinished {
+        task_id: u64,
         serial: String,
         direction: TransferDirection,
         succeeded: bool,
@@ -264,6 +266,7 @@ impl TransferCenter {
     /// is_dir 由调用方传入（UI 已知条目类型），设备端总大小由轮询任务经 du -sk 补查。
     /// local_name 指定本地落地文件名/目录名（None = 用设备端末段名；
     /// 应用管理导出 APK 时传"包名.apk"，避免全部叫 base.apk）。
+    /// 返回任务 ID（第七阶段录屏页据 TaskFinished 事件识别自己发起的拉取）。
     pub fn download(
         &mut self,
         serial: String,
@@ -272,7 +275,7 @@ impl TransferCenter {
         local_name: Option<String>,
         is_dir: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u64 {
         let display_name = local_name.unwrap_or_else(|| {
             crate::domain::file::device_path_file_name(&remote_path).to_string()
         });
@@ -306,6 +309,7 @@ impl TransferCenter {
                 cx.notify();
                 self.spawn_progress_polling(task_id, cx);
                 self.spawn_stream_watcher(task_id, handle, receiver, cx);
+                task_id
             }
             Err(err) => {
                 self.tasks.insert(
@@ -329,6 +333,7 @@ impl TransferCenter {
                 cx.emit(TransferEvent::TaskCreated);
                 cx.emit(TransferEvent::Changed);
                 cx.notify();
+                task_id
             }
         }
     }
@@ -598,6 +603,7 @@ impl TransferCenter {
                     operation_log::record(cx, level, message);
                     // 终态事件：文件浏览器按方向刷新对应列表（成功才刷新）
                     cx.emit(TransferEvent::TaskFinished {
+                        task_id,
                         serial: task.serial.clone(),
                         direction: task.direction,
                         succeeded: matches!(task.status, TransferStatus::Completed),

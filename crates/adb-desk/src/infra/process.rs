@@ -167,6 +167,69 @@ async fn read_pipe_to_end<R: futures_lite::io::AsyncRead + Unpin + Send>(
     buf
 }
 
+/// 二进制安全的一次性执行结果（第七阶段：截图 PNG 字节流）。
+/// stdout 保留原始字节（有损 UTF-8 转换会破坏二进制数据）；
+/// stderr 仍转字符串（只用于报错展示）。
+#[derive(Debug, Clone)]
+pub struct BytesOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    /// 进程退出码；进程被 kill 时为 None
+    pub code: Option<i32>,
+    /// 是否因超时/取消被强制终止
+    pub killed: bool,
+}
+
+impl BytesOutput {
+    /// 退出码为 0 视为成功。
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// 在后台执行一次性命令，stdout 以原始字节返回（exec-out screencap 等
+/// 二进制流场景；与 `run` 同构，仅 stdout 类型不同）。
+pub fn run_bytes(
+    program: &str,
+    args: &[String],
+) -> Result<
+    (
+        ProcessHandle,
+        impl Future<Output = Result<BytesOutput, ProcessError>> + Send,
+    ),
+    ProcessError,
+> {
+    let mut child = build_command(program, args).spawn().map_err(|err| {
+        ProcessError::SpawnFailed {
+            program: program.to_string(),
+            message: err.to_string(),
+        }
+    })?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let status_future = child.status();
+    let handle = ProcessHandle::new(child);
+    let killed_flag = handle.clone();
+
+    let future = async move {
+        let (stdout_bytes, stderr_bytes, status_result) = futures::join!(
+            read_pipe_to_end(stdout),
+            read_pipe_to_end(stderr),
+            status_future
+        );
+
+        let code = status_result.ok().and_then(|status| status.code());
+        Ok(BytesOutput {
+            stdout: stdout_bytes,
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            code,
+            killed: killed_flag.is_kill_requested(),
+        })
+    };
+    Ok((handle, future))
+}
+
 /// 流式输出块（长驻进程）。字节级透传，由上层按协议分帧
 /// （track-devices 是 4 位十六进制长度前缀帧，不能按行切分）。
 #[derive(Debug, Clone)]
