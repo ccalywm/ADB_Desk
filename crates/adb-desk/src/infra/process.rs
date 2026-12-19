@@ -91,6 +91,80 @@ impl ProcessHandle {
     pub fn is_kill_requested(&self) -> bool {
         self.inner.killed.load(Ordering::SeqCst)
     }
+
+    /// 子进程 PID（unix 平台 SIGINT 优雅退出用；Windows 走窗口标题查找，
+    /// 不需要 PID，故仅 unix 编译，避免未使用告警）。
+    #[cfg(unix)]
+    pub fn id(&self) -> Option<u32> {
+        self.inner
+            .child
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|child| child.id()))
+    }
+}
+
+/// 请求子进程优雅退出（第八阶段：scrcpy 录屏会话收尾，同 D-027 语义——
+/// 直接 kill 会让 mp4 muxer 缺 moov 原子不可播放；scrcpy 走正常退出路径
+/// 才执行 "Recording complete" 收尾）。
+///
+/// Windows：向目标进程的主窗口投递 WM_CLOSE（等同用户点窗口关闭按钮；
+/// scrcpy 的 SDL 窗口收到后走完整退出流程，实测退出码 0 且录制收尾）。
+/// 不用 GenerateConsoleCtrlEvent——本应用是无控制台的 GUI 进程，无法向
+/// 子进程的控制台投递 Ctrl+C（API 要求共享控制台，必然失败）。
+/// 窗口经标题查找（scrcpy 启动时 --window-title 指定了唯一标题）。
+/// unix：libc::kill(pid, SIGINT)（scrcpy 注册了 SIGINT 处理，extern
+/// 自声明不新增 crate 依赖，同 operation_log 模式）。
+///
+/// 返回 false 表示优雅退出请求失败（调用方应回退 kill 并如实报告风险）。
+#[cfg(windows)]
+pub fn request_graceful_exit(_handle: &ProcessHandle, window_title: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    const WM_CLOSE: u32 = 0x0010;
+    let wide: Vec<u16> = std::ffi::OsStr::new(window_title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+    if hwnd == 0 {
+        tracing::warn!("未找到标题为「{window_title}」的窗口，无法请求优雅退出");
+        return false;
+    }
+    let ok = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0;
+    if ok {
+        tracing::info!("已向窗口「{window_title}」投递 WM_CLOSE（优雅退出）");
+    } else {
+        tracing::warn!("WM_CLOSE 投递失败：窗口「{window_title}」");
+    }
+    ok
+}
+
+/// unix 平台：SIGINT（scrcpy 注册了 SIGINT 处理函数做录制收尾）。
+#[cfg(unix)]
+pub fn request_graceful_exit(handle: &ProcessHandle, _window_title: &str) -> bool {
+    let Some(pid) = handle.id() else {
+        return false;
+    };
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGINT: i32 = 2;
+    let ok = unsafe { kill(pid as i32, SIGINT) } == 0;
+    if ok {
+        tracing::info!("已向进程 {pid} 发送 SIGINT（优雅退出）");
+    } else {
+        tracing::warn!("SIGINT 发送失败：进程 {pid}");
+    }
+    ok
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn request_graceful_exit(_handle: &ProcessHandle, _window_title: &str) -> bool {
+    false
 }
 
 /// 构造统一的 Command：参数数组、管道、无控制台窗口。
@@ -257,7 +331,25 @@ pub fn spawn_streaming(
     args: &[String],
     executor: &gpui_kit::BackgroundExecutor,
 ) -> Result<StreamingProcess, ProcessError> {
-    let mut child = build_command(program, args).spawn().map_err(|err| {
+    spawn_streaming_env(program, args, &[], executor)
+}
+
+/// 启动长驻流式进程（附加环境变量）。
+/// 第八阶段 scrcpy 用：注入 ADB=<项目选定 adb> 环境变量——scrcpy 5.x 没有
+/// --adb-path 参数（--help 实测核对），官方指定 adb 的唯一途径是 ADB 环境变量；
+/// 不注入时 scrcpy 会用 PATH 或自带 adb.exe，与项目 AdbService 的 adb 版本
+/// 不一致会导致共享的 ADB Server 被反复重启（KI-002，约束 3.1-9）。
+pub fn spawn_streaming_env(
+    program: &str,
+    args: &[String],
+    envs: &[(&str, &str)],
+    executor: &gpui_kit::BackgroundExecutor,
+) -> Result<StreamingProcess, ProcessError> {
+    let mut command = build_command(program, args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|err| {
         ProcessError::SpawnFailed {
             program: program.to_string(),
             message: err.to_string(),

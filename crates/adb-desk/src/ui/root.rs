@@ -44,6 +44,25 @@ pub struct AdbInfo {
     pub conflict: Option<(String, String)>,
 }
 
+/// 单个 scrcpy 候选的展示信息（设置页用，第八阶段）。
+#[derive(Debug, Clone)]
+pub struct ScrcpyCandidateInfo {
+    pub path: String,
+    pub version: Option<String>,
+    pub source: String,
+}
+
+/// scrcpy 检测结果的展示快照（设置页用）。
+#[derive(Debug, Clone, Default)]
+pub struct ScrcpyInfo {
+    /// 当前选定的 scrcpy 路径
+    pub path: Option<String>,
+    /// 选定 scrcpy 的版本
+    pub version: Option<String>,
+    /// 全部候选（含版本探测结果）
+    pub candidates: Vec<ScrcpyCandidateInfo>,
+}
+
 /// 应用根状态。UI 状态集中于此，避免各页面互相持有。
 pub struct Root {
     /// 应用配置（退出时持久化窗口位置等）。
@@ -90,6 +109,12 @@ pub struct Root {
     screen_capture_service: Entity<crate::services::screen_capture_service::ScreenCaptureService>,
     /// 截图录屏页面实体（首次进入截图页时在 set_module 中懒创建）。
     capture_view: Option<Entity<crate::ui::pages::capture::CaptureView>>,
+    /// scrcpy 投屏服务（阶段八，长驻实体：投屏会话跨页面存活）。
+    scrcpy_service: Entity<crate::services::scrcpy_service::ScrcpyService>,
+    /// scrcpy 投屏页面实体（首次进入投屏页时在 set_module 中懒创建）。
+    scrcpy_view: Option<Entity<crate::ui::pages::scrcpy::ScrcpyView>>,
+    /// scrcpy 检测结果快照（设置页展示）。
+    scrcpy_info: ScrcpyInfo,
     /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
     operation_log: Entity<OperationLog>,
     /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
@@ -123,8 +148,10 @@ impl Root {
         // 截图录屏服务（阶段七，长驻实体：录屏进程生命周期由服务管理，
         // 跨页面切换继续，与传输任务同语义；Drop 即 kill，约束 3.4-5）。
         let screen_capture_service = cx.new(|_| {
-            crate::services::screen_capture_service::ScreenCaptureService::new(adb)
+            crate::services::screen_capture_service::ScreenCaptureService::new(adb.clone())
         });
+        // scrcpy 投屏服务（阶段八，长驻实体：多设备会话管理；Drop 即 kill）。
+        let scrcpy_service = cx.new(|_| crate::services::scrcpy_service::ScrcpyService::new());
         // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
         // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
         let operation_log = cx.new(|_| OperationLog::new());
@@ -162,7 +189,36 @@ impl Root {
             // 截图录屏页跟随全局设备切换（录屏进行中服务内部拒绝并提示）
             if let Some(view) = &root.capture_view {
                 let export_dir = root.config.export_dir.clone();
+                view.update(cx, |view, cx| view.sync(serial.clone(), export_dir, cx));
+            }
+            // scrcpy 投屏页跟随全局设备切换
+            if let Some(view) = &root.scrcpy_view {
+                let export_dir = root.config.export_dir.clone();
                 view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+            }
+            // scrcpy 会话断开联动清理（第八阶段）：活跃会话的设备不再在线
+            // 即 kill 兜底（scrcpy 进程通常随设备断开自行退出，此处防孤儿）
+            {
+                let devices = root.device_service.read(cx).devices().to_vec();
+                root.scrcpy_service.update(cx, |svc, cx| {
+                    let offline: Vec<String> = svc
+                        .sessions()
+                        .iter()
+                        .map(|(serial, _, _)| serial.to_string())
+                        .filter(|serial| {
+                            !devices.iter().any(|d| {
+                                &d.serial == serial
+                                    && matches!(
+                                        d.state,
+                                        crate::domain::device::DeviceState::Online
+                                    )
+                            })
+                        })
+                        .collect();
+                    for serial in offline {
+                        svc.on_device_disconnected(&serial, cx);
+                    }
+                });
             }
             cx.notify();
         });
@@ -206,12 +262,16 @@ impl Root {
             terminal_view: None,
             screen_capture_service,
             capture_view: None,
+            scrcpy_service,
+            scrcpy_view: None,
+            scrcpy_info: ScrcpyInfo::default(),
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
             _subscriptions: vec![observe_sub, event_sub, transfer_sub, transfer_event_sub, oplog_sub],
         };
         root.start_adb_detection(cx);
+        root.start_scrcpy_detection(cx);
         root
     }
 
@@ -295,6 +355,11 @@ impl Root {
         }
         // 截图录屏页（录屏进行中服务拒绝切换并提示，页面状态如实展示）
         if let Some(view) = &self.capture_view {
+            let export_dir = self.config.export_dir.clone();
+            view.update(cx, |view, cx| view.sync(Some(serial.clone()), export_dir.clone(), cx));
+        }
+        // scrcpy 投屏页跟随全局设备切换（已有会话不受影响，只改默认目标）
+        if let Some(view) = &self.scrcpy_view {
             let export_dir = self.config.export_dir.clone();
             view.update(cx, |view, cx| view.sync(Some(serial), export_dir, cx));
         }
@@ -412,7 +477,116 @@ impl Root {
                 .collect::<Vec<_>>()
                 .join("；")
         );
+        // 同步 adb 路径给 scrcpy 服务（启动会话时注入 ADB 环境变量，
+        // D-029：scrcpy 必须与项目用同一个 adb，防 Server 版本冲突）
+        let adb_path_for_scrcpy = self.adb_info.path.as_ref().map(PathBuf::from);
+        self.scrcpy_service.update(cx, |svc, _| {
+            svc.set_adb_path(adb_path_for_scrcpy);
+        });
         cx.notify();
+    }
+
+    // ---- scrcpy 检测与路径管理（第八阶段） ----
+
+    /// 启动 scrcpy 检测：收集候选路径 → 后台逐个探测版本 → 选定并注入服务。
+    /// 全程异步（同 ADB 检测模式，不阻塞窗口显示）。
+    fn start_scrcpy_detection(&mut self, cx: &mut Context<Self>) {
+        let configured = self.config.scrcpy_path.clone();
+        let svc = self.scrcpy_service.clone();
+
+        cx.spawn(async move |this, cx| {
+            let locator = crate::services::scrcpy_locator::ScrcpyLocator::collect(
+                configured.as_deref(),
+            );
+            let candidates: Vec<_> = locator.candidates().to_vec();
+
+            // 逐个探测版本（最多前 3 个候选；经 infra::process::run
+            // 保证 Windows 下无控制台窗口闪现）
+            let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
+            for candidate in candidates.iter().take(3) {
+                let program = candidate.path.to_string_lossy().to_string();
+                let probe = crate::infra::process::run(&program, &["--version".to_string()]);
+                let version = match probe {
+                    Ok((_handle, future)) => future.await.ok().and_then(|out| {
+                        crate::domain::scrcpy::parse_scrcpy_version(&out.stdout)
+                    }),
+                    Err(_) => None,
+                };
+                probed.push((candidate.path.clone(), version));
+            }
+
+            let _ = this.update(cx, |root, cx| {
+                root.apply_scrcpy_detection(candidates, probed, svc, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 应用 scrcpy 检测结果：选定（优先用户配置且探测成功）、更新快照、注入服务。
+    fn apply_scrcpy_detection(
+        &mut self,
+        candidates: Vec<crate::services::scrcpy_locator::ScrcpyCandidate>,
+        probed: Vec<(PathBuf, Option<String>)>,
+        svc: Entity<crate::services::scrcpy_service::ScrcpyService>,
+        cx: &mut Context<Self>,
+    ) {
+        let version_of = |path: &PathBuf| -> Option<String> {
+            probed
+                .iter()
+                .find(|(p, _)| p == path)
+                .and_then(|(_, v)| v.clone())
+        };
+        // 选定：优先用户配置且探测成功的；否则第一个探测成功的
+        let chosen = probed
+            .iter()
+            .find(|(_, v)| v.is_some())
+            .map(|(p, v)| (p.clone(), v.clone()));
+
+        self.scrcpy_info = ScrcpyInfo {
+            path: chosen.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
+            version: chosen.as_ref().and_then(|(_, v)| v.clone()),
+            candidates: candidates
+                .into_iter()
+                .map(|c| ScrcpyCandidateInfo {
+                    path: c.path.to_string_lossy().to_string(),
+                    version: version_of(&c.path),
+                    source: c.source.to_string(),
+                })
+                .collect(),
+        };
+
+        let chosen_path = chosen.map(|(p, _)| p);
+        svc.update(cx, |service, cx| {
+            service.set_scrcpy_path(chosen_path, cx);
+        });
+
+        match (&self.scrcpy_info.path, &self.scrcpy_info.version) {
+            (Some(path), Some(version)) => {
+                tracing::info!("已选定 scrcpy：{path}（版本 {version}）")
+            }
+            (Some(path), None) => tracing::info!("已选定 scrcpy：{path}（版本未知）"),
+            _ => tracing::warn!("未检测到 scrcpy，投屏功能不可用（可在设置页手动指定）"),
+        }
+        cx.notify();
+    }
+
+    /// 手动指定 scrcpy 路径（设置页）。空字符串表示恢复自动检测。
+    pub fn apply_manual_scrcpy_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        self.config.scrcpy_path = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.config.save();
+        self.start_scrcpy_detection(cx);
+        cx.notify();
+    }
+
+    /// 保存 scrcpy 投屏参数（ScrcpyView 变更回调；低频变更即写盘）。
+    pub fn set_scrcpy_params(&mut self, params: crate::config::ScrcpyConfig) {
+        self.config.scrcpy = params;
+        self.config.save();
     }
 
     /// 手动指定 adb 路径（设置页）。空字符串表示恢复自动检测。
@@ -625,6 +799,24 @@ impl Root {
                 view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
             }
         }
+        // scrcpy 投屏页（阶段八）：懒创建；服务长驻，会话跨页面存活
+        if module == ModulePage::Scrcpy {
+            let serial = self.selected_device_serial(cx);
+            let export_dir = self.config.export_dir.clone();
+            if self.scrcpy_view.is_none() {
+                let service = self.scrcpy_service.clone();
+                let root = cx.weak_entity();
+                let params = self.config.scrcpy.clone();
+                let view = cx.new(|cx| {
+                    crate::ui::pages::scrcpy::ScrcpyView::new(
+                        service, root, serial, export_dir, params, cx,
+                    )
+                });
+                self.scrcpy_view = Some(view);
+            } else if let Some(view) = &self.scrcpy_view {
+                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+            }
+        }
         cx.notify();
     }
 
@@ -672,6 +864,11 @@ impl Root {
         }
         // 截图录屏页的保存/拉取目标目录跟随默认导出目录
         if let Some(view) = &self.capture_view {
+            let serial = self.selected_device_serial(cx);
+            view.update(cx, |view, cx| view.sync(serial, dir.clone(), cx));
+        }
+        // scrcpy 投屏页的录屏落地目录跟随默认导出目录
+        if let Some(view) = &self.scrcpy_view {
             let serial = self.selected_device_serial(cx);
             view.update(cx, |view, cx| view.sync(serial, dir, cx));
         }
@@ -776,7 +973,9 @@ impl Render for Root {
             device_service: self.device_service.clone(),
             snapshot: RootSnapshot {
                 adb_info: self.adb_info.clone(),
+                scrcpy_info: self.scrcpy_info.clone(),
                 config_adb_path: self.config.adb_path.clone(),
+                config_scrcpy_path: self.config.scrcpy_path.clone(),
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
                 export_dir: self.config.export_dir.clone(),
@@ -828,6 +1027,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Capture => match &self.capture_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::Scrcpy => match &self.scrcpy_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

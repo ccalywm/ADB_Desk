@@ -127,6 +127,35 @@ impl Default for DeviceInfoConfig {
     }
 }
 
+/// scrcpy 投屏参数（第八阶段）：分辨率/码率/帧率/只读/同时录屏。
+/// None/False = 使用 scrcpy 默认值；参数变更即持久化（低频写盘，D-009）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrcpyConfig {
+    /// 分辨率上限（-m；None = 不限制）
+    pub max_size: Option<u32>,
+    /// 视频码率 Mbps（-b；None = scrcpy 默认 8M）
+    pub bit_rate_mbps: Option<u32>,
+    /// 帧率上限（--max-fps；None = 不限制）
+    pub max_fps: Option<u32>,
+    /// 只读投屏（-n）
+    pub no_control: bool,
+    /// 同时录屏（scrcpy 原生 -r，投屏+录制同进程；落地 export_dir）
+    pub record: bool,
+}
+
+impl Default for ScrcpyConfig {
+    fn default() -> Self {
+        Self {
+            max_size: None,
+            bit_rate_mbps: None,
+            max_fps: None,
+            no_control: false,
+            record: false,
+        }
+    }
+}
+
 /// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +187,10 @@ pub struct AppConfig {
     pub terminal: TerminalConfig,
     /// 设备信息页设置（自动刷新开关与间隔，第六阶段）
     pub device_info: DeviceInfoConfig,
+    /// scrcpy 可执行文件路径（None = 自动检测，第八阶段）
+    pub scrcpy_path: Option<String>,
+    /// scrcpy 投屏参数（第八阶段）
+    pub scrcpy: ScrcpyConfig,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }
@@ -177,6 +210,8 @@ impl Default for AppConfig {
             logcat_view: LogcatViewConfig::default(),
             terminal: TerminalConfig::default(),
             device_info: DeviceInfoConfig::default(),
+            scrcpy_path: None,
+            scrcpy: ScrcpyConfig::default(),
             devices: HashMap::new(),
         }
     }

@@ -561,3 +561,51 @@
   提示而非保存损坏文件。
 - **影响：** run_bytes 通道后续可复用于任何二进制输出场景（如
   screencap JPEG、cat 二进制文件）。
+
+## D-029 scrcpy 启动注入 ADB 环境变量，与项目共用同一 adb（防 Server 版本冲突）
+
+- **日期：** 2026-12-19（第八阶段：scrcpy 集成）
+- **问题：** scrcpy 需要调用 adb。开发计划中记载的 `--adb-path` 参数在
+  scrcpy 5.x 已不存在（本机 v5.1 --help 实测核对，指定 adb 的唯一途径是
+  `ADB` 环境变量）。若不注入，scrcpy 会用 PATH 里的 adb 或其发行包自带的
+  adb.exe——本机恰好存在两个版本（37.0.1 SDK / 37.0.4 scrcpy 自带，
+  KI-002），版本不一致会触发 ADB Server 被反复重启，影响 Android Studio
+  等共享 Server 的工具（约束 3.1-9 红线）。
+- **备选方案：** 1) 不注入，依赖 PATH（不可控，KI-002 场景必然冲突）；
+  2) 复制/替换 scrcpy 目录下的 adb.exe（擅自替换用户文件，约束 3.1-10
+  禁止）；3) 启动时注入 ADB 环境变量指向项目选定的 adb。
+- **决定：** 方案 3：`infra::process::spawn_streaming_env`（spawn_streaming
+  的环境变量扩展，其余语义不变）启动 scrcpy 时注入
+  `ADB=<项目 AdbService 选定路径>`；Root 在 ADB 检测完成后
+  `set_adb_path` 同步给 ScrcpyService，启动会话时读取。
+- **原因：** 官方支持的指定方式（--help Environment variables 段）；
+  进程级注入不污染系统环境；实测投屏启动前后 adb server PID 不变
+  （19476，前一天启动的 server 未被重启）、设备列表无扰动。
+- **影响：** process.rs 新增 spawn_streaming_env（原 spawn_streaming 委托
+  实现，行为不变）；ScrcpyService 持有 adb_path 快照。
+
+## D-030 scrcpy 停止走 WM_CLOSE 优雅退出，不直接 kill 进程
+
+- **日期：** 2026-12-19（第八阶段：scrcpy 集成）
+- **问题：** 「同时录屏」用 scrcpy 原生 `-r`（用户确认形态）。直接
+  TerminateProcess 杀 scrcpy 时 mp4 muxer 不收尾，产物缺 moov 原子不可
+  播放（与 D-027 screenrecord 同理）。首次实现用 kill 停止，实测录屏
+  文件 moov 完整性 false（786480 字节废文件）。
+- **备选方案：** 1) kill + 提示录屏可能损坏（用户损失录制内容）；
+  2) GenerateConsoleCtrlEvent 投递 Ctrl+C——要求与目标共享控制台，
+  本应用是无控制台 GUI 进程（CREATE_NO_WINDOW），必然失败；
+  3) WM_CLOSE 投递到 scrcpy 窗口（等同用户点窗口关闭按钮，scrcpy/SDL
+  走完整退出流程）。
+- **决定：** 方案 3：启动时 `--window-title "ADB Desk 投屏 - <serial>"`
+  （domain::scrcpy::window_title 单一来源，服务停止时按同标题
+  FindWindowW + PostMessageW(WM_CLOSE)）；会话保留等待流消费 Exit
+  统一移除（stop_requested 标记区分「用户停止」与「用户直接关窗口」的
+  状态文案）；WM_CLOSE 失败（窗口找不到）回退 kill 并如实提示
+  「录屏文件可能不完整」。unix 分支用 SIGINT（extern 自声明 kill，
+  零新增依赖，scrcpy 官方注册了 SIGINT 收尾处理）。
+- **原因：** 真机实测：WM_CLOSE → scrcpy 退出码 0 → 录屏 mp4
+  moov 完整性 true（1238906/1277056 字节两样本，debug+release 双构建）。
+  与 KI-006 的应用自身窗口关闭路径同源机制，可靠性有先例。
+- **影响：** process.rs 新增 request_graceful_exit（平台分支）；
+  ScrcpySession 增加 stop_requested/disconnect_handled 标记；
+  会话移除统一在 Exit 分支（与 TransferCenter 终态语义一致）。

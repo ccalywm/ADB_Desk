@@ -56,12 +56,12 @@ ADB_Desk/
             │   ├── log.rs           # LogEntry/LogLevel + threadtime 解析 + LineFramer（终端页复用）+ ps 解析
             │   ├── log_filter.rs    # LogFilter 多维过滤（regex 可选，D-017）
             │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
-            │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
             │   ├── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
-            │   └── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
+            │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
+            │   └── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
-            │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（第七阶段，D-028）+ spawn_streaming() 长驻流 + ProcessHandle + quote_device_arg
+            │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
             ├── services/        # Application 层：业务服务
             │   ├── mod.rs
             │   ├── adb/
@@ -76,10 +76,12 @@ ADB_Desk/
             │   ├── command_service.rs # CommandService：终端命令拆分/变量替换/危险识别/流式执行（第六阶段）
             │   ├── operation_log.rs  # OperationLog：用户可见操作日志实体（Global 注册，notify_* 封装=通知+记录，record=只记录不弹通知，有界500条）
             │   ├── screen_capture_service.rs # ScreenCaptureService：截图（exec-out screencap 二进制通道）+ 录屏状态机（Recording/Stopping/Cancelling/Pulling，SIGINT 收尾 D-027，pidof 预检，临时文件清理，EventEmitter，第七阶段）
+            │   ├── scrcpy_locator.rs # ScrcpyLocator：scrcpy 候选路径收集（用户配置>PATH>常见位置，第八阶段）
+            │   ├── scrcpy_service.rs # ScrcpyService：投屏会话管理（HashMap<serial,会话> 多设备并发，ADB 环境变量注入 D-029，WM_CLOSE 优雅停止 D-030，断开联动清理幂等，EventEmitter，第八阶段）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
@@ -96,8 +98,8 @@ ADB_Desk/
                     ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+Win11风格4栏监控条+进程列表+自动刷新1~30秒默认开启）
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
                     ├── capture.rs       # 模块G（第七阶段：CaptureView 实体页面，截图预览/保存 + 录屏控制 + 已保存历史列表）
-                    ├── scrcpy.rs        # 模块I（第八阶段）
-                    └── settings.rs      # 设置页（主题 + ADB 路径管理 + 后台任务演示）
+                    ├── scrcpy.rs        # 模块I（第八阶段：ScrcpyView 实体页面，scrcpy 状态/参数（分辨率/码率/帧率/只读/同时录屏）/会话列表多设备并发/停止）
+                    └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ 导出目录 + 后台任务演示）
 ```
 
 ## 3. 关键设计
@@ -115,8 +117,10 @@ ADB_Desk/
     + `logcat_view: Option<Entity<LogcatView>>`（懒创建；进入页自动 start、离开页自动 stop，约束 3.4-9）
   - `screen_capture_service: Entity<ScreenCaptureService>`（阶段七，长驻：录屏跨页面继续，与传输任务同语义）
     + `capture_view: Option<Entity<CaptureView>>`（懒创建；离开页面录屏不中断，回来状态如实恢复）
+  - `scrcpy_service: Entity<ScrcpyService>`（阶段八，长驻：投屏会话跨页面存活，scrcpy 窗口独立于应用窗口）
+    + `scrcpy_view: Option<Entity<ScrcpyView>>`（懒创建）+ `scrcpy_info: ScrcpyInfo`（检测快照：路径/版本/候选）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
-  - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步 FileBrowser/LogcatView 的设备序列号；持有防释放）
+  - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步各页面设备序列号 + scrcpy 断开联动清理；持有防释放）
 - 两种页面形态：
   - **无状态渲染函数**（devices/settings/占位页）：通过 `PageContext { root, device_service, snapshot }`
     渲染，数据来自 Root::render 组装的快照；
@@ -451,6 +455,44 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 - 布局：左预览区 flex_1 + min_w(360px) 保底、右控制区固定 400px——
   1280×800（macOS 默认窗口）下预览区仍有 ~600px，不塌缩（KI-025 纪律）。
 
+### 3.4f scrcpy 投屏数据流（scrcpy_service.rs + scrcpy.rs，第八阶段已实现）
+
+```
+scrcpy 检测（启动时异步，同 ADB 检测模式）：
+  ScrcpyLocator 收集候选（用户配置 > PATH > 常见安装位置）
+    → 后台逐个 `scrcpy --version` 探测（infra::process::run，前 3 个候选）
+    → parse_scrcpy_version（"scrcpy 5.1 <url>" 首行）→ 选定注入服务 + 设置页快照
+
+投屏会话（多设备并发，HashMap<serial, 会话>）：
+  开始投屏 → domain::scrcpy::build_args 组装 argv
+    （-s serial 必选，约束 3.1-8；-m/-b/--max-fps/-n 按 UI 参数；
+    同时录屏 = 原生 -r <export_dir/命名复用 capture 规则>.mp4，投屏+录制同进程；
+    --window-title "ADB Desk 投屏 - <serial>"，window_title() 单一来源）
+    → spawn_streaming_env：环境变量注入 ADB=<项目选定 adb>（D-029：
+      scrcpy 5.x 无 --adb-path；不注入会用自带 adb.exe，版本不一致
+      触发共享 Server 反复重启，KI-002 红线，约束 3.1-9）
+    → 流消费：stderr 尾部收集 + Exit 统一移除会话（代际号防竞态）
+  停止 → request_graceful_exit：FindWindowW(窗口标题) + PostMessage(WM_CLOSE)
+    （D-030：直接 kill 会缺 moov——实测 kill 产物 moov false、WM_CLOSE
+    产物 moov true；scrcpy/SDL 收到 WM_CLOSE 走完整退出流程）
+    → 会话保留等待 Exit（stop_requested 标记区分「用户停止」与「直接关窗口」
+    的状态文案）→ 录屏会话校验 mp4 moov 完整性（缺失如实警示不冒充成功）
+    → WM_CLOSE 失败回退 kill + 中文提示录屏可能不完整；unix 分支 SIGINT
+  用户直接关 scrcpy 窗口 → Exit(0) → 会话自动移除（事件驱动，非轮询）
+  设备断开 → Root observe DeviceService：活跃会话中设备不再在线 →
+    on_device_disconnected 兜底 kill（disconnect_handled 标记幂等，
+    observe 多次触发只处理一次）→ scrcpy 自行退出 Exit(1) →
+    中文异常消息 + 原始 stderr 保留（约束 3.3-5）+ 录屏如实标记不完整
+  应用退出 → Drop 即 kill 全部会话（约束 3.4-5，WM_CLOSE 零残留实测）
+```
+
+- scrcpy 窗口独立于应用窗口：投屏会话跨页面切换存活（服务 Root 长驻，
+  与 TransferCenter 同语义）；ScrcpyView 是订阅者（Changed 事件驱动）。
+- 参数持久化 config [scrcpy]（变更即写盘，低频 D-009）；同 serial 重复
+  启动拒绝（一设备一窗口）。
+- 许可合规：仅调用官方可执行程序（Apache-2.0，© Genymobile），设置页
+  scrcpy 区块含声明；不修改、不重新分发其代码，不重写协议。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -469,6 +511,9 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   favorites 收藏 + history_limit，第六阶段新增）、
   `[device_info]`（DeviceInfoConfig 子表：auto_refresh 默认开启 +
   refresh_secs 默认 1 秒、服务层钳制 ≥1，第六阶段新增，返工 G5/P3）、
+  `scrcpy_path`（手动指定的 scrcpy 可执行文件路径，None=自动检测，
+  第八阶段新增）、`[scrcpy]`（ScrcpyConfig 子表：max_size/bit_rate_mbps/
+  max_fps/no_control/record 投屏参数，第八阶段新增，均 serde default 兼容）、
   `devices`（序列号 → {alias, favorite}）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/
@@ -553,8 +598,11 @@ pub struct LogFilter { min_level, pid, process, pid_set, tag, keyword, regex, re
 `sanitize_file_component`（文件名非法字符替换，无线序列号含冒号）、
 `compact_stamp`（含秒紧凑时间戳，同分钟多次截图不重名）、
 `is_png`（PNG 魔数校验）、`mp4_has_moov`（MP4 顶层 box 扫描，moov
-缺失 = 不可播放，D-027 收尾校验）、`explain_record_failure`（录屏
-失败中文解释）。
+缺失 = 不可播放，D-027/D-030 收尾校验）、`explain_record_failure`（录屏
+失败中文解释）、`build_args`（scrcpy argv 组装，数值参数强类型无注入面）、
+`window_title`（--window-title 与优雅停止窗口查找共用单一来源）、
+`params_summary`（会话列表参数摘要）、`parse_scrcpy_version`
+（"scrcpy 5.1 <url>" 首行解析）。
 
 ## 5. 服务依赖关系
 
@@ -569,7 +617,9 @@ DeviceInfoView(实体页) ──► DeviceInfoService ──► AdbService
 TerminalView(实体页) ──► CommandService ──► AdbService(executor) ──► infra::process
 CaptureView(实体页) ──► ScreenCaptureService(Entity, Root 长驻) ──► AdbService
         └───────────► TransferCenter(录屏结束自动拉取复用统一传输通道)
-ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不经 AdbService）
+ScrcpyView(实体页) ──► ScrcpyService(Entity, Root 长驻) ──► infra::process
+                     （spawn_streaming_env 拉起官方 scrcpy.exe，不经 AdbService；
+                      ADB 环境变量指向项目选定 adb，D-029）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
@@ -601,4 +651,9 @@ ScrcpyService(阶段八) ──► infra::process（scrcpy 可执行文件，不
   订阅者（StatusChanged/ScreenshotTaken/NeedPull 事件驱动）；拉取经
   TransferCenter::download 统一通道（返回 task_id，TaskFinished 按 id
   识别）。见 3.4e。
+- ScrcpyService 由 Root 长驻持有（Entity）：多设备会话并发
+  （HashMap<serial, 会话>）、投屏跨页面存活；启动注入 ADB 环境变量
+  （D-029）、停止走 WM_CLOSE 优雅退出（D-030，录屏 moov 完整性关键）；
+  设备断开由 Root 在 DeviceService observe 回调中调 on_device_disconnected
+  兜底清理（幂等标记）。见 3.4f。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

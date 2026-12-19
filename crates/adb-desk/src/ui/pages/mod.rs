@@ -35,8 +35,12 @@ pub struct PageContext {
 pub struct RootSnapshot {
     /// ADB 检测结果（设置页）
     pub adb_info: AdbInfo,
+    /// scrcpy 检测结果（设置页，第八阶段）
+    pub scrcpy_info: crate::ui::root::ScrcpyInfo,
     /// 配置中手动指定的 adb 路径（设置页输入框回显）
     pub config_adb_path: Option<String>,
+    /// 配置中手动指定的 scrcpy 路径（设置页输入框回显）
+    pub config_scrcpy_path: Option<String>,
     /// 后台任务演示状态（设置页）
     pub demo_state: SharedString,
     /// 全局当前设备序列号（顶栏设备下拉显示）
@@ -184,7 +188,12 @@ pub fn render(
             "第七阶段",
             &["截图录屏页加载中……"],
         ),
-        ModulePage::Scrcpy => scrcpy::render(),
+        // Scrcpy 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::Scrcpy => placeholder::placeholder(
+            "scrcpy 投屏",
+            "第八阶段",
+            &["scrcpy 投屏页加载中……"],
+        ),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }
 }

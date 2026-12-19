@@ -1,4 +1,5 @@
-// 设置页：主题切换、ADB 路径管理（第二阶段）、默认导出目录（第五阶段）、后台任务演示。
+// 设置页：主题切换、ADB 路径管理（第二阶段）、scrcpy 路径管理（第八阶段）、
+// 默认导出目录（第五阶段）、后台任务演示。
 use gpui::{
     AnyElement, App, IntoElement, ParentElement as _, Styled as _, Window, div,
     hsla,
@@ -18,7 +19,9 @@ use crate::ui::pages::PageContext;
 /// 禁止在此 read_with Root——渲染期间 Root 已被可变借用，反向读取会 panic（KI-011）。
 pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElement {
     let adb_info = ctx.snapshot.adb_info.clone();
+    let scrcpy_info = ctx.snapshot.scrcpy_info.clone();
     let configured_path = ctx.snapshot.config_adb_path.clone();
+    let configured_scrcpy_path = ctx.snapshot.config_scrcpy_path.clone();
     let demo_state = ctx.snapshot.demo_state.to_string();
 
     let theme_ctx = ctx.clone();
@@ -59,6 +62,16 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
             cx,
             &adb_info,
             configured_path.as_deref(),
+            border,
+            muted_fg,
+        ))
+        // scrcpy 路径管理（第八阶段）
+        .child(render_scrcpy_section(
+            ctx,
+            window,
+            cx,
+            &scrcpy_info,
+            configured_scrcpy_path.as_deref(),
             border,
             muted_fg,
         ))
@@ -271,6 +284,172 @@ fn render_adb_section(
                             .on_click(move |_, _, cx| {
                                 let _ = redetect_ctx.root.update(cx, |root, cx| {
                                     root.apply_manual_adb_path(String::new(), cx)
+                                });
+                            }),
+                    ),
+            ),
+    )
+}
+
+/// scrcpy 区块（第八阶段）：当前路径与版本、候选列表、手动指定输入框、
+/// Apache-2.0 许可声明（仅集成官方可执行程序，不修改不分发其代码）。
+fn render_scrcpy_section(
+    ctx: &PageContext,
+    window: &mut Window,
+    cx: &mut App,
+    scrcpy_info: &crate::ui::root::ScrcpyInfo,
+    configured_path: Option<&str>,
+    border: gpui::Hsla,
+    muted_fg: gpui::Hsla,
+) -> impl IntoElement {
+    let danger = cx.theme().danger;
+
+    // 手动路径输入框（keyed state，同 ADB 区块模式）
+    let initial_value = configured_path.unwrap_or("").to_string();
+    let input_state = window.use_keyed_state("scrcpy-path-input", cx, move |window, cx| {
+        InputState::new(window, cx)
+            .placeholder(r"例如 D:\app\scrcpy-win64\scrcpy.exe（留空则自动检测）")
+            .default_value(initial_value)
+    });
+    if let Some(path) = configured_path {
+        let current = input_state.read(cx).value().to_string();
+        if current != path {
+            input_state.update(cx, |state, cx| {
+                state.set_value(path.to_string(), window, cx);
+            });
+        }
+    }
+
+    // 候选列表
+    let candidate_list = v_flex().gap_1().children(scrcpy_info.candidates.iter().map(|c| {
+        let version_text = c
+            .version
+            .as_ref()
+            .map(|v| format!("版本 {v}"))
+            .unwrap_or_else(|| "无法执行（版本未知）".to_string());
+        let is_chosen = scrcpy_info.path.as_deref() == Some(c.path.as_str());
+        h_flex()
+            .gap_2()
+            .items_center()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .when(is_chosen, |this| this.bg(cx.theme().muted))
+            .child(
+                Icon::new(if is_chosen {
+                    IconName::CircleCheck
+                } else {
+                    IconName::Circle
+                })
+                .small()
+                .text_color(if is_chosen {
+                    hsla(0.38, 0.72, 0.45, 1.0)
+                } else {
+                    muted_fg
+                }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(Label::new(c.path.clone()).text_sm().truncate())
+                    .child(
+                        Label::new(format!("{} · {}", c.source, version_text))
+                            .text_xs()
+                            .text_color(muted_fg),
+                    ),
+            )
+    }));
+
+    let apply_ctx = ctx.clone();
+    let redetect_ctx = ctx.clone();
+
+    section(
+        "scrcpy 投屏",
+        border,
+        v_flex()
+            .gap_3()
+            // 当前状态
+            .child(match (&scrcpy_info.path, &scrcpy_info.version) {
+                (Some(path), Some(version)) => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(IconName::CircleCheck).small().text_color(hsla(0.38, 0.72, 0.45, 1.0)))
+                    .child(Label::new(format!("当前：{path}（版本 {version}）")).text_sm())
+                    .into_any_element(),
+                (Some(path), None) => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
+                    .child(Label::new(format!("当前：{path}（无法获取版本）")).text_sm())
+                    .into_any_element(),
+                _ => h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
+                    .child(
+                        Label::new(
+                            "未检测到 scrcpy。请从官方发布页（github.com/Genymobile/scrcpy/releases）下载解压后，在下方指定 scrcpy 可执行文件路径。",
+                        )
+                        .text_sm(),
+                    )
+                    .into_any_element(),
+            })
+            // 许可与集成方式声明（约束：遵守 Apache-2.0 许可与版权声明）
+            .child(
+                Label::new(
+                    "本工具仅调用官方 scrcpy 可执行程序（Apache-2.0 许可，© Genymobile），不修改、不重新分发其代码，不重写其协议。",
+                )
+                .text_xs()
+                .text_color(muted_fg),
+            )
+            // 检测到的候选
+            .when(!scrcpy_info.candidates.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("检测到的 scrcpy：").text_sm())
+                        .child(candidate_list),
+                )
+            })
+            // 手动指定
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("手动指定 scrcpy 路径：").text_sm())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&input_state).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("apply-scrcpy-path")
+                                    .small()
+                                    .primary()
+                                    .label("应用")
+                                    .on_click(move |_, _, cx| {
+                                        let path = input_state.read(cx).value().to_string();
+                                        let _ = apply_ctx.root.update(cx, |root, cx| {
+                                            root.apply_manual_scrcpy_path(path, cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("redetect-scrcpy")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label("重新自动检测")
+                            .on_click(move |_, _, cx| {
+                                let _ = redetect_ctx.root.update(cx, |root, cx| {
+                                    root.apply_manual_scrcpy_path(String::new(), cx)
                                 });
                             }),
                     ),

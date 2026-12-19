@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第七阶段已验收通过（2026-12-19）；待进入第八阶段：scrcpy 集成**
+- **当前阶段：第八阶段（scrcpy 集成）编码与真机实测完成，待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -13,6 +13,7 @@
 - 第六阶段：已验收通过（2026-12-18，git 84992a2 / 8c23379 / b75a3e6 / 7c234e4 / 94c4e28 /
       f4289f3 / 803d57c / d37da54，含三轮返工 + macOS 四轮适配返工 KI-025 + M5 闪烁修复）
 - 第七阶段：已验收通过（2026-12-19，git 03c57ef）
+- 第八阶段：编码 + 真机实测完成（2026-12-19），待用户验收
 - 更新日期：2026-12-19
 
 ## 第三阶段已完成任务
@@ -1158,6 +1159,126 @@ debug_assert panic（仅读屏器/UIA 客户端连入即 Accessibility activated
 （分辨率/码率/旋转，screenrecord 支持 --size/--bit-rate，当前用默认值）、
 录屏实时缩略图预览。
 
+## 第八阶段已完成任务（2026-12-19）
+
+- [x] 8.1 `domain/scrcpy.rs`（纯函数+单测，无 gpui 依赖）：
+      `ScrcpyParams`（max_size/bit_rate_mbps/max_fps/no_control/record_path，
+      全部可选=用 scrcpy 默认值）、`build_args`（argv 组装：-s 必选、
+      数值参数强类型无注入面）、`window_title`（--window-title 与优雅停止
+      窗口查找的单一来源，单测断言两处一致）、`params_summary`（会话列表
+      中文摘要）、`parse_scrcpy_version`（"scrcpy 5.1 <url>" 首行解析）
+- [x] 8.2 `services/scrcpy_locator.rs`：ScrcpyLocator 候选收集
+      （用户配置 > PATH > 常见安装位置，Windows/macOS/Linux 分支；
+      仿 AdbLocator 形态，纯文件系统查询）
+- [x] 8.3 `infra/process.rs`：`spawn_streaming_env`（环境变量注入通道，
+      原 spawn_streaming 委托实现行为不变）+ `ProcessHandle::id()`（unix）
+      + `request_graceful_exit`（Windows: FindWindowW 标题查找 +
+      PostMessageW(WM_CLOSE)；unix: extern 自声明 kill SIGINT，零新增依赖）
+- [x] 8.4 `services/scrcpy_service.rs`：ScrcpyService（Root 长驻 Entity，
+      EventEmitter）——多设备会话管理（HashMap<serial, ScrcpySession>）、
+      启动（build_args + spawn_streaming_env 注入 ADB=<项目选定 adb>，
+      D-029：scrcpy 5.x 无 --adb-path 参数，不注入会用自带 adb 37.0.4 与
+      项目 adb 37.0.1 版本冲突触发 Server 反复重启，KI-002 红线；
+      同 serial 重复启动拒绝；录屏目录预创建）、停止（WM_CLOSE 优雅退出
+      D-030：会话保留等待 Exit 统一移除，stop_requested 区分「用户停止」
+      与「直接关窗口」文案；失败回退 kill 并如实提示录屏可能不完整）、
+      会话流消费（stderr 尾部收集 + Exit 代际号防竞态；录屏会话校验
+      mp4 moov 完整性，缺失如实警示不冒充成功；异常退出中文解释+原始
+      stderr 保留尾部 3 行）、on_device_disconnected（disconnect_handled
+      标记幂等——observe 在设备「离线→移除」触发多次）、Drop 即 kill
+      全部会话（约束 3.4-5）
+- [x] 8.5 `ui/pages/scrcpy.rs`：ScrcpyView 实体页（D-014 形态）——
+      scrcpy 状态行（路径/版本，未检测到时红色警示 + 「设置…」按钮跳设置页）、
+      参数区（分辨率上限 不限/1920/1280/1024/720、码率 默认8M/16M/4M/2M、
+      帧率 不限/60/30、只读投屏 Switch、同时录屏 Switch——用户确认的原生
+      -r 形态：投屏窗口+录制同进程，落地 export_dir 命名复用
+      recording_file_name；全部变更即持久化 config [scrcpy]）、
+      当前设备操作区（开始投屏/停止投屏）、活跃会话列表（serial/参数摘要/
+      已运行时长 1 秒展示性 tick/单独停止按钮）、状态消息条；
+      布局 1280×800 实测不塌缩（KI-025 纪律）
+- [x] 8.6 设置页 scrcpy 区块（复用 ADB 区块形态）：当前路径+版本、
+      候选列表、手动指定输入框（keyed state）、重新自动检测、
+      Apache-2.0 许可声明（仅集成官方可执行程序，© Genymobile）
+- [x] 8.7 Root 接线 + config：start_scrcpy_detection（异步探测版本，
+      同 ADB 检测模式）+ apply_scrcpy_detection + apply_manual_scrcpy_path
+      + set_scrcpy_params；ADB 检测完成后 set_adb_path 同步给
+      ScrcpyService（D-029 注入源）；DeviceService observe 回调增加
+      scrcpy 断开联动清理（活跃会话中设备不再在线即兜底 kill）；
+      scrcpy_view 懒创建 + select_device/set_export_dir 三路同步；
+      RootSnapshot 增加 scrcpy_info/config_scrcpy_path；config 新增
+      scrcpy_path + [scrcpy]（ScrcpyConfig，serde default 兼容旧配置）；
+      pages/mod.rs Scrcpy 分支改占位防御
+- [x] 8.8 编码前真机预采样（本机 D:\app\scrcpy-win64-v3.2\）：
+      **目录名 v3.2 但实际版本 scrcpy 5.1**（SDL 3.4.22/avcodec 63）；
+      --help 核对全部所用参数（-s/-m/-b/--max-fps/-r/-n/--window-title）；
+      **确认无 --adb-path 参数**（开发计划记载基于旧版，v5.x 指定 adb 的
+      唯一途径是 ADB 环境变量）；手动 SIGINT 收尾预采样（moov 在文件头、
+      87589 字节完整）
+
+## 第八阶段返工记录（2026-12-19，实测中发现并当日修复）
+
+- [x] S1 **停止投屏改 WM_CLOSE 优雅退出（D-030）**：首版 stop 直接 kill
+      scrcpy 进程，真机实测录屏 mp4 moov 完整性 **false**（786480 字节
+      废文件）——与 D-027 screenrecord 同理，muxer 不收尾。排查中确认
+      GenerateConsoleCtrlEvent 不可用（本应用是无控制台 GUI 进程，无法向
+      子进程控制台投递 Ctrl+C）；改为向 scrcpy 窗口投递 WM_CLOSE
+      （--window-title 指定的唯一标题 FindWindowW 查找，等同用户点窗口
+      关闭按钮，SDL 走完整退出流程）。修复后实测：退出码 0、moov 完整性
+      **true**（debug 1277056 字节 / release 1238906 字节两样本）。
+      会话移除统一移到流消费 Exit 分支（与 TransferCenter 终态语义一致），
+      stop_requested 标记区分「用户停止」与「直接关窗口」的状态文案。
+- [x] S2 **断开清理幂等**：DeviceService observe 在设备「离线→移除」时
+      触发两次，「设备断开，scrcpy 会话已终止」日志重复。disconnect_handled
+      标记保证 kill/日志/事件只做一次（kill 本身幂等）。
+
+## 第八阶段真机实测记录（2026-12-19，Windows，debug + release 双构建，
+172.16.14.9:5555 = rk3568/Android 11 与 172.16.14.18:5555 = yilaidun13，
+KI-011 验证纪律全程零 panic；实测期间前台有他人程序持续抢占焦点，
+点击验证改用 TOPMOST 置顶 + WM_MOUSEWHEEL 直发窗口等抗抢占手段）
+
+1. **检测与选定**：启动日志「已选定 scrcpy：D:\app\scrcpy-win64-v3.2\scrcpy.exe
+   （版本 5.1）」；设置页 scrcpy 区块渲染（当前路径+版本/候选列表/
+   手动指定输入框，OCR 确认）。
+2. **启动投屏**：点击「开始投屏」→ scrcpy 进程拉起、窗口出现且标题
+   「ADB Desk 投屏 - 172.16.14.9:5555」（--window-title 生效，Win32 API
+   复查）→ 页面「活跃投屏会话（1）」+ 参数摘要「只读」+ 已运行时长走动
+   （OCR 确认 00:05 → 04:08 连续）。
+3. **ADB 环境变量生效（D-029，KI-002 红线验证）**：投屏启动前后
+   adb server PID **19476 不变**（前一天 9:32 启动的 Server 未被重启），
+   设备列表无扰动——scrcpy 未使用其自带的 adb 37.0.4。
+4. **多设备同时投屏**：.18 与 .9 各启动一路 → 活跃会话（2）、两个
+   scrcpy 进程、两个窗口标题分别带各自 serial；单独停止互不影响。
+5. **停止投屏（WM_CLOSE 优雅退出）**：日志「已向窗口…投递 WM_CLOSE」→
+   scrcpy 退出码 0 → 会话自动移除（流消费 Exit 驱动）→ 进程清零。
+6. **同时录屏 + moov 完整性（D-030 核心验证）**：开启「同时录屏」→
+   启动（参数摘要「只读 · 录屏中」）→ mp4 实时增长（524336 → 1048624
+   字节）→ 停止 → 日志「录屏文件校验：…（1277056 字节，moov 完整性
+   true）」→ 页面状态「投屏已停止：…（运行 115 秒，录屏已保存（文件完整））」；
+   release 构建同路径复验（61.7 秒会话，1238906 字节，moov true）。
+   对照：首版 kill 停止的产物 moov false（S1 返工依据）。
+7. **设备断开清理**：投屏中 adb disconnect → 日志「设备断开，scrcpy
+   会话已终止」→ scrcpy 退出码 1 → 中文异常消息 + 原始 stderr 尾部保留
+   （"WARN: Device disconnected"）→ 录屏文件如实标记「可能不完整（缺 moov）」
+   → scrcpy 进程清零、应用存活零 panic；幂等修复后日志单条。
+8. **WM_CLOSE 退出零残留（约束 3.4-5）**：投屏进行中（含录屏）直接关闭
+   应用 → Drop kill 全部会话 → adb-desk 与 scrcpy 进程**双双清零**
+   （debug 构建实测；对照 KI-016 强杀边界不变）。
+9. **1280×800 布局回归**（KI-025 纪律）：release 构建窗口调至 macOS
+   默认尺寸 → 状态行/参数行/操作区/会话列表/状态消息全部正常渲染
+   （OCR 逐项确认），无塌缩。
+10. 测试 105/105 通过（第八阶段新增 8 个：参数组装默认/全量/多设备
+    serial/参数摘要/版本解析/窗口标题与 argv 一致/路径 key 规范化/
+    可执行文件名按平台）；debug/release 零警告。
+11. 测试产物清理：本地 mp4/png 全部删除、设备端两台 /data/local/tmp
+    无 scrcpy/adbdesk 残留、config 还原（theme_mode=system、
+    selected_device=.9、窗口 1484×801 @329,162、[scrcpy] no_control=false
+    record=false）、shots 目录删除。
+
+第八阶段未实现项：投屏窗口内嵌视频流（第二阶段另行立项，见
+DEVELOPMENT_PLAN「后续」）、scrcpy 其余高级参数（摄像头/OTG/音频源等，
+按需再加）、--record 独立录制模式（无窗口纯录制，当前为投屏+录制同进程，
+用户确认形态）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1168,11 +1289,8 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第七阶段已验收通过（2026-12-19）。** 下一阶段为第八阶段：scrcpy 集成
-（第一阶段：仅集成官方可执行程序）——scrcpy 检测与手动指定路径
-（本机已有 `D:\app\scrcpy-win64-v3.2\`）、启动/关闭投屏、分辨率/码率/
-帧率参数、投屏进程生命周期管理、多设备投屏、`--record` 录屏；
-禁止重写 scrcpy 协议，遵守 Apache-2.0 许可（详见 DEVELOPMENT_PLAN.md
-第八阶段）。按开发流程纪律：先阅读现有代码 → 确认阶段任务与验收标准 →
-分析要改的文件 → 说明实现方案 → **经用户确认后编码**。
+**第八阶段（scrcpy 集成）编码与真机实测完成，等用户验收。** 验收通过后
+进入第九阶段：性能优化和跨平台测试（Release 构建按 DEVELOPMENT_PLAN
+第八章清单实测冷启动/空闲内存/10 万条日志/10 万文件条目/长时间运行/
+多设备占用，建立基准记录，macOS 全流程验证）。
 

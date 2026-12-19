@@ -9,3 +9,5 @@ pub mod logcat_service;
 pub mod app_service;
 pub mod operation_log;
 pub mod screen_capture_service;
+pub mod scrcpy_locator;
+pub mod scrcpy_service;
