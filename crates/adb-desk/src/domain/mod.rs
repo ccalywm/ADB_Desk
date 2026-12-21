@@ -7,4 +7,5 @@ pub mod device_info;
 pub mod file;
 pub mod log;
 pub mod log_filter;
+pub mod net_capture;
 pub mod scrcpy;

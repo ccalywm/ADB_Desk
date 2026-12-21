@@ -1482,6 +1482,159 @@ KI-011 纪律全程零 panic；共用机器焦点抢占严重，交互驱动按 
 形态待需求明确）、请求集合/目录组织（当前扁平历史+收藏）、响应体
 二进制预览（Hex/图片）、cURL 导入导出、WS/SSE。
 
+## 第十一阶段 M1+M2 已完成任务（2026-12-21，用户确认三决策：
+批准 rcgen+httparse 依赖（D-032）；Root 模式本阶段只做 tcpdump 被动
+抓包（D-033）；M1+M2 一起实施验收——M1=Standard 明文 HTTP 代理、
+M2=HTTPS CONNECT MITM；M3 MQTT、M4 Root tcpdump、M5 导出整合后续实施）
+
+依赖（D-032，均经用户批准）：
+- `rcgen 0.14`（default-features=false + ring + pem）——本地 CA 生成/
+  持久化/按 SNI 动态签发叶子证书（ECDSA P-256，显式避开 aws-lc-rs）；
+- `httparse 1`——零依赖 HTTP 头解析（请求/响应，流式累积）；
+- `webpki-roots 1`、`async-channel 2`——已在依赖树中（第十阶段 D-031
+  rustls 链路 / gpui smol 传递引入），显式声明零新增编译量。
+
+- [x] 11.1 `domain/net_capture.rs`（纯函数+单测 13 个）：统一数据模型
+      CaptureRecord（serde 外部标签枚举：Http/Tls/Mqtt）、HttpCapture
+      （Timestamp/Method/URL/Host/Path/请求响应 Headers+Body/Status/
+      Duration/大小/CaptureMode/DecryptStatus/is_https/client_addr）、
+      TlsMeta（SNI/目标/时长/TLS 版本/证书主体/note——只含合法元数据）、
+      MqttCapture（M3 用，模型先就位）、DecryptStatus 七分类（已解密/
+      未解密/证书不受信任/Pinning 失败/未经过代理/握手失败+label()）、
+      CaptureMode（代理/抓包）、httparse 解析头（REQUEST_HEAD_LIMIT
+      64KB）、rebuild_url（绝对形态重建，**保留非标端口 authority**——
+      集成测试发现的 502 bug 修复+回归测试）、mask_capture_headers
+      （Authorization/Cookie/X-Api-Key 等敏感头「首3***尾3」脱敏，
+      与第十阶段 api_debug 同规则）、CaptureFilter（keyword/method/
+      status/mode/decrypt/kind 六维过滤）、导出（export_json_diagnostic
+      原始记录全保真 / export_capture_har HAR 1.2 仅 HTTP 语义）
+- [x] 11.2 `services/cert_authority.rs`（单测 4 个）：CertAuthority——
+      load_or_create 持久化到 config 目录（adb-desk-ca.crt/.key，PEM）、
+      CA 固定 CN「ADB Desk Network Monitor CA」（重启复用同一 CA）、
+      sign_leaf 按 SNI 签发叶子（ECDSA P-256，缓存 256 条 LRU 防膨胀）、
+      impl rustls ResolvesServerCert（TLS 服务端动态证书）、
+      base64/pem 解析自实现（零新增依赖）
+- [x] 11.3 `services/proxy_service.rs`（集成测试 3 个）：ProxyServer——
+      **独立 std 阻塞线程**（accept + 每连接一线程，不占 gpui smol
+      执行器；MAX_CONCURRENT_CONNS=64 背压）、绑定 0.0.0.0:随机端口
+      （设备经局域网 IP 连入，实测核查发现绑回环设备永远连不上）、
+      明文 HTTP 代理（绝对 URL 重建 origin-form 转发、逐跳头剥离、
+      Content-Length/chunked/EOF 三形态读体、MAX_BODY 32MB）、
+      CONNECT MITM（rustls ServerConnection+StreamOwned 阻塞流、
+      CA 动态签发、keep-alive 循环、上游 rustls 客户端 webpki-roots
+      验证）、握手失败按错误分类（UnknownCA/BadCertificate alert →
+      证书不受信任；其余 → 握手失败）只记元数据**绝不伪装明文**、
+      记录经有界 async-channel send_blocking 回传（满则阻塞代理线程=
+      天然背压）、IO_TIMEOUT 30s（取消后连接自然结束）、Drop 即 stop
+- [x] 11.4 `services/network_monitor_service.rs`（单测 3 个）：
+      NetworkMonitorService（Root 长驻 Entity，EventEmitter Changed）——
+      start：ensure_ca → local_ip_for_device（UdpSocket connect 技巧算
+      本机对设备可达 IP，8.8.8.8 回退）→ ProxyServer::start → 消费任务
+      （代际号防旧会话竞态）→ 异步 ADB 读原代理值+`settings put global
+      http_proxy <ip:port>`；stop：代际号+停代理+**异步恢复原代理**
+      （空/null 归一化为 `:0`）；on_device_disconnected 联动停止；
+      probe_capability（su -c id / which tcpdump,iptables,ip6tables,nft /
+      ip -o link show → DeviceCapability，为 M4 Root 模式预探测）；
+      有界缓存 RECORD_BUFFER_LIMIT=5000（溢出丢最旧+计数）、
+      CHANNEL_CAPACITY=512、https_decrypted/tls_not_decrypted 分类统计、
+      export_ca_cert
+- [x] 11.5 `ui/pages/network_monitor.rs`：NetworkMonitorView（D-014 懒
+      创建）——工具栏（开始监控/停止/CA 证书引导对话框含 Android 安装
+      四步+导出/导出诊断 JSON+HAR（同目录同名双文件）/清空/探测 Root
+      能力/状态行）、**能力边界横幅**（总指令 5.3：仅遵循系统代理的
+      HTTP 栈流量；原生 socket 不经代理；Android 7+ 应用默认不信任用户
+      CA；Pinning 与 HTTP/3/QUIC 无法捕获）、过滤行（关键词+协议类型+
+      解密状态下拉+统计条：共 N/缓存/溢出丢弃/活跃连接/已解密/未解密）、
+      虚拟列表（ListState：图标+方法状态+URL+耗时+大小或解密状态）、
+      详情面板 420px（HTTP：概要+请求/响应 Tab+Headers 带「已脱敏」
+      标注+JSON 自动美化+复制；TLS：元数据视图+「加密内容不会伪装成
+      明文」声明；MQTT：M3 就位）、1280 宽度布局实测无塌缩
+- [x] 11.6 Root 接线 + pages/mod.rs + main.rs：ModulePage::NetworkMonitor
+      （导航 9→10 项，Network 图标蓝绿配色）；设备断开联动监控停止
+      （observe 回调检查在线状态）；select_device/set_export_dir 同步；
+      main.rs 启动安装 rustls ring provider（先于任何 TLS 使用）
+- [x] 11.7 DECISIONS：D-032（rcgen+httparse 批准理由与选型）、
+      D-033（Root 模式本阶段只做 tcpdump 被动抓包——真机探测发现设备
+      iptables 已有 AFWall+ 类规则链（oem_nat_pre/fw_OUTPUT），透明
+      代理改规则风险高；被动抓包零侵入，M4 实施）
+
+## 第十一阶段 M1+M2 真机实测记录（2026-12-21，Windows，debug 构建，
+真机 172.16.49.95:5555（Android 11）+ 本地 HttpListener 测试服务器
+127.0.0.1:18099 + 公网 www.baidu.com/qq.com/163.com，KI-011 纪律
+全程零 panic；共用机器焦点抢占严重，UI 自动化按 KI-027 纪律：窗口移
+副屏+TOPMOST+PostMessage 直发点击+OCR（Windows.Media.Ocr）断言）
+
+1. **页面渲染**：导航第 10 项「网络监控」进入；能力边界横幅、工具栏
+   五按钮、过滤行（关键词+协议+解密状态）、统计条（共 0/缓存 0/溢出
+   丢弃 0/活跃 0/已解密 0/未解密 0）、空态提示、详情面板全部 OCR 确认。
+2. **启动监控 → 设备代理设置**：点「开始监控」→ `adb shell settings get
+   global http_proxy` = `172.16.14.212:62937`（本机局域网 IP+随机端口）；
+   `netstat` 确认 `0.0.0.0:62937 LISTENING`（PID=应用）；UI 状态行
+   「监控中：设备 … 全局代理已指向 …（原值将在停止时恢复）」。
+3. **M1 明文 HTTP**：桌面 curl `-x http://127.0.0.1:62937` GET/POST
+   经代理 → 200 透传；UI 列表 3 条记录（方法/状态/URL/耗时/大小）；
+   详情面板：Headers 全列+Body 区+「采集：代理 解密：已解密 客户端
+   127.0.0.1:53045」。POST 中文 JSON 请求体由集成测试覆盖（字节级
+   相等断言）。
+4. **敏感头脱敏**：带 Authorization/Cookie/X-Api-Key 的请求 → 详情与
+   导出中均为 `Bea***ure`/`ses***min`/`my-***123` 带「已脱敏」标注
+   （总指令 5.9）。
+5. **设备端真实流量**：设备内 `printf … | nc 172.16.14.212 62937` 经
+   全局代理发 HTTP 请求 → 200 响应回传；UI 记录客户端地址
+   `172.16.49.95:34102`（真实设备 IP）——**设备→代理→上游全链路通**。
+6. **M2 MITM 解密**：openssl s_client 经代理 CONNECT www.baidu.com，
+   `-CAfile` 信任导出的 CA → 证书链 `depth=1 CN=ADB Desk Network
+   Monitor CA`（CA 动态签发 www.baidu.com 叶子）→ 200 OK 17143 字节
+   真实响应回传；UI 记录 `https://www.baidu.com/` 已解密（74ms/请求
+   18B/响应 167KB），统计「已解密 1」。qq.com 经代理响应与直连逐字节
+   对照一致（Server: tRPC-Gateway + code:403 为腾讯真实网关行为，排除
+   串流误判）。
+7. **M2 不信任 CA → 分类修复**：openssl `-verify_return_error` 收到代理
+   证书即中止（error 19 self-signed）→ 代理捕获 TLS 元数据记录（SNI/
+   目标/TLSv1.3/4ms/note「received fatal alert: UnknownCA」）+详情
+   「加密内容不会伪装成明文」声明；统计「未解密 1」。**实测暴露分类
+   bug**：rustls alert 文本 `UnknownCA` 无空格，旧 `contains("unknown
+   ca")` 永不匹配 → 误归「握手失败」；修复 is_cert_trust_error 匹配
+   `unknownca/badcertificate/certificateunknown`（归一化去空格）+
+   回归测试（tls错误分类_未知ca_alert归为证书不受信任）；重建后复验：
+   www.163.com 同场景 → 详情解密状态「证书不受信任」、note「客户端
+   拒绝代理证书（可能未安装 CA 或证书校验失败）」——七分类如实落地。
+8. **CA 证书导出**：引导对话框四步安装说明+「本 CA 仅在本机生成与使用，
+   私钥不会离开这台电脑」；导出文件与持久化 CA 字节级一致（openssl
+   x509 验证 subject/issuer=CN=ADB Desk Network Monitor CA）。
+9. **诊断导出**：「导出诊断」→ 系统另存为对话框（应用模态，pid=应用
+   进程）→ 保存 nm_export_ok.json（29557B）+同名 .har（33131B）双文件；
+   JSON 为原始记录全保真（serde 标签枚举），HAR 7 entries 含
+   `_captureMode=代理`/`_decryptStatus=已解密` 扩展字段；敏感头在两种
+   导出中均脱敏。
+10. **探测 Root 能力**：状态栏显示 `Root 能力（172.16.49.95:5555）：
+    su✓ tcpdump✓ iptables✓ ip6tables✓ nft✗ 接口[dummy0,eth0]`——与
+    手动 adb 探测结果完全一致（Magisk uid=0 / tcpdump 4.9.2 /
+    iptables 存在 AFWall+ 类规则链），M4 被动抓包前提确认。
+11. **停止监控 → 代理恢复**：点「停止」→ `settings get global
+    http_proxy` = `:0`（设备默认无代理态，原值 null 归一化）；netstat
+    确认监听端口释放（仅 TIME_WAIT 自然消退）；UI 状态「监控已停止，
+    设备 … 代理已恢复」；已捕获记录保留可查（共 8 条，已解密 2/
+    未解密 1——统计与明细一致）。
+12. **1280×800 布局回归**（KI-025）：窗口调至 1280×800，工具栏/过滤行/
+    列表/详情面板/统计条全部正常渲染无塌缩（OCR 逐项确认）。
+13. **退出零残留**（两轮）：WM_CLOSE → 进程退出、无残留监听端口、
+    设备代理 `:0`；第二轮带监控中记录退出同样零残留（ProxyServer Drop
+    即 stop + 设备断开联动双保险）。
+14. 测试 149/149 通过（第十一阶段新增 23 个：domain 13 + CA 4 +
+    proxy 集成 3 + monitor 服务 3）；debug 构建零警告。
+15. 测试产物清理：shots/ 截图与脚本删除、mini 服务器进程终止、
+    Downloads 导出证书删除、target/debug 测试导出文件删除、config
+    还原（selected_device=172.16.49.95:5555 保留用户现状）。
+
+第十一阶段 M1+M2 未实现项（后续里程碑）：M3 MQTT 代理与报文解析
+（模型/类型已就位）、M4 Root tcpdump 被动抓包（能力探测已就位，
+D-033）、M5 过滤导出打磨与第十/十一阶段基础设施整合（第十二阶段）。
+已知边界（非缺陷，UI 已明示）：全局代理不保证所有 App 遵循；原生
+socket/直连 TCP 不经代理；Android 7+ 生产应用大多不信任用户 CA →
+HTTPS 只记元数据；Pinning/HTTP3/QUIC 无法捕获。
+macOS 验证待用户具备条件后合并执行（与第八/九/十阶段遗留一致）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1492,18 +1645,12 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第十阶段已暂时验收通过（2026-12-21）。当前进入第十一阶段：外部网络
-请求监控**（售后诊断重点需求）——按总指令红线：绝不修改目标 App/不注入/
-不 Hook/不绕过证书锁定；采集全部在 App 外部完成（ADB、系统代理、独立
-代理程序、Root 工具、用户主动授权的 VPNService）。双模式：Standard
-（非 Root：ADB 全局代理 + 桌面端 HTTP CONNECT/HTTPS MITM/MQTT 代理）与
-Root 增强（先检测 su/tcpdump/iptables/ip6tables/nftables 与内核能力，
-按实际能力选方案；防火墙规则带独立标识、只删自建、不能保证安全恢复则
-不执行）。统一数据模型（HTTP/HTTPS/MQTT 记录含 CaptureMode/CaptureStatus）、
-本地 CA 生成与设备安装引导、HTTPS 解密状态七分类、MQTT 全报文类型解析
-（分片粘包拆包）、业务可读 UI（非 Wireshark 式）、HAR/JSON 导出与脱敏。
-按开发流程纪律：先核查现有代码与依赖 → 给出实现方案与**新增依赖清单
-（须用户批准）** → 经确认后编码 → 分步实施 → 真机实测 → 文档 → 汇报。
+**第十一阶段 M1+M2（Standard 模式代理：明文 HTTP + HTTPS MITM）已完成
+真机实测，等待用户验收**。验收通过后按用户确认的里程碑顺序继续：
+M3（MQTT 代理与 14 类报文解析，模型已就位）→ M4（Root tcpdump 被动
+抓包，D-033，能力探测已就位）→ M5（过滤/导出打磨与整合）。红线全程
+有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密数据不伪装
+明文；停止恢复设备原代理；防火墙规则（M4 如需）带独立标识只删自建。
 macOS 跨平台验证（第八/九/十阶段遗留）待用户具备条件后合并执行。
 串行执行，未经用户确认不得跳过/合并阶段。
 

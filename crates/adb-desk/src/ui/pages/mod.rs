@@ -17,6 +17,7 @@ pub mod device_info;
 pub mod devices;
 pub mod file_manager;
 pub mod logcat;
+pub mod network_monitor;
 pub mod placeholder;
 pub mod scrcpy;
 pub mod settings;
@@ -72,6 +73,8 @@ pub enum ModulePage {
     Scrcpy,
     /// 模块 J：API 调试（第十阶段实现）
     ApiDebug,
+    /// 模块 K：网络监控（第十一阶段实现）
+    NetworkMonitor,
     /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
 }
@@ -89,6 +92,7 @@ impl ModulePage {
             Self::Capture => "截图与录屏",
             Self::Scrcpy => "scrcpy 投屏",
             Self::ApiDebug => "API 调试",
+            Self::NetworkMonitor => "网络监控",
             Self::Settings => "设置",
         }
     }
@@ -105,6 +109,7 @@ impl ModulePage {
             Self::Capture => IconName::Camera,
             Self::Scrcpy => IconName::Cast,
             Self::ApiDebug => IconName::Braces,
+            Self::NetworkMonitor => IconName::Network,
             Self::Settings => IconName::Settings,
         }
     }
@@ -132,13 +137,15 @@ impl ModulePage {
             Self::Scrcpy => hsla(0.65, 0.65, 0.58, 1.0),
             // 青绿：API 调试（与设备信息青色系错开）
             Self::ApiDebug => hsla(0.45, 0.65, 0.45, 1.0),
+            // 天蓝：网络监控（流量/雷达语义）
+            Self::NetworkMonitor => hsla(0.55, 0.7, 0.52, 1.0),
             // 灰：设置
             Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
         }
     }
 
     /// 左侧导航展示的模块（不含设置页）。
-    pub fn nav_items() -> [ModulePage; 9] {
+    pub fn nav_items() -> [ModulePage; 10] {
         [
             Self::Devices,
             Self::FileManager,
@@ -149,6 +156,7 @@ impl ModulePage {
             Self::Capture,
             Self::Scrcpy,
             Self::ApiDebug,
+            Self::NetworkMonitor,
         ]
     }
 }
@@ -207,6 +215,12 @@ pub fn render(
             "API 调试",
             "第十阶段",
             &["API 调试页加载中……"],
+        ),
+        // NetworkMonitor 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::NetworkMonitor => placeholder::placeholder(
+            "网络监控",
+            "第十一阶段",
+            &["网络监控页加载中……"],
         ),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }

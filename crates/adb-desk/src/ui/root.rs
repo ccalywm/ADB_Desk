@@ -119,6 +119,12 @@ pub struct Root {
     api_debug_service: Entity<crate::services::api_debug_service::ApiDebugService>,
     /// API 调试页面实体（首次进入 API 调试页时在 set_module 中懒创建）。
     api_debug_view: Option<Entity<crate::ui::pages::api_debug::ApiDebugView>>,
+    /// 网络监控服务（阶段十一，长驻实体：代理与记录跨页面存活）。
+    network_monitor_service:
+        Entity<crate::services::network_monitor_service::NetworkMonitorService>,
+    /// 网络监控页面实体（首次进入网络监控页时在 set_module 中懒创建）。
+    network_monitor_view:
+        Option<Entity<crate::ui::pages::network_monitor::NetworkMonitorView>>,
     /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
     operation_log: Entity<OperationLog>,
     /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
@@ -158,6 +164,10 @@ impl Root {
         let scrcpy_service = cx.new(|_| crate::services::scrcpy_service::ScrcpyService::new());
         // API 调试服务（阶段十，长驻实体：历史/收藏/环境/Cookie 持久化跨页面保留）。
         let api_debug_service = cx.new(|_| crate::services::api_debug_service::ApiDebugService::new());
+        // 网络监控服务（阶段十一，长驻实体：代理/CA/记录跨页面存活；Drop 停代理）。
+        let network_monitor_service = cx.new(|_| {
+            crate::services::network_monitor_service::NetworkMonitorService::new(adb.clone())
+        });
         // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
         // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
         let operation_log = cx.new(|_| OperationLog::new());
@@ -200,7 +210,42 @@ impl Root {
             // scrcpy 投屏页跟随全局设备切换
             if let Some(view) = &root.scrcpy_view {
                 let export_dir = root.config.export_dir.clone();
-                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+                view.update(cx, |view, cx| view.sync(serial.clone(), export_dir, cx));
+            }
+            // 网络监控页跟随全局设备切换（阶段十一）
+            if let Some(view) = &root.network_monitor_view {
+                let export_dir = root.config.export_dir.clone();
+                view.update(cx, |view, cx| view.sync(serial.clone(), export_dir, cx));
+            }
+            // 网络监控断开联动（阶段十一）：被监控设备离线即停止监控
+            // （恢复设备代理设置由 stop 内部异步执行）
+            {
+                let devices = root.device_service.read(cx).devices();
+                let monitoring_offline = root
+                    .network_monitor_service
+                    .read(cx)
+                    .monitoring_serial()
+                    .map(|serial| {
+                        !devices.iter().any(|d| {
+                            d.serial == serial
+                                && matches!(
+                                    d.state,
+                                    crate::domain::device::DeviceState::Online
+                                )
+                        })
+                    })
+                    .unwrap_or(false);
+                if monitoring_offline {
+                    if let Some(serial) = root
+                        .network_monitor_service
+                        .read(cx)
+                        .monitoring_serial()
+                        .map(|s| s.to_string())
+                    {
+                        root.network_monitor_service
+                            .update(cx, |svc, cx| svc.on_device_disconnected(&serial, cx));
+                    }
+                }
             }
             // scrcpy 会话断开联动清理（第八阶段）：活跃会话的设备不再在线
             // 即 kill 兜底（scrcpy 进程通常随设备断开自行退出，此处防孤儿）
@@ -273,6 +318,8 @@ impl Root {
             scrcpy_info: ScrcpyInfo::default(),
             api_debug_service,
             api_debug_view: None,
+            network_monitor_service,
+            network_monitor_view: None,
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
@@ -368,6 +415,12 @@ impl Root {
         }
         // scrcpy 投屏页跟随全局设备切换（已有会话不受影响，只改默认目标）
         if let Some(view) = &self.scrcpy_view {
+            let export_dir = self.config.export_dir.clone();
+            view.update(cx, |view, cx| view.sync(Some(serial.clone()), export_dir, cx));
+        }
+        // 网络监控页跟随全局设备切换（监控中的设备不变，只改默认目标；
+        // 监控设备的切换由用户先停止再启动，服务内不做隐式迁移）
+        if let Some(view) = &self.network_monitor_view {
             let export_dir = self.config.export_dir.clone();
             view.update(cx, |view, cx| view.sync(Some(serial), export_dir, cx));
         }
@@ -833,6 +886,23 @@ impl Root {
             });
             self.api_debug_view = Some(view);
         }
+        // 网络监控页（阶段十一）：懒创建；服务长驻（监控跨页面继续，
+        // 代理与记录不因切页面中断）
+        if module == ModulePage::NetworkMonitor {
+            let serial = self.selected_device_serial(cx);
+            let export_dir = self.config.export_dir.clone();
+            if self.network_monitor_view.is_none() {
+                let service = self.network_monitor_service.clone();
+                let view = cx.new(|cx| {
+                    crate::ui::pages::network_monitor::NetworkMonitorView::new(
+                        service, serial, export_dir, window, cx,
+                    )
+                });
+                self.network_monitor_view = Some(view);
+            } else if let Some(view) = &self.network_monitor_view {
+                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+            }
+        }
         cx.notify();
     }
 
@@ -885,6 +955,11 @@ impl Root {
         }
         // scrcpy 投屏页的录屏落地目录跟随默认导出目录
         if let Some(view) = &self.scrcpy_view {
+            let serial = self.selected_device_serial(cx);
+            view.update(cx, |view, cx| view.sync(serial, dir.clone(), cx));
+        }
+        // 网络监控页的导出目录跟随默认导出目录
+        if let Some(view) = &self.network_monitor_view {
             let serial = self.selected_device_serial(cx);
             view.update(cx, |view, cx| view.sync(serial, dir, cx));
         }
@@ -1051,6 +1126,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::ApiDebug => match &self.api_debug_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::NetworkMonitor => match &self.network_monitor_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

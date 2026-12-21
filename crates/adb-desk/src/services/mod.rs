@@ -12,3 +12,6 @@ pub mod screen_capture_service;
 pub mod scrcpy_locator;
 pub mod scrcpy_service;
 pub mod api_debug_service;
+pub mod cert_authority;
+pub mod network_monitor_service;
+pub mod proxy_service;

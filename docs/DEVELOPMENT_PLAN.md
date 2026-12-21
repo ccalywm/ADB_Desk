@@ -359,7 +359,13 @@ cURL 导入导出、WS/SSE。
 1280×800 布局回归；WM_CLOSE 零残留；126/126 测试、双构建零警告；
 详见 PROGRESS.md 第十阶段实测记录。）
 
-### 第十一阶段：外部网络请求监控（规划已确认 2026-12-19，重点新增需求）
+### 第十一阶段：外部网络请求监控（规划已确认 2026-12-19；M1+M2 编码与真机实测完成 2026-12-21，待用户验收）
+
+> **里程碑拆分（用户确认 2026-12-21）：** M1=Standard 明文 HTTP 代理、
+> M2=HTTPS CONNECT MITM（本次一起实施验收）；M3=MQTT 代理与报文解析、
+> M4=Root tcpdump 被动抓包（D-033）、M5=导出/过滤打磨与整合（后续实施）。
+> 依赖批准（D-032）：rcgen 0.14（ring+pem，避开 aws-lc-rs）+ httparse 1；
+> webpki-roots/async-channel 已在依赖树显式声明（D-017 先例）。
 
 目标：Android App 售后诊断——在**目标 App 外部**观察 App 与服务器通信
 （HTTP 参数/Headers/Body、响应、HTTPS（满足解密条件时）、MQTT Topic/Payload、
@@ -426,6 +432,26 @@ MqttCaptureService/TcpCaptureService/CaptureParser/CaptureStorage。
 **验收标准：** 非 Root 真机经代理捕获 HTTP 明文与可解密 HTTPS；Root 真机
 tcpdump 捕获不走代理的明文 HTTP 与 MQTT；统一模型 UI 业务可读；代理配置
 与防火墙规则恢复零残留；导出脱敏生效；长时间高频流量内存有界。
+
+**M1+M2 实际完成范围（2026-12-21，详见 PROGRESS.md 第十一阶段记录）：**
+统一数据模型（Http/Tls/Mqtt serde 标签枚举 + DecryptStatus 七分类 +
+CaptureMode）、本地 CA 生成/持久化/按 SNI 动态签发（rcgen ECDSA P-256，
+CA 跨重启复用）、桌面代理（std 阻塞线程，绑 0.0.0.0，并发上限 64，
+有界 channel 背压，MAX_BODY 32MB）、明文 HTTP 转发（httparse + origin-form
+重建 + 逐跳头剥离 + keep-alive）、HTTPS CONNECT MITM（rustls 动态证书 +
+上游 webpki-roots 验证）、ADB 全局代理设置/恢复（原值保存，空值归一 :0）、
+设备断开联动停止、能力探测（su/tcpdump/iptables/ip6tables/nft/接口）、
+监控页 UI（能力边界横幅/过滤六维/统计条/虚拟列表/HTTP+TLS 详情/CA 安装
+引导对话框）、导出（诊断 JSON 全保真 + HAR 1.2 双文件，敏感头脱敏）。
+（实测：真机 172.16.49.95:5555 代理设置/恢复 `:0` 验证；设备内 nc 经
+全局代理全链路捕获（client_addr=设备真实 IP）；MITM 解密 baidu.com
+200/167KB（openssl 信任 CA，证书链 depth=1 本 CA）；不信任 CA →
+UnknownCA alert → 「证书不受信任」分类+元数据记录不伪装明文（实测暴露
+分类 bug 当日修复+回归测试）；Authorization/Cookie/X-Api-Key 脱敏
+`Bea***ure` 落盘验证；qq.com 经代理与直连响应逐字节对照排除串流；
+1280×800 布局回归；WM_CLOSE 两轮零残留；149/149 测试、零警告。）
+M3/M4/M5 未实施项：MQTT 报文解析与代理、Root tcpdump 被动抓包、
+导出选中记录/时间范围过滤。
 
 ### 第十二阶段：功能整合与稳定性优化（第十、十一阶段完成后）
 

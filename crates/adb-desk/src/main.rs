@@ -59,6 +59,19 @@ fn main() {
         .init();
     tracing::info!("ADB Desk 启动");
 
+    // rustls 加密后端（ring）全局安装一次（D-031/D-032）：
+    // ureq（API 调试 HTTPS）与网络监控 MITM 代理都用 rustls-no-provider，
+    // 必须先装默认 provider 才能构建 TLS 配置。放在启动最前，保证任何服务
+    // （含 CertAuthority 动态签发叶子证书）构造时 provider 已就绪，
+    // 不依赖服务创建顺序。ring 的 default_provider 因无后量子算法被标记
+    // deprecated，功能正常，与项目 rustls 0.23 + ring 选型一致。
+    #[allow(deprecated)]
+    if let Err(err) =
+        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider())
+    {
+        tracing::warn!("安装 rustls ring 后端失败（可能已安装）：{err:?}");
+    }
+
     // AllAssets 嵌入完整 Lucide 图标目录（1830 个）；默认 Assets 只含组件库
     // 内置的 106 个图标，不够本项目导航使用。
     gpui_kit::application()

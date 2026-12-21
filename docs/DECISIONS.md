@@ -655,3 +655,51 @@
 - **影响：** 新增 domain/api_debug.rs、services/api_debug_service.rs、
   ui/pages/api_debug.rs；ModulePage 增加 ApiDebug（导航项 8→9）；
   main.rs 启动时安装 rustls ring provider（一次性）。
+
+## D-032 网络监控新增依赖：rcgen（ring feature）+ httparse，用户批准
+
+- **日期：** 2026-12-21（第十一阶段：外部网络请求监控）
+- **问题：** HTTPS MITM 需要本地 CA 与按域名动态签发叶子证书；代理需要
+  高性能 HTTP 请求解析。核查现状：gpui 原生无网络栈；项目已有 rustls+ring
+  （第十阶段 D-031）、async-net（smol 传递引入，原生树中）；无任何证书
+  生成与 HTTP 解析能力。
+- **备选方案：** 1) rcgen（纯 Rust X.509 生成）+ httparse（零依赖 HTTP
+  解析）；2) 自实现 ASN.1 DER 编码生成证书（工作量与安全风险极高，
+  X.509 扩展/签名编码极易出错）；3) 引入 openssl（C 依赖 + 重型构建，
+  与轻量化原则冲突）。
+- **决定：** 方案 1（用户 2026-12-21 批准）：
+  - `rcgen = { version = "0.14", default-features = false, features = ["ring"] }`
+    ——隔离 crate 实测依赖树：ring 0.17.14（**已在树**，与 D-031 同后端）
+    + 18 个纯 Rust crate（asn1-rs/nom/der-parser/time/yasna 等）；
+    **不引入 aws-lc-rs**（0 命中），无 C/CMake/NASM 构建负担；
+  - `httparse = "1"`——零依赖 HTTP 请求/响应解析（header 解析器，
+    代理热路径用，不整包缓存）。
+- **原因：** ① 纯 Rust，符合轻量化（总指令 7）；② ring 后端与第十阶段
+  rustls 共用，无第二套加密库；③ 不引入 tokio（代理用 async-net/smol，
+  与 gpui 后台执行器同栈，D-003）；④ rcgen 是 Rust 生态 X.509 生成事实
+  标准（rustls 官方配套）。
+- **影响：** 新增 services/cert_authority.rs（CA 生成/持久化/签发）、
+  proxy_service.rs（async-net 监听 + httparse 解析）、https_capture.rs
+  （rustls MITM）；domain/net_capture.rs 统一数据模型。
+
+## D-033 Root 增强模式本阶段范围：仅 tcpdump 被动抓包，不做透明代理
+
+- **日期：** 2026-12-21（第十一阶段，用户确认）
+- **问题：** Root 模式可选两条路：① tcpdump 被动抓包（零网络配置改动）；
+  ② iptables DNAT 透明代理（改 NAT 表重定向流量）。真机预采样发现两台
+  rk3568 设备 NAT 表已有 oem_nat_pre/DNS DNAT/tetherctrl_nat_POSTROUTING
+  规则、filter 表有 fw_OUTPUT（AFWall+ 类防火墙链）——总指令红线
+  「不得破坏用户已有防火墙规则、不能保证安全恢复则不得执行」。
+- **备选方案：** 1) 本阶段仅被动抓包，透明代理与系统 CA 安装留后续
+  单独评估；2) 本阶段含透明代理（带独立标识/快照/只删自建的保护机制）。
+- **决定：** 方案 1（用户确认「本阶段只做被动抓包」）。Root 模式 =
+  能力探测（su/tcpdump/接口/现有规则快照）→ `adb shell su -c
+  'tcpdump -i <iface> -w -'` 流式 pcap → 桌面端解析（Ethernet/IP/TCP）→
+  TCP 流重组 → 明文 HTTP/MQTT 协议解析。零防火墙改动、零网络中断风险。
+- **原因：** 被动抓包已覆盖 Root 模式核心价值（不走代理的明文 HTTP、
+  明文 MQTT、自定义端口、连接元数据）；透明代理风险高（可能中断设备
+  网络、恢复必须精确），且其增量价值（捕获设备端主动直连的 TLS 流量
+  并重定向解密）依赖系统 CA 安装（Android 10+ 系统分区只读，又一层
+  风险），整体留待后续独立评估。
+- **影响：** M4 里程碑范围收窄为 tcpdump 被动捕获；iptables/ip6tables
+  相关代码本阶段不写（避免半成品风险代码入库）。

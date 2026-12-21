@@ -16,6 +16,7 @@
 │   DeviceService / AdbService / FileManager   │
 │   LogcatService / ApkManager / DeviceInfo    │
 │   CommandService / ScreenCapture / Scrcpy    │
+│   ApiDebug / NetworkMonitor（代理+CA）        │
 ├─────────────────────────────────────────────┤
 │ Domain(业务模型与规则)                        │  src/domain/
 │   Device / LogEntry / ApkInfo / FileEntry…   │
@@ -59,7 +60,8 @@ ADB_Desk/
             │   ├── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
             │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
             │   ├── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
-            │   └── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
+            │   ├── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
+            │   └── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
@@ -80,12 +82,15 @@ ADB_Desk/
             │   ├── scrcpy_locator.rs # ScrcpyLocator：scrcpy 候选路径收集（用户配置>PATH>常见位置，第八阶段）
             │   ├── scrcpy_service.rs # ScrcpyService：投屏会话管理（HashMap<serial,会话> 多设备并发，ADB 环境变量注入 D-029，WM_CLOSE 优雅停止 D-030，断开联动清理幂等，EventEmitter，第八阶段）
             │   ├── api_debug_service.rs # ApiDebugService：API 调试（后台执行器阻塞 ureq D-031，软取消代际号，Cookie 罐，历史 100 条脱敏存储，收藏/环境变量，持久化 api_debug.json，EventEmitter，第十阶段）
+            │   ├── cert_authority.rs # CertAuthority：本地 CA 生成/持久化（config 目录 adb-desk-ca.crt/.key）+ 按 SNI 动态签发叶子证书（ECDSA P-256，LRU 缓存 256）+ impl rustls ResolvesServerCert（第十一阶段）
+            │   ├── proxy_service.rs # ProxyServer：桌面 HTTP/HTTPS 代理（独立 std 阻塞线程：accept+每连接，不占 gpui smol 执行器；绑 0.0.0.0 随机端口；明文转发+CONNECT MITM（rustls StreamOwned）；有界 async-channel send_blocking 背压；MAX_BODY 32MB；IO_TIMEOUT 30s；Drop 即 stop，第十一阶段）
+            │   ├── network_monitor_service.rs # NetworkMonitorService：监控编排（Root Entity，EventEmitter Changed）——ensure_ca → local_ip_for_device → 代理启停 + ADB 全局代理设置/恢复（settings put global http_proxy，原值保存、空值归一 :0）+ 记录消费任务（代际号）+ 有界缓存 5000 + 解密分类统计 + probe_capability（su/tcpdump/iptables/ip6tables/nft/接口，M4 前置）+ export_ca_cert（第十一阶段）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView/ApiDebugView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView/ApiDebugView/NetworkMonitorView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService/NetworkMonitorService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
-                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块彩色图标 + 设置）
+                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，10 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
                 ├── dir_picker.rs    # 自绘目录选择器浮层（Root 长驻持有，应用管理导出/设置页共用，整改 #6/#8）
                 ├── icon_colors.rs   # 文件类型图标调色板（按扩展名分类着色，返工 G3）
@@ -102,6 +107,7 @@ ADB_Desk/
                     ├── capture.rs       # 模块G（第七阶段：CaptureView 实体页面，截图预览/保存 + 录屏控制 + 已保存历史列表）
                     ├── scrcpy.rs        # 模块I（第八阶段：ScrcpyView 实体页面，scrcpy 状态/参数（分辨率/码率/帧率/只读/同时录屏）/会话列表多设备并发/停止）
                     ├── api_debug.rs     # 模块J（第十阶段：ApiDebugView 实体页面，方法/URL/Params/Headers/Body/认证/设置 5 Tab + 响应三视图 + 历史/收藏/环境右栏 + Cookie 面板）
+                    ├── network_monitor.rs # 模块K（第十一阶段：NetworkMonitorView 实体页面，能力边界横幅 + 开始/停止监控 + CA 引导对话框 + 过滤行六维 + 统计条 + 虚拟列表 + 详情面板（HTTP 请求/响应 Tab、TLS 元数据视图）+ 导出 JSON/HAR + 探测 Root 能力）
                     └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ 导出目录 + 后台任务演示）
 ```
 
@@ -124,6 +130,8 @@ ADB_Desk/
     + `scrcpy_view: Option<Entity<ScrcpyView>>`（懒创建）+ `scrcpy_info: ScrcpyInfo`（检测快照：路径/版本/候选）
   - `api_debug_service: Entity<ApiDebugService>`（阶段十，长驻：历史/收藏/环境/Cookie 跨页面保留）
     + `api_debug_view: Option<Entity<ApiDebugView>>`（懒创建）
+  - `network_monitor_service: Entity<NetworkMonitorService>`（阶段十一，长驻：监控会话/记录缓存跨页面保留——切走页面代理与捕获继续）
+    + `network_monitor_view: Option<Entity<NetworkMonitorView>>`（懒创建）；设备断开联动停止监控（observe 回调检查在线状态）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
   - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步各页面设备序列号 + scrcpy 断开联动清理；持有防释放）
 - 两种页面形态：
@@ -537,6 +545,65 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
 - 与设备无关：不经 AdbService/DeviceService（纯本地网络功能）；
   第十一阶段网络监控可复用 domain::api_debug 的模型/格式化/脱敏能力。
 
+### 3.4h 网络监控数据流（network_monitor_service.rs + proxy_service.rs + network_monitor.rs，第十一阶段 M1+M2 已实现）
+
+```
+启动监控（Standard 模式，页面按钮 → 服务 start）：
+  ensure_ca（首次生成/复用 config 目录 adb-desk-ca.crt/.key，rcgen ECDSA P-256）
+  → local_ip_for_device（UdpSocket connect 设备 IP 技巧算本机可达源 IP，
+    8.8.8.8 回退；无线设备直接取其 IP 同网段本机地址）
+  → ProxyServer::start（**独立 std 阻塞线程**：accept 线程 + 每连接一线程，
+    并发上限 64 超出拒绝；绑 0.0.0.0:随机端口——设备经局域网 IP 连入，
+    绑回环则永远连不上；不占 gpui smol 执行器，长驻代理不饿死 ADB 命令）
+  → 有界 async-channel(512) 记录回传 → gpui 消费任务（代际号防旧会话竞态）
+    → 有界缓存 VecDeque 5000（溢出丢最旧+计数）→ 解密分类统计 → emit Changed
+  → 异步 ADB：读设备原代理值保存（settings get global http_proxy）→
+    settings put global http_proxy <本机IP>:<端口>（参数数组传递，约束 3.1-5）
+
+数据面（代理线程内，全部阻塞 IO + 30s 超时）：
+  明文 HTTP（M1）：读请求头（httparse，64KB 上限）→ 读体
+    （Content-Length/chunked/EOF 三形态，MAX_BODY 32MB）→ rebuild_url
+    （绝对形态保留非标端口）→ TcpStream 连上游 → origin-form 重建转发
+    （逐跳头剥离 RFC 2616 13.5.1）→ 读响应 → 原样字节回写客户端 →
+    record_http（头脱敏 mask_capture_headers）→ send_blocking（满则阻塞
+    代理线程 = 天然背压，总指令「高频必须背压+缓冲上限」）
+  CONNECT（M2 MITM）：回 200 Established → rustls ServerConnection
+    （CertAuthority 实现 ResolvesServerCert：按 CONNECT target host 作 SNI
+    动态签发叶子证书，缓存 256 条）→ StreamOwned 包阻塞流 → 握手隐式完成
+    → 解密后的 HTTP keep-alive 循环（同 M1 转发/记录，is_https=true）→
+    上游用 rustls 客户端（webpki-roots 验证真实服务器）
+  握手失败分类（总指令 5.4 七分类，绝不伪装明文）：
+    客户端发 UnknownCA/BadCertificate alert（不信任代理 CA/Pinning）→
+    is_cert_trust_error → CertUntrusted「证书不受信任」；其余 →
+    HandshakeFailed；两者都只记 TlsMeta 元数据（SNI/目标/时长/TLS 版本/
+    note），详情面板明示「加密内容不会伪装成明文展示」
+
+停止监控：代际号 +1（消费任务退出）→ ProxyServer::stop（shutdown 标志 +
+  自连唤醒 accept + join；活跃连接 30s 超时自然结束；Drop 亦调 stop）→
+  异步恢复设备原代理（空/null 归一化 `:0` = Android 无代理默认态）；
+  设备断开 → Root observe 回调检查在线 → on_device_disconnected 联动停止；
+  应用退出 → 服务 Drop → 代理 stop（WM_CLOSE 零残留实测两轮验证）。
+
+探测 Root 能力（M4 前置，一次性命令非轮询）：su -c id / which tcpdump,
+  iptables,ip6tables,nft / ip -o link show → DeviceCapability{su_available,
+  tcpdump, iptables, ip6tables, nft, interfaces}（过滤 lo/@ 虚拟接口）；
+  D-033：真机探测发现设备 iptables 已有 AFWall+ 类规则链（oem_nat_pre/
+  fw_OUTPUT），本阶段 Root 模式只做 tcpdump 被动抓包、不改防火墙规则。
+```
+
+- 页面订阅 Changed 事件驱动刷新（数据到达驱动，零定时器轮询，约束 3.2-4）；
+  虚拟列表（ListState 22px 等高行）；过滤复用 domain::net_capture::
+  CaptureFilter（keyword/method/status/mode/decrypt/kind 六维，单一实现
+  不重复逻辑）；详情面板按记录类型分派（HTTP 请求/响应 Tab + JSON 保序
+  美化复用 domain::api_debug::format_json + 复制；TLS 元数据视图；MQTT
+  M3 就位）。
+- 能力边界横幅常驻页面顶部（总指令 5.3）：全局代理 ≠ 全部流量；原生
+  socket/直连 TCP 不经代理；Android 7+ 应用默认不信任用户 CA；Pinning/
+  HTTP3/QUIC 无法捕获。
+- CA 私钥仅本机（config 目录，不上传不导出——「导出 CA 证书」只含公钥
+  证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
+  脱敏存储（与第十阶段同规则）。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -560,7 +627,10 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   max_fps/no_control/record 投屏参数，第八阶段新增，均 serde default 兼容）、
   `devices`（序列号 → {alias, favorite}）。
   另有独立持久化文件 `api_debug.json`（第十阶段：API 调试历史/收藏/环境/
-  设置/Cookie 罐——历史含请求响应 Body，不进 TOML；见 3.4g）。
+  设置/Cookie 罐——历史含请求响应 Body，不进 TOML；见 3.4g）、
+  `adb-desk-ca.crt`/`adb-desk-ca.key`（第十一阶段：本地 MITM CA 证书与
+  私钥，config 同目录；私钥仅本机使用绝不导出/上传，导出对话框只给 .crt
+  公钥证书；见 3.4h）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/
   终端历史收藏/信息页刷新设置）；窗口位置在
@@ -577,6 +647,13 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   - 一次性命令：`run()` 返回 (ProcessHandle, Future)，超时用 select_biased + timer 竞速。
   - 长驻流：`spawn_streaming()` 把字节块经 `futures::channel::mpsc` 推给消费任务。
   - `ProcessHandle` Drop 即 kill，杜绝孤儿进程（track-devices/logcat 等）。
+- 网络监控代理（第十一阶段，proxy_service.rs）：**独立 std 阻塞线程**——
+  长驻代理任务若跑在 gpui smol 后台执行器上会饿死 ADB 命令等异步任务，
+  故 accept 线程 + 每连接一线程（active_conns 原子计数，超上限 64 直接
+  拒绝新连接防线程失控）；阻塞 IO 配
+  30s 读写超时（取消后连接自然结束）；记录经**有界 async-channel
+  send_blocking** 回传 gpui 消费任务（满则阻塞代理线程 = 天然背压）；
+  ProxyServer Drop 即 stop（shutdown 标志 + 自连唤醒 accept + join）。
 - 所有跨线程回 UI 必须经 `WeakEntity::update` / `AsyncApp::update`。
 
 ## 4. 核心数据结构（domain 层，已实现）
@@ -628,6 +705,30 @@ pub struct LogEntry {
 }
 // domain/log_filter.rs（第四阶段）
 pub struct LogFilter { min_level, pid, process, pid_set, tag, keyword, regex, regex_text, regex_error }
+
+// domain/net_capture.rs（第十一阶段，统一数据模型）
+pub enum CaptureMode { Proxy, Tcpdump }              // 代理 / 抓包（label）
+pub enum DecryptStatus {                              // 七分类（总指令 5.4）
+    Decrypted, CapturedNotDecrypted, CertUntrusted,
+    PinningFailed, NotViaProxy, HandshakeFailed,      // + label()
+}
+pub enum CaptureRecord {                              // serde 外部标签枚举
+    Http(Box<HttpCapture>), Tls(Box<TlsMeta>), Mqtt(Box<MqttCapture>),
+}
+pub struct HttpCapture {                              // 明文 HTTP / 解密后 HTTPS 同构
+    timestamp_unix, method, url, host, path,
+    request_headers: Vec<(String,String)>, request_body: Option<String>,
+    status: Option<u16>, response_headers, response_body: Option<String>,
+    duration_ms, request_size, response_size,
+    mode: CaptureMode, decrypt: DecryptStatus, is_https: bool,
+    client_addr: Option<String>, server_addr: Option<String>,
+}
+pub struct TlsMeta {                                  // 未解密隧道：只含合法元数据
+    timestamp_unix, sni, target, duration_ms, tls_version,
+    cert_subject, mode, decrypt, note,               // 禁止伪装成明文
+}
+pub struct MqttCapture { /* M3 实现，模型先就位：Broker/ClientID/Topic/Payload/QoS/… */ }
+pub struct CaptureFilter { keyword, method, status, mode, decrypt, kind }  // 六维过滤
 ```
 
 解析/工具函数（均有单元测试，domain 层不依赖 gpui）：
@@ -657,6 +758,13 @@ multipart 手写 RFC 7578）、`format_json`（**保序** JSON 美化——serde
 `is_sensitive_header`（9 项白名单脱敏）、`substitute_vars`（{{name}}
 替换，未定义原样保留）、`parse_set_cookie`/`CookieJar`（域后缀+路径前缀
 匹配、host-only 语义、过期剔除）、`export_har`（HAR 1.2，脱敏头）。
+第十一阶段（net_capture.rs）：`parse_request_head`/`parse_response_head`
+（httparse 流式头解析，64KB 上限）、`header_get`/`content_length`/
+`is_chunked`、`rebuild_url`（绝对形态重建，**保留非标端口 authority**——
+集成测试发现的丢端口 502 bug 已修+回归测试）、`mask_capture_headers`
+（复用 api_debug 脱敏规则）、`CaptureFilter::matches`（六维 AND 过滤）、
+`export_json_diagnostic`（原始记录全保真）/`export_capture_har`（HAR 1.2，
+含 _captureMode/_decryptStatus 扩展字段，TLS/MQTT 不进 HAR）。
 
 ## 5. 服务依赖关系
 
@@ -677,6 +785,12 @@ ScrcpyView(实体页) ──► ScrcpyService(Entity, Root 长驻) ──► inf
 ApiDebugView(实体页) ──► ApiDebugService(Entity, Root 长驻) ──► ureq(后台执行器
                      阻塞调用，rustls+ring，D-031；不经 AdbService——纯本地网络
                      功能，与设备无关)
+NetworkMonitorView(实体页) ──► NetworkMonitorService(Entity, Root 长驻)
+        ├──► CertAuthority(rcgen CA 生成/持久化/按 SNI 签发叶子)
+        ├──► ProxyServer(独立 std 阻塞线程代理：明文 HTTP + CONNECT MITM，
+        │    rustls；有界 async-channel 记录回传服务消费任务)
+        └──► AdbService(settings put/get global http_proxy 设置/恢复设备代理
+             + probe_capability 能力探测，M4 前置)
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
@@ -719,4 +833,11 @@ ApiDebugView(实体页) ──► ApiDebugService(Entity, Root 长驻) ──►
   （有界 100 条，头脱敏+Body 截断 100KB 存储）/收藏/环境变量持久化到
   独立 `api_debug.json`（config 同目录；历史含 Body 不进 TOML）；
   与设备无关（不经 AdbService/DeviceService）。见 3.4g。
+- NetworkMonitorService 由 Root 长驻持有（Entity，阶段十一）：**监控会话
+  跨页面存活**（与 TransferCenter/ScrcpyService 同语义，区别于 Logcat
+  的会话随页面激活——代理中断会丢流量）；记录缓存有界 5000、channel
+  有界 512（背压）；设备代理设置/恢复经 AdbService（原值保存、空值归一
+  `:0`、异常退出 Drop 兜底）；设备断开由 Root observe 回调联动
+  on_device_disconnected 停止；NetworkMonitorView 是其唯一订阅者
+  （Changed 事件驱动）。见 3.4h。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

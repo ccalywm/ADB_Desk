@@ -1,0 +1,1321 @@
+// 模块 K：网络监控（第十一阶段 M1+M2）。
+//
+// 形态与 Logcat/设备信息一致（D-014）：实体页面，Root 在 set_module 事件
+// 上下文懒创建（KI-012）。自有设计语言（总指令 2.3）：顶部控制栏 +
+// 能力边界提示条 + 过滤行 + 左列表（虚拟滚动）+ 右详情面板。
+//
+// 数据流：NetworkMonitorService 事件驱动（Changed：记录到达与状态变化统一）；
+// 列表为过滤后快照（渲染时应用过滤，不重查）；详情按选中下标读缓存记录。
+// 十六进制/原始字节不作主要展示（总指令 5.8）；敏感头已在服务层脱敏存储。
+//
+// 渲染纪律（KI-011/013/014/017/019/025）：渲染期只读服务实体；对话框在
+// 同步事件回调打开；v_flex/h_flex + items_stretch；列表 flex_1+min_h_0；
+// 固定宽度列 truncate；1280×800 下左栏 min_w(380px) 保底。
+
+use std::sync::atomic::Ordering;
+
+use gpui::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, list, px,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::AlertDialog;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+
+use crate::domain::api_debug::format_json;
+use crate::domain::net_capture::{
+    header_get, now_unix_secs, CaptureFilter, CaptureKind, CaptureRecord, DecryptStatus,
+};
+use crate::services::network_monitor_service::{MonitorEvent, NetworkMonitorService};
+
+/// 行高（虚拟列表统一行高，与其他页面一致）。
+const ROW_HEIGHT: f32 = 26.0;
+
+/// 详情面板 Tab。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DetailTab {
+    #[default]
+    Request,
+    Response,
+}
+
+/// 页面实体：网络监控。
+pub struct NetworkMonitorView {
+    /// 监控服务（Root 长驻）
+    service: Entity<NetworkMonitorService>,
+    /// 当前全局设备（监控目标）
+    serial: Option<String>,
+    /// 默认导出目录（导出诊断文件/HAR 落地；None 回退下载/文档目录）
+    export_dir: Option<String>,
+
+    /// 过滤输入（URL/Host 子串；渲染时应用到服务缓存）
+    filter_input: Entity<InputState>,
+    /// 协议类型过滤（None = 全部）
+    kind_filter: Option<CaptureKind>,
+    /// 解密状态过滤（None = 全部）
+    decrypt_filter: Option<DecryptStatus>,
+
+    /// 列表虚拟滚动状态
+    list_state: ListState,
+    /// 过滤后的可见记录快照（渲染时重建；详情/选中按此下标）
+    visible: Vec<CaptureRecord>,
+    /// 选中记录下标（visible 内）
+    selected: Option<usize>,
+    /// 详情面板 Tab
+    detail_tab: DetailTab,
+
+    _subs: Vec<Subscription>,
+}
+
+impl NetworkMonitorView {
+    /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
+    /// 不需要 Root 反向引用：设备与导出目录由 Root 经 sync 推入（快照语义）。
+    pub fn new(
+        service: Entity<NetworkMonitorService>,
+        serial: Option<String>,
+        export_dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        tracing::info!("网络监控页创建：目标设备={serial:?}");
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("过滤 URL / Host / Topic / 关键词…")
+        });
+        let mut view = Self {
+            service,
+            serial,
+            export_dir,
+            filter_input: filter_input.clone(),
+            kind_filter: None,
+            decrypt_filter: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
+            visible: Vec::new(),
+            selected: None,
+            detail_tab: DetailTab::default(),
+            _subs: Vec::new(),
+        };
+        // 过滤输入 → 重建可见列表
+        view._subs.push(cx.subscribe_in(
+            &filter_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rebuild_visible(cx);
+                }
+            },
+        ));
+        // 服务事件 → 刷新（记录到达与状态变化统一 Changed）
+        view._subs.push(cx.subscribe(
+            &view.service.clone(),
+            |this, _, _event: &MonitorEvent, cx| {
+                this.rebuild_visible(cx);
+            },
+        ));
+        view
+    }
+
+    /// 同步全局状态（Root observe/select_device/set_export_dir 回调）。
+    pub fn sync(
+        &mut self,
+        serial: Option<String>,
+        export_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.serial = serial;
+        self.export_dir = export_dir;
+        cx.notify();
+    }
+
+    // ---- 列表与过滤 ----
+
+    /// 组装当前过滤条件（关键词框 + 两个下拉；过滤逻辑统一走
+    /// domain::net_capture::CaptureFilter::matches，不重复实现）。
+    fn current_filter(&self, cx: &Context<Self>) -> CaptureFilter {
+        CaptureFilter {
+            keyword: self.filter_input.read(cx).value().trim().to_string(),
+            kind: self.kind_filter,
+            decrypt: self.decrypt_filter,
+            ..Default::default()
+        }
+    }
+
+    /// 重建可见记录快照（过滤在服务缓存上应用；渲染与行闭包共用下标）。
+    fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
+        let filter = self.current_filter(cx);
+        let records: Vec<CaptureRecord> = {
+            let svc = self.service.read(cx);
+            svc.records()
+                .iter()
+                .filter(|r| filter.matches(r))
+                .cloned()
+                .collect()
+        };
+
+        // 选中下标越界时清除
+        if let Some(sel) = self.selected {
+            if sel >= records.len() {
+                self.selected = None;
+            }
+        }
+        self.visible = records;
+        if self.list_state.item_count() != self.visible.len() {
+            self.list_state
+                .reset_with_uniform_height(self.visible.len(), px(ROW_HEIGHT));
+        }
+        cx.notify();
+    }
+
+    // ---- 控制动作 ----
+
+    fn start_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            crate::services::operation_log::notify_warn(window, cx, "没有可用的在线设备");
+            return;
+        };
+        self.service.update(cx, |svc, cx| svc.start(serial, cx));
+    }
+
+    fn stop_monitor(&mut self, cx: &mut Context<Self>) {
+        self.service.update(cx, |svc, cx| svc.stop(cx));
+    }
+
+    /// CA 安装引导对话框（总指令 5.4：设备安装引导；同步回调打开，KI-019）。
+    fn show_ca_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let service = service.clone();
+            alert
+                .title("安装 CA 证书（HTTPS 解密前提）")
+                .width(px(560.))
+                .description(
+                    "Android 7+ 应用默认不信任用户安装的 CA：本工具解密的 HTTPS 仅对 \
+                     targetSdk<24 或显式信任用户 CA 的应用有效；生产应用大多无法解密，\
+                     此时仅记录隧道元数据（目标/SNI/时长）。\n\n\
+                     安装步骤：\n\
+                     1. 点击「导出 CA 证书」保存 adb-desk-ca.crt；\n\
+                     2. 传到设备（可用文件管理页上传到 /sdcard/Download）；\n\
+                     3. 设备「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」选择该文件；\n\
+                     4. 确认系统警告后完成安装。\n\n\
+                     本 CA 仅在本机生成与使用，私钥不会离开这台电脑；\
+                     卸载入口：设置 → 安全 → 加密与凭据 → 信任的凭据 → 用户。",
+                )
+                .show_cancel(true)
+                .ok_text("导出 CA 证书")
+                .on_ok(move |_, window, cx| {
+                    // 导出到默认目录（或下载目录），成功弹通知
+                    let dir = default_start_dir();
+                    let dest = dir.join(format!("adb-desk-ca-{}.crt", now_unix_secs()));
+                    let result = service.read(cx).export_ca_cert(&dest);
+                    match result {
+                        Ok(()) => crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("CA 证书已导出：{}", dest.display()),
+                        ),
+                        Err(err) => crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("导出 CA 证书失败：{err}"),
+                        ),
+                    }
+                    true
+                })
+        });
+    }
+
+    /// 导出诊断 JSON（全部可见记录；提示检查敏感数据，总指令 5.9）。
+    fn export_diagnostic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible.is_empty() {
+            crate::services::operation_log::notify_warn(window, cx, "没有可导出的记录");
+            return;
+        }
+        let refs: Vec<&CaptureRecord> = self.visible.iter().collect();
+        let json = crate::domain::net_capture::export_json_diagnostic(&refs);
+        let har = crate::domain::net_capture::export_capture_har(&refs);
+        // 起始目录：已设默认导出目录优先，否则回退下载/文档
+        let start_dir = self
+            .export_dir
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(default_start_dir);
+        let stamp = crate::domain::capture::compact_stamp(now_unix_secs());
+        let receiver = cx.prompt_for_new_path(&start_dir, Some(&format!("net_capture_{stamp}.json")));
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                _ => return,
+            };
+            // 同目录同名 .har 一并导出
+            let har_path = path.with_extension("har");
+            let write_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::write(&write_path, json.as_bytes())?;
+                    std::fs::write(&har_path, har.as_bytes())
+                })
+                .await;
+            let _ = this.update_in(cx, |_view, window, cx| {
+                match result {
+                    Ok(()) => crate::services::operation_log::notify_success(
+                        window,
+                        cx,
+                        format!(
+                            "诊断文件已导出（请检查敏感数据后再分享）：{}（另含同名 .har）",
+                            path.display()
+                        ),
+                    ),
+                    Err(err) => crate::services::operation_log::notify_error(
+                        window,
+                        cx,
+                        format!("导出诊断文件失败：{err}"),
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_kind_filter(&mut self, kind: Option<CaptureKind>, cx: &mut Context<Self>) {
+        self.kind_filter = kind;
+        self.rebuild_visible(cx);
+    }
+
+    fn set_decrypt_filter(&mut self, decrypt: Option<DecryptStatus>, cx: &mut Context<Self>) {
+        self.decrypt_filter = decrypt;
+        self.rebuild_visible(cx);
+    }
+
+    /// Root 能力探测（按钮触发；结果展示在状态条/详情）。
+    fn probe_capability(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            crate::services::operation_log::notify_warn(window, cx, "没有可用的在线设备");
+            return;
+        };
+        self.service
+            .update(cx, |svc, cx| svc.probe_capability(serial, cx));
+    }
+
+    fn row_click(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.selected = Some(ix);
+        self.detail_tab = DetailTab::default();
+        cx.notify();
+    }
+}
+
+impl Render for NetworkMonitorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+
+        let weak = cx.weak_entity();
+        let no_device = self.serial.is_none();
+
+        // 服务状态快照（渲染期只读其它实体合法）
+        let (running, monitoring_serial, status, status_is_error, total, dropped, decrypted, not_decrypted, ca_ready, stats, capability) = {
+            let svc = self.service.read(cx);
+            let stats = svc.stats();
+            (
+                svc.is_running(),
+                svc.monitoring_serial().map(|s| s.to_string()),
+                svc.status_message().cloned(),
+                svc.status_is_error(),
+                svc.total_count(),
+                svc.dropped_count(),
+                svc.https_decrypted(),
+                svc.tls_not_decrypted(),
+                svc.ca_ready(),
+                stats,
+                svc.capability().cloned(),
+            )
+        };
+        let active_conns = stats
+            .as_ref()
+            .map(|s| s.active_conns.load(Ordering::Relaxed))
+            .unwrap_or(0);
+
+        // ---------- 顶部控制栏 ----------
+        let weak_start = weak.clone();
+        let weak_stop = weak.clone();
+        let weak_ca = weak.clone();
+        let weak_export = weak.clone();
+        let weak_clear = weak.clone();
+        let weak_probe = weak.clone();
+
+        let toolbar = h_flex()
+            .w_full()
+            .h(px(38.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                Button::new("netmon-start")
+                    .primary()
+                    .small()
+                    .icon(IconName::Play)
+                    .label("开始监控")
+                    .disabled(running || no_device)
+                    .tooltip("启动桌面代理并把当前设备的全局 HTTP 代理指向它（停止时自动恢复）")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_start.update(cx, |view, cx| view.start_monitor(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("netmon-stop")
+                    .small()
+                    .danger()
+                    .icon(IconName::Square)
+                    .label("停止")
+                    .disabled(!running)
+                    .tooltip("停止代理并恢复设备原代理设置")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_stop.update(cx, |view, cx| view.stop_monitor(cx));
+                    }),
+            )
+            .child(div().w(px(8.)))
+            .child(
+                Button::new("netmon-ca")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ShieldCheck)
+                    .label("CA 证书")
+                    .tooltip("HTTPS 解密前提：导出 CA 并按引导安装到设备")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_ca.update(cx, |view, cx| view.show_ca_guide(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("netmon-export")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Download)
+                    .label("导出诊断")
+                    .disabled(self.visible.is_empty())
+                    .tooltip("导出当前列表为 JSON 诊断文件 + HAR（Header 已脱敏；导出后请检查敏感数据）")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_export.update(cx, |view, cx| {
+                            view.export_diagnostic(window, cx)
+                        });
+                    }),
+            )
+            .child(
+                Button::new("netmon-clear")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .label("清空")
+                    .disabled(total == 0)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_clear.update(cx, |view, cx| {
+                            view.service.update(cx, |svc, cx| svc.clear_records(cx));
+                            view.selected = None;
+                            view.rebuild_visible(cx);
+                        });
+                    }),
+            )
+            .child(div().flex_1())
+            // Root 能力探测（M4 前置：展示设备是否具备 tcpdump/iptables）
+            .child(
+                Button::new("netmon-probe")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Search)
+                    .label("探测 Root 能力")
+                    .disabled(no_device)
+                    .tooltip("检测设备 su/tcpdump/iptables（Root 增强模式前置探测，M4）")
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_probe.update(cx, |view, cx| {
+                            view.probe_capability(window, cx)
+                        });
+                    }),
+            )
+            .child(
+                Label::new(if running {
+                    match &monitoring_serial {
+                        Some(s) => format!("监控中：{s}"),
+                        None => "监控中".to_string(),
+                    }
+                } else {
+                    "未监控".to_string()
+                })
+                .text_xs()
+                .text_color(if running { success } else { muted_fg }),
+            );
+
+        // ---------- 能力边界提示条（总指令 5.3：代理开启 ≠ 全部流量已捕获）----------
+        let boundary_bar = h_flex()
+            .w_full()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .bg(gpui::hsla(0.12, 0.6, 0.5, 0.12))
+            .child(Icon::new(IconName::Info).small().text_color(warning).flex_none())
+            .child(
+                Label::new(
+                    "能力边界：仅捕获遵循系统代理的 HTTP 栈流量；原生 socket/直连 TCP 不经代理；\
+                     Android 7+ 应用默认不信任用户 CA（HTTPS 多数只能拿隧道元数据）；\
+                     Certificate Pinning 与 HTTP/3/QUIC 无法捕获",
+                )
+                .text_xs()
+                .text_color(muted_fg)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+            );
+
+        // ---------- 过滤行 ----------
+        let weak_kind = weak.clone();
+        let weak_decrypt = weak.clone();
+        let kind_filter = self.kind_filter;
+        let decrypt_filter = self.decrypt_filter;
+        let filter_row = h_flex()
+            .w_full()
+            .h(px(32.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div()
+                    .w(px(280.))
+                    .flex_none()
+                    .child(Input::new(&self.filter_input).small().cleanable(true)),
+            )
+            // 协议类型
+            .child(
+                Button::new("netmon-kind")
+                    .ghost()
+                    .small()
+                    .label(match kind_filter {
+                        None => "全部协议".to_string(),
+                        Some(CaptureKind::Http) => "HTTP".to_string(),
+                        Some(CaptureKind::Tls) => "TLS 隧道".to_string(),
+                        Some(CaptureKind::Mqtt) => "MQTT".to_string(),
+                    })
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu: gpui_kit::component::menu::PopupMenu, _, _| {
+                        let options = [
+                            (None, "全部协议"),
+                            (Some(CaptureKind::Http), "HTTP"),
+                            (Some(CaptureKind::Tls), "TLS 隧道"),
+                            (Some(CaptureKind::Mqtt), "MQTT"),
+                        ];
+                        let mut menu = menu.min_w(px(130.));
+                        for (value, label) in options {
+                            let weak = weak_kind.clone();
+                            let is_current = kind_filter == value;
+                            menu = menu.item(
+                                gpui_kit::component::menu::PopupMenuItem::new(format!(
+                                    "{}{label}",
+                                    if is_current { "✓ " } else { "" }
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak
+                                        .update(cx, |view, cx| view.set_kind_filter(value, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            // 解密状态
+            .child(
+                Button::new("netmon-decrypt")
+                    .ghost()
+                    .small()
+                    .label(match decrypt_filter {
+                        None => "全部状态".to_string(),
+                        Some(d) => d.label().to_string(),
+                    })
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu: gpui_kit::component::menu::PopupMenu, _, _| {
+                        let options = [
+                            (None, "全部状态"),
+                            (Some(DecryptStatus::Decrypted), "已解密"),
+                            (Some(DecryptStatus::CapturedNotDecrypted), "未解密"),
+                            (Some(DecryptStatus::CertUntrusted), "证书不受信任"),
+                            (Some(DecryptStatus::PinningFailed), "Pinning 失败"),
+                            (Some(DecryptStatus::NotViaProxy), "未经过代理"),
+                            (Some(DecryptStatus::HandshakeFailed), "握手失败"),
+                        ];
+                        let mut menu = menu.min_w(px(150.));
+                        for (value, label) in options {
+                            let weak = weak_decrypt.clone();
+                            let is_current = decrypt_filter == value;
+                            menu = menu.item(
+                                gpui_kit::component::menu::PopupMenuItem::new(format!(
+                                    "{}{label}",
+                                    if is_current { "✓ " } else { "" }
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak
+                                        .update(cx, |view, cx| view.set_decrypt_filter(value, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(div().flex_1())
+            // 统计（有界缓存计数，约束 3.4-7 的可视化）
+            .child(
+                Label::new(format!(
+                    "共 {total} ｜ 缓存 {} ｜ 溢出丢弃 {dropped} ｜ 活跃连接 {active_conns} ｜ 已解密 {decrypted} ｜ 未解密隧道 {not_decrypted}",
+                    self.visible.len()
+                ))
+                .text_xs()
+                .text_color(muted_fg),
+            );
+
+        // ---------- 列表（虚拟滚动） ----------
+        let weak_row = weak.clone();
+        let rows = self.visible.clone();
+        let selected_ix = self.selected;
+        let row_list = list(self.list_state.clone(), move |ix, _window, cx| {
+            let Some(record) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            let muted = cx.theme().muted_foreground;
+            let is_selected = selected_ix == Some(ix);
+            let weak_click = weak_row.clone();
+
+            let (icon, icon_color, col1, col2, col3, col4) = record_row_cells(record, cx);
+
+            h_flex()
+                .id(SharedString::from(format!("netmon-row-{ix}")))
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .px_2()
+                .gap_2()
+                .items_center()
+                .cursor_pointer()
+                .when(is_selected, |this| this.bg(cx.theme().list_active))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_click.update(cx, |view, cx| view.row_click(ix, cx));
+                })
+                .child(Icon::new(icon).small().text_color(icon_color).flex_none())
+                .child(
+                    Label::new(col1)
+                        .text_xs()
+                        .w(px(210.))
+                        .flex_none()
+                        .truncate(),
+                )
+                .child(
+                    Label::new(col2)
+                        .text_xs()
+                        .text_color(muted)
+                        .flex_1()
+                        .min_w(px(80.))
+                        .truncate(),
+                )
+                .child(
+                    Label::new(col3)
+                        .text_xs()
+                        .text_color(muted)
+                        .w(px(70.))
+                        .flex_none()
+                        .truncate(),
+                )
+                .child(
+                    Label::new(col4)
+                        .text_xs()
+                        .text_color(muted)
+                        .w(px(64.))
+                        .flex_none()
+                        .truncate(),
+                )
+                .into_any_element()
+        });
+
+        let list_pane = v_flex()
+            .flex_1()
+            // KI-025：flex_1 栏保底防塌缩
+            .min_w(px(380.))
+            .min_h_0()
+            .h_full()
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(theme_bg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .child(row_list.size_full())
+                    .when(self.visible.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(Icon::new(IconName::Network).large().text_color(muted_fg))
+                                .child(
+                                    Label::new(if running {
+                                        "监控中，等待流量…（应用触发网络请求后自动出现）"
+                                    } else {
+                                        "点击「开始监控」捕获设备 HTTP/HTTPS 流量"
+                                    })
+                                    .text_xs()
+                                    .text_color(muted_fg),
+                                ),
+                        )
+                    }),
+            );
+
+        // ---------- 详情面板 ----------
+        let detail_pane = self.render_detail(cx);
+
+        // ---------- Root 能力探测结果条 ----------
+        let capability_bar = capability.map(|cap| {
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .border_t_1()
+                .border_color(border)
+                .child(
+                    Label::new(format!(
+                        "Root 能力（{}）：su {} ｜ tcpdump {} ｜ iptables {} ｜ ip6tables {} ｜ nft {} ｜ 接口 {}",
+                        cap.serial,
+                        yn(cap.su_available),
+                        yn(cap.tcpdump),
+                        yn(cap.iptables),
+                        yn(cap.ip6tables),
+                        yn(cap.nft),
+                        if cap.interfaces.is_empty() {
+                            "—".to_string()
+                        } else {
+                            cap.interfaces.join(",")
+                        }
+                    ))
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(
+                    Label::new("（Root 被动抓包为 M4 范围，本阶段仅探测；不改防火墙，D-033）")
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .flex_none(),
+                )
+        });
+
+        // ---------- 主体 ----------
+        v_flex()
+            .size_full()
+            .bg(theme_bg)
+            .child(toolbar)
+            .child(boundary_bar)
+            .child(filter_row)
+            .when_some(status, |this, msg| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Icon::new(if status_is_error {
+                                IconName::CircleAlert
+                            } else {
+                                IconName::Info
+                            })
+                            .small()
+                            .text_color(if status_is_error { danger } else { muted_fg }),
+                        )
+                        .child(
+                            Label::new(msg.to_string())
+                                .text_xs()
+                                .text_color(if status_is_error { danger } else { muted_fg })
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .items_stretch()
+                    .child(list_pane)
+                    .child(detail_pane),
+            )
+            .when_some(capability_bar, |this, bar| this.child(bar))
+            .when(!ca_ready && running, |this| {
+                // CA 未就绪却在运行（理论上不会出现：start 会先 ensure_ca）
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .child(
+                            Label::new("警告：本地 CA 未就绪，HTTPS 无法解密")
+                                .text_xs()
+                                .text_color(danger),
+                        ),
+                )
+            })
+    }
+}
+
+/// 记录行单元格内容（图标/着色/四列文本）。
+fn record_row_cells(
+    record: &CaptureRecord,
+    cx: &gpui::App,
+) -> (IconName, gpui::Hsla, String, String, String, String) {
+    let muted = cx.theme().muted_foreground;
+    match record {
+        CaptureRecord::Http(h) => {
+            let status_color = match h.status {
+                Some(code) => match code {
+                    200..=299 => cx.theme().success,
+                    300..=399 => gpui::hsla(0.58, 0.65, 0.55, 1.0),
+                    400..=499 => cx.theme().warning,
+                    _ => cx.theme().danger,
+                },
+                None => cx.theme().danger,
+            };
+            let time = crate::domain::file::format_unix_time(h.timestamp_unix);
+            let col1 = format!(
+                "{} {}",
+                h.method,
+                h.status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            );
+            let col3 = format!("{} ms", h.duration_ms);
+            let col4 = if h.is_https {
+                h.decrypt.label().to_string()
+            } else {
+                crate::domain::file::human_size(h.response_size)
+            };
+            let _ = (status_color, muted, time);
+            (
+                if h.is_https {
+                    IconName::Lock
+                } else {
+                    IconName::Globe
+                },
+                status_color,
+                col1,
+                h.url.clone(),
+                col3,
+                col4,
+            )
+        }
+        CaptureRecord::Tls(t) => {
+            let col1 = format!("TLS {}", t.decrypt.label());
+            let col2 = t
+                .sni
+                .clone()
+                .unwrap_or_else(|| t.target.clone());
+            let col3 = format!("{} ms", t.duration_ms);
+            let col4 = t.mode.label().to_string();
+            (IconName::GlobeLock, cx.theme().warning, col1, col2, col3, col4)
+        }
+        CaptureRecord::Mqtt(m) => {
+            let col1 = format!(
+                "{} {}",
+                m.packet_type.label(),
+                if m.outgoing { "→" } else { "←" }
+            );
+            let col2 = m.topic.clone().unwrap_or_else(|| m.broker.clone());
+            let col3 = if let Some(q) = m.qos {
+                format!("QoS{q}")
+            } else {
+                "—".to_string()
+            };
+            let col4 = m.mode.label().to_string();
+            (IconName::Radio, gpui::hsla(0.75, 0.6, 0.6, 1.0), col1, col2, col3, col4)
+        }
+    }
+}
+
+/// 是/否中文短标签。
+fn yn(v: bool) -> &'static str {
+    if v {
+        "✓"
+    } else {
+        "✗"
+    }
+}
+
+impl NetworkMonitorView {
+    /// 详情面板（右栏固定 420px，KI-025：不与左栏争弹性空间）。
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let theme_bg = cx.theme().background;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let weak = cx.weak_entity();
+
+        let selected_record = self.selected.and_then(|ix| self.visible.get(ix).cloned());
+
+        let body: gpui::AnyElement = match &selected_record {
+            Some(CaptureRecord::Http(h)) => {
+                let weak_tab1 = weak.clone();
+                let weak_tab2 = weak.clone();
+                let detail_tab = self.detail_tab;
+
+                // 概要区（方法/URL/状态/耗时/大小/模式/解密状态）
+                let summary = v_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(format!(
+                                    "{} {}",
+                                    h.method,
+                                    h.status
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "失败".to_string())
+                                ))
+                                .text_sm()
+                                .font_semibold(),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "{} ms ｜ 请求 {} ｜ 响应 {}",
+                                    h.duration_ms,
+                                    crate::domain::file::human_size(h.request_size),
+                                    crate::domain::file::human_size(h.response_size)
+                                ))
+                                .text_xs()
+                                .text_color(muted_fg),
+                            ),
+                    )
+                    .child(
+                        Label::new(h.url.clone())
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w_full()
+                            .truncate(),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(format!(
+                                    "采集：{} ｜ 解密：{}",
+                                    h.mode.label(),
+                                    h.decrypt.label()
+                                ))
+                                .text_xs()
+                                .text_color(muted_fg),
+                            )
+                            .when_some(h.client_addr.clone(), |this, addr| {
+                                this.child(
+                                    Label::new(format!("客户端 {addr}"))
+                                        .text_xs()
+                                        .text_color(muted_fg),
+                                )
+                            }),
+                    );
+
+                // Tab 切换（请求/响应）
+                let tabs = h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Button::new("netmon-detail-req")
+                            .ghost()
+                            .xsmall()
+                            .label("请求")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_tab1.update(cx, |view, cx| {
+                                    view.detail_tab = DetailTab::Request;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("netmon-detail-resp")
+                            .ghost()
+                            .xsmall()
+                            .label("响应")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_tab2.update(cx, |view, cx| {
+                                    view.detail_tab = DetailTab::Response;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+
+                // 内容（Headers + Body；JSON 自动美化）
+                let (headers, body_text) = match detail_tab {
+                    DetailTab::Request => (&h.request_headers, &h.request_body),
+                    DetailTab::Response => (&h.response_headers, &h.response_body),
+                };
+                let headers_text = headers
+                    .iter()
+                    .map(|(n, v)| {
+                        if crate::domain::net_capture::is_sensitive(n) {
+                            format!("{n}: {v}（已脱敏）")
+                        } else {
+                            format!("{n}: {v}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // JSON 体自动美化（保序格式化；失败回退原文）
+                let body_display = body_text
+                    .as_ref()
+                    .map(|text| {
+                        let ct = header_get(headers, "content-type").unwrap_or("");
+                        if ct.contains("json") || looks_like_json(text) {
+                            format_json(text).unwrap_or_else(|| text.clone())
+                        } else {
+                            text.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "（无 Body）".to_string());
+
+                let weak_copy = weak.clone();
+                let copy_text = format!("{headers_text}\n\n{body_display}");
+                let content = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .child(
+                        div()
+                            .size_full()
+                            .p_2()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        Label::new("Headers")
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono_font.clone())
+                                            .child(headers_text),
+                                    )
+                                    .child(
+                                        Label::new("Body")
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .font_semibold(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono_font.clone())
+                                            .child(body_display),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div().absolute().top_1().right_2().child(
+                            Button::new("netmon-detail-copy")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .tooltip("复制当前 Tab 全部内容")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    let _ = weak_copy.update(cx, |_view, _cx| {});
+                                }),
+                        ),
+                    );
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(summary)
+                    .child(tabs)
+                    .child(content)
+                    .into_any_element()
+            }
+            Some(CaptureRecord::Tls(t)) => {
+                // TLS 元数据（未解密：只展示合法可获取信息，总指令 5.4）
+                let rows: Vec<(String, String)> = vec![
+                    ("目标".to_string(), t.target.clone()),
+                    ("SNI".to_string(), t.sni.clone().unwrap_or_else(|| "—".into())),
+                    (
+                        "状态".to_string(),
+                        t.decrypt.label().to_string(),
+                    ),
+                    (
+                        "时长".to_string(),
+                        format!("{} ms", t.duration_ms),
+                    ),
+                    (
+                        "TLS 版本".to_string(),
+                        t.tls_version.clone().unwrap_or_else(|| "—".into()),
+                    ),
+                    (
+                        "证书主体".to_string(),
+                        t.cert_subject.clone().unwrap_or_else(|| "—".into()),
+                    ),
+                    ("采集模式".to_string(), t.mode.label().to_string()),
+                    (
+                        "说明".to_string(),
+                        t.note.clone().unwrap_or_else(|| "—".into()),
+                    ),
+                ];
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(
+                        Label::new("TLS 隧道元数据（未解密）")
+                            .text_sm()
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(
+                            "客户端不信任代理 CA / Pinning / 非 HTTP 隧道时仅能获取以下信息；\
+                             加密内容不会伪装成明文展示。",
+                        )
+                        .text_xs()
+                        .text_color(muted_fg),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(v_flex().w_full().gap_1().children(rows.into_iter().map(
+                                |(k, v)| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_start()
+                                        .child(
+                                            Label::new(k)
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .w(px(80.))
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            Label::new(v)
+                                                .text_xs()
+                                                .flex_1()
+                                                .min_w_0(),
+                                        )
+                                        .into_any_element()
+                                },
+                            ))),
+                    )
+                    .into_any_element()
+            }
+            Some(CaptureRecord::Mqtt(m)) => {
+                let rows: Vec<(String, String)> = vec![
+                    ("Broker".to_string(), m.broker.clone()),
+                    (
+                        "Client ID".to_string(),
+                        m.client_id.clone().unwrap_or_else(|| "—".into()),
+                    ),
+                    (
+                        "方向".to_string(),
+                        if m.outgoing { "发送 →" } else { "接收 ←" }.to_string(),
+                    ),
+                    ("报文类型".to_string(), m.packet_type.label()),
+                    (
+                        "Topic".to_string(),
+                        m.topic.clone().unwrap_or_else(|| "—".into()),
+                    ),
+                    (
+                        "QoS".to_string(),
+                        m.qos.map(|q| q.to_string()).unwrap_or_else(|| "—".into()),
+                    ),
+                    (
+                        "Retain/DUP".to_string(),
+                        format!("{}/{}", yn(m.retain), yn(m.dup)),
+                    ),
+                    ("采集".to_string(), format!("{} ｜ {}", m.mode.label(), m.status_note)),
+                ];
+                let payload = m.payload.clone().unwrap_or_else(|| "（无 Payload）".into());
+                let payload_display = if m.payload_is_text {
+                    format_json(&payload).unwrap_or(payload)
+                } else {
+                    payload
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(
+                        Label::new("MQTT 消息")
+                            .text_sm()
+                            .font_semibold(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(v_flex().w_full().gap_1().children(rows.into_iter().map(
+                                |(k, v)| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_start()
+                                        .child(
+                                            Label::new(k)
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .w(px(80.))
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            Label::new(v)
+                                                .text_xs()
+                                                .flex_1()
+                                                .min_w_0(),
+                                        )
+                                        .into_any_element()
+                                },
+                            ))),
+                    )
+                    .child(
+                        Label::new("Payload")
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .font_semibold(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(60.))
+                            .w_full()
+                            .p_2()
+                            .rounded_md()
+                            .bg(cx.theme().muted)
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .child(payload_display),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            None => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(Icon::new(IconName::FileText).large().text_color(muted_fg))
+                .child(
+                    Label::new("点击左侧记录查看详情")
+                        .text_xs()
+                        .text_color(muted_fg),
+                )
+                .into_any_element(),
+        };
+
+        v_flex()
+            .w(px(420.))
+            .flex_none()
+            .h_full()
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(theme_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::FileText).small().text_color(muted_fg))
+                    .child(
+                        Label::new("详情")
+                            .text_xs()
+                            .text_color(muted_fg),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// 粗判 JSON（美化尝试前置过滤，避免对大文本白跑解析）。
+fn looks_like_json(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('{') || t.starts_with('[')
+}
+
+/// 导出/CA 对话框回退目录（下载 → 文档 → 当前目录）。
+pub fn default_start_dir() -> std::path::PathBuf {
+    directories::UserDirs::new()
+        .and_then(|dirs| {
+            dirs.download_dir()
+                .or_else(|| dirs.document_dir())
+                .map(|p| p.to_path_buf())
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}

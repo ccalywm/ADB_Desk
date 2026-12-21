@@ -38,3 +38,16 @@ percent-encoding = "2"
 # URL 解析（第十阶段；url 2.5.9 已在依赖树中由 gpui-pre 传递引入，
 # 显式声明零新增编译量，同 D-017 先例。domain 层不依赖 gpui 故单独声明）
 url = "2"
+# 网络监控（第十一阶段，D-032 用户批准）：rcgen 本地 CA/叶子证书生成
+# （ring feature 与 D-031 同后端，实测不引入 aws-lc-rs；pem feature 供
+# CA/密钥的 PEM 导出与设备端安装；default-features=false 去掉 x509-parser
+# 等非必需项）；httparse 零依赖 HTTP 解析（代理热路径）。
+# 代理监听用 async-net（smol 传递引入，已在树）。
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+httparse = "1"
+# 上游 TLS 根证书（第十一阶段 MITM 转发时验证真实服务器证书；webpki-roots
+# 已在依赖树中由 ureq 传递引入，显式声明零新增编译量，同 D-017 先例）
+webpki-roots = "1"
+# 有界跨线程 channel（代理 std 线程 → gpui task 回传记录，满则阻塞=背压）；
+# async-channel 已在依赖树中由 async-process/smol 传递引入，显式声明同 D-017
+async-channel = "2"
