@@ -11,6 +11,7 @@ use crate::services::device_service::DeviceService;
 use crate::ui::root::{AdbInfo, Root};
 
 pub mod apps;
+pub mod api_debug;
 pub mod capture;
 pub mod device_info;
 pub mod devices;
@@ -69,6 +70,8 @@ pub enum ModulePage {
     Capture,
     /// 模块 I：scrcpy 投屏（第八阶段实现）
     Scrcpy,
+    /// 模块 J：API 调试（第十阶段实现）
+    ApiDebug,
     /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
 }
@@ -85,6 +88,7 @@ impl ModulePage {
             Self::Terminal => "ADB 终端",
             Self::Capture => "截图与录屏",
             Self::Scrcpy => "scrcpy 投屏",
+            Self::ApiDebug => "API 调试",
             Self::Settings => "设置",
         }
     }
@@ -100,6 +104,7 @@ impl ModulePage {
             Self::Terminal => IconName::Terminal,
             Self::Capture => IconName::Camera,
             Self::Scrcpy => IconName::Cast,
+            Self::ApiDebug => IconName::Braces,
             Self::Settings => IconName::Settings,
         }
     }
@@ -125,13 +130,15 @@ impl ModulePage {
             Self::Capture => hsla(0.9, 0.6, 0.6, 1.0),
             // 靛：投屏
             Self::Scrcpy => hsla(0.65, 0.65, 0.58, 1.0),
+            // 青绿：API 调试（与设备信息青色系错开）
+            Self::ApiDebug => hsla(0.45, 0.65, 0.45, 1.0),
             // 灰：设置
             Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
         }
     }
 
     /// 左侧导航展示的模块（不含设置页）。
-    pub fn nav_items() -> [ModulePage; 8] {
+    pub fn nav_items() -> [ModulePage; 9] {
         [
             Self::Devices,
             Self::FileManager,
@@ -141,6 +148,7 @@ impl ModulePage {
             Self::Terminal,
             Self::Capture,
             Self::Scrcpy,
+            Self::ApiDebug,
         ]
     }
 }
@@ -193,6 +201,12 @@ pub fn render(
             "scrcpy 投屏",
             "第八阶段",
             &["scrcpy 投屏页加载中……"],
+        ),
+        // ApiDebug 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::ApiDebug => placeholder::placeholder(
+            "API 调试",
+            "第十阶段",
+            &["API 调试页加载中……"],
         ),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }

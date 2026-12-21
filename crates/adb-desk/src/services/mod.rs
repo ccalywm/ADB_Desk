@@ -11,3 +11,4 @@ pub mod operation_log;
 pub mod screen_capture_service;
 pub mod scrcpy_locator;
 pub mod scrcpy_service;
+pub mod api_debug_service;

@@ -58,7 +58,8 @@ ADB_Desk/
             │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
             │   ├── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
             │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
-            │   └── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
+            │   ├── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
+            │   └── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
@@ -78,10 +79,11 @@ ADB_Desk/
             │   ├── screen_capture_service.rs # ScreenCaptureService：截图（exec-out screencap 二进制通道）+ 录屏状态机（Recording/Stopping/Cancelling/Pulling，SIGINT 收尾 D-027，pidof 预检，临时文件清理，EventEmitter，第七阶段）
             │   ├── scrcpy_locator.rs # ScrcpyLocator：scrcpy 候选路径收集（用户配置>PATH>常见位置，第八阶段）
             │   ├── scrcpy_service.rs # ScrcpyService：投屏会话管理（HashMap<serial,会话> 多设备并发，ADB 环境变量注入 D-029，WM_CLOSE 优雅停止 D-030，断开联动清理幂等，EventEmitter，第八阶段）
+            │   ├── api_debug_service.rs # ApiDebugService：API 调试（后台执行器阻塞 ureq D-031，软取消代际号，Cookie 罐，历史 100 条脱敏存储，收藏/环境变量，持久化 api_debug.json，EventEmitter，第十阶段）
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView/ApiDebugView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，8 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
@@ -99,6 +101,7 @@ ADB_Desk/
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
                     ├── capture.rs       # 模块G（第七阶段：CaptureView 实体页面，截图预览/保存 + 录屏控制 + 已保存历史列表）
                     ├── scrcpy.rs        # 模块I（第八阶段：ScrcpyView 实体页面，scrcpy 状态/参数（分辨率/码率/帧率/只读/同时录屏）/会话列表多设备并发/停止）
+                    ├── api_debug.rs     # 模块J（第十阶段：ApiDebugView 实体页面，方法/URL/Params/Headers/Body/认证/设置 5 Tab + 响应三视图 + 历史/收藏/环境右栏 + Cookie 面板）
                     └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ 导出目录 + 后台任务演示）
 ```
 
@@ -119,6 +122,8 @@ ADB_Desk/
     + `capture_view: Option<Entity<CaptureView>>`（懒创建；离开页面录屏不中断，回来状态如实恢复）
   - `scrcpy_service: Entity<ScrcpyService>`（阶段八，长驻：投屏会话跨页面存活，scrcpy 窗口独立于应用窗口）
     + `scrcpy_view: Option<Entity<ScrcpyView>>`（懒创建）+ `scrcpy_info: ScrcpyInfo`（检测快照：路径/版本/候选）
+  - `api_debug_service: Entity<ApiDebugService>`（阶段十，长驻：历史/收藏/环境/Cookie 跨页面保留）
+    + `api_debug_view: Option<Entity<ApiDebugView>>`（懒创建）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
   - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步各页面设备序列号 + scrcpy 断开联动清理；持有防释放）
 - 两种页面形态：
@@ -493,6 +498,45 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
 - 许可合规：仅调用官方可执行程序（Apache-2.0，© Genymobile），设置页
   scrcpy 区块含声明；不修改、不重新分发其代码，不重写协议。
 
+### 3.4g API 调试数据流（api_debug_service.rs + api_debug.rs，第十阶段已实现）
+
+```
+编辑态（页面 InputState/TextareaState → subscribe_in Change → collect_draft
+  → 服务 draft；跨页面保留）：
+  方法下拉（七种）/ URL / Params / Headers（KvItem enabled 开关）/
+  Body 五形态（None/Json/Raw/FormUrlencoded/Multipart，multipart 手写
+  RFC 7578 boundary）/ 认证四形态（None/Basic(base64 自实现)/Bearer/
+  ApiKey(header|query)）/ 设置（超时 1~300s、重定向 0~50）
+
+发送（send）：
+  变量替换 {{name}}（当前激活环境，未定义原样保留）→ JSON Body 语法校验
+  （快速失败）→ ApiKey query 并入 params → build_url（百分号编码，已有
+  query 续接）→ 头组装（Cookie 罐回送 + 认证头防同名覆盖 + Body
+  Content-Type 自动补、用户显式优先）→ 代际号 +1 → sending=true
+    → cx.spawn：background_executor().spawn(阻塞 ureq 调用)（D-031：
+      不引入 tokio，与 Logcat 导出同构；UI 主线程零阻塞）
+    → ureq Agent（timeout_global/max_redirects/http_status_as_error(false)
+      ——4xx/5xx 按响应展示，Postman 同语义；rustls+ring，启动时
+      CryptoProvider::install_default 一次性安装）
+  完成 → 代际号核对（取消/新请求后旧结果丢弃）→ Set-Cookie 入罐 →
+  内容分类（Content-Type 优先+嗅探）→ JSON 保序美化（自实现递归下降，
+  serde_json BTreeMap 会重排键不可用）→ 历史入列（有界 100，头脱敏+
+  Body 截断 100KB）→ api_debug.json 落盘 → ResponseReady/Changed 事件
+
+取消（软取消，D-031 取舍）：代际号 +1 → sending=false → UI 立即恢复；
+  飞行中的阻塞调用受 timeout_global 约束自然结束，结果按代际号丢弃不入库。
+
+持久化：独立 JSON 文件 %APPDATA%\adb-desk\config\api_debug.json
+  （history/favorites/envs/active_env/settings/cookie_jar；历史含 Body，
+  不进 config.toml）；启动时解析失败重置并中文警告。
+隐私（10.5）：历史/收藏/HAR 导出一律存脱敏头（9 项白名单：Authorization/
+  Cookie/Set-Cookie/X-Api-Key 等，mask 首尾各 3 字符）；「显示敏感」
+  开关仅内存态不持久化；导出前 UI 提示。
+```
+
+- 与设备无关：不经 AdbService/DeviceService（纯本地网络功能）；
+  第十一阶段网络监控可复用 domain::api_debug 的模型/格式化/脱敏能力。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -515,6 +559,8 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   第八阶段新增）、`[scrcpy]`（ScrcpyConfig 子表：max_size/bit_rate_mbps/
   max_fps/no_control/record 投屏参数，第八阶段新增，均 serde default 兼容）、
   `devices`（序列号 → {alias, favorite}）。
+  另有独立持久化文件 `api_debug.json`（第十阶段：API 调试历史/收藏/环境/
+  设置/Cookie 罐——历史含请求响应 Body，不进 TOML；见 3.4g）。
   后续阶段追加过滤规则持久化等（新增字段必须 `#[serde(default)]`）。
 - 写盘时机：低频状态变更即保存（主题/侧栏/面板/adb_path/别名/收藏/
   终端历史收藏/信息页刷新设置）；窗口位置在
@@ -602,7 +648,15 @@ pub struct LogFilter { min_level, pid, process, pid_set, tag, keyword, regex, re
 失败中文解释）、`build_args`（scrcpy argv 组装，数值参数强类型无注入面）、
 `window_title`（--window-title 与优雅停止窗口查找共用单一来源）、
 `params_summary`（会话列表参数摘要）、`parse_scrcpy_version`
-（"scrcpy 5.1 <url>" 首行解析）。
+（"scrcpy 5.1 <url>" 首行解析）、`build_url`（Query 追加+百分号编码，
+第十阶段）、`auth_headers`/`base64_encode`（Basic 认证自实现，RFC 4648
+测试向量验证）、`encode_body`（JSON/Raw/urlencoded/multipart 四形态，
+multipart 手写 RFC 7578）、`format_json`（**保序** JSON 美化——serde_json
+默认 BTreeMap 会重排键，调试场景不可接受，自实现递归下降拷贝原文 token）、
+`classify_content`（Content-Type 优先+内容嗅探）、`mask_headers`/
+`is_sensitive_header`（9 项白名单脱敏）、`substitute_vars`（{{name}}
+替换，未定义原样保留）、`parse_set_cookie`/`CookieJar`（域后缀+路径前缀
+匹配、host-only 语义、过期剔除）、`export_har`（HAR 1.2，脱敏头）。
 
 ## 5. 服务依赖关系
 
@@ -620,6 +674,9 @@ CaptureView(实体页) ──► ScreenCaptureService(Entity, Root 长驻) ─�
 ScrcpyView(实体页) ──► ScrcpyService(Entity, Root 长驻) ──► infra::process
                      （spawn_streaming_env 拉起官方 scrcpy.exe，不经 AdbService；
                       ADB 环境变量指向项目选定 adb，D-029）
+ApiDebugView(实体页) ──► ApiDebugService(Entity, Root 长驻) ──► ureq(后台执行器
+                     阻塞调用，rustls+ring，D-031；不经 AdbService——纯本地网络
+                     功能，与设备无关)
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
@@ -656,4 +713,10 @@ ScrcpyView(实体页) ──► ScrcpyService(Entity, Root 长驻) ──► inf
   （D-029）、停止走 WM_CLOSE 优雅退出（D-030，录屏 moov 完整性关键）；
   设备断开由 Root 在 DeviceService observe 回调中调 on_device_disconnected
   兜底清理（幂等标记）。见 3.4f。
+- ApiDebugService 由 Root 长驻持有（Entity，阶段十）：编辑态 draft 也在
+  服务里（跨页面保留）；发送为后台执行器上的阻塞 ureq 调用（D-031，
+  UI 主线程零阻塞）；软取消（代际号丢弃飞行结果）；Cookie 罐/历史
+  （有界 100 条，头脱敏+Body 截断 100KB 存储）/收藏/环境变量持久化到
+  独立 `api_debug.json`（config 同目录；历史含 Body 不进 TOML）；
+  与设备无关（不经 AdbService/DeviceService）。见 3.4g。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

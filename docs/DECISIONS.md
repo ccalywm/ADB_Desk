@@ -609,3 +609,49 @@
 - **影响：** process.rs 新增 request_graceful_exit（平台分支）；
   ScrcpySession 增加 stop_requested/disconnect_handled 标记；
   会话移除统一在 Exit 分支（与 TransferCenter 终态语义一致）。
+
+## D-031 API 调试模块 HTTP 客户端选型：ureq（阻塞式）+ rustls/ring，不引入 tokio
+
+- **日期：** 2026-12-21（第十阶段：API 调试模块）
+- **问题：** 第十阶段需要真实 HTTP/HTTPS 客户端。核查现状（全部实测）：
+  ① gpui 原生 `gpui::http_client` 只有 trait 与 Null/Fake 实现，原生侧
+  `send` 直接 `bail!("No HttpClient available")`——**无真实网络能力**；
+  ② Cargo.lock 里虽有完整的 `gpui-pre-reqwest` 0.12.15（含 tokio/hyper/
+  rustls），但它只在 gpui-kit-assets 的 `#[cfg(target_family = "wasm")]`
+  分支使用，**原生二进制未编译**（构建产物 0 命中）；
+  ③ 原生树里的 smol 生态（smol/async-io/blocking）无 HTTP/TLS 能力。
+  结论：本模块无法零新增依赖（HTTPS 必须有 TLS 栈）。
+- **备选方案：**
+  1. **ureq（阻塞式）+ rustls**：不引入 tokio；阻塞调用直接跑在 gpui 后台
+     执行器上（`background_executor().spawn(async { 阻塞 IO })`——与
+     Logcat 导出/文件 SHA-256 既有模式同构，不阻塞 UI 主线程）；
+  2. reqwest（异步）：drop future 即硬取消，但必须把 tokio 运行时引入
+     原生二进制，与 gpui 的 smol 执行器双运行时并存；
+  3. 基于 smol + 手写 HTTP/TLS：违反"不重复造轮子"，TLS 实现风险极高。
+- **决定：** 方案 1。新增依赖三个（全部经用户总指令允许的"必须结合现有
+  架构评估"流程）：
+  - `ureq = "3"`（default-features = false，features = rustls-no-provider
+    + rustls-webpki-roots + gzip + json）；
+  - `rustls = "0.23"`（features = ring + std + tls12）——显式 ring 加密
+    后端。ureq 的 `rustls` feature 会拉起 **aws-lc-rs**（C/CMake/NASM
+    重型构建，实测引入 5 个 aws-lc 相关 crate），改用 `rustls-no-provider`
+    + 启动时 `CryptoProvider::install_default(ring::default_provider())`
+    后 aws-lc-rs 完全消失；
+  - `serde_json = "1"`、`percent-encoding = "2"`——两者已在依赖树中
+    （gpui/url 传递引入），显式声明零新增编译量，同 D-017 regex 先例。
+- **原因：** ① 符合总指令"不随意引入 Tokio 等新的异步运行时"与 D-003；
+  ② 符合"优先使用轻量级原生实现"（ureq+ring 无 C 构建负担，
+  aws-lc-rs 需 CMake/NASM）；③ 阻塞模型与项目既有后台 IO 模式一致，
+  不引入第二套异步运行时；④ rustls 纯 Rust TLS，Windows/macOS 行为一致
+  （第十一阶段 MITM 代理同样复用这套 TLS 栈与 ring 后端）。
+- **已知取舍：** 取消是**软取消**——ureq 阻塞调用无法从外部硬中断，
+  取消语义为「丢弃结果 + 受 timeout_global 上限约束后连接自然结束」，
+  UI 立即恢复可操作（如实标注，不冒充硬取消）。API 调试请求耗时秒级，
+  软取消足够；第十一阶段长连接场景届时另行评估。
+- **验证（编码前风险验证，2026-12-21 临时 example 实测后删除）：**
+  公网 HTTPS GET status=200 HTTP/1.1（rustls+ring+webpki-roots 全链路）、
+  POST JSON 中文 body 与 Authorization 头服务端回显正确、
+  1s 超时精准 1007ms 失败、明文 HTTP 200（第十一阶段代理复用该路径）。
+- **影响：** 新增 domain/api_debug.rs、services/api_debug_service.rs、
+  ui/pages/api_debug.rs；ModulePage 增加 ApiDebug（导航项 8→9）；
+  main.rs 启动时安装 rustls ring provider（一次性）。

@@ -23,3 +23,18 @@ sha2 = "0.10"
 # Logcat 关键词正则过滤（第四阶段；regex 1.13.2 已在 Cargo.lock 依赖树中，
 # 由 gpui-component 传递引入，显式声明不增加编译量，见 DECISIONS D-017）
 regex = "1"
+# API 调试模块 HTTP 客户端（第十阶段，D-031）：阻塞式 ureq——不引入 tokio
+# 运行时（D-003/总指令）。TLS 用 rustls-no-provider（不自带加密后端，
+# 避开 aws-lc-rs 的 CMake/NASM 重型构建）+ ring 显式后端（启动时
+# install_default）+ webpki-roots（Mozilla 根证书，纯数据 crate）。
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# JSON 解析/请求体校验/格式化（第十阶段；serde_json 已在依赖树中由 gpui
+# 传递引入，显式声明不增加编译量，同 D-017 先例）
+serde_json = "1"
+# URL/Query 百分号编码（第十阶段；percent-encoding 已在依赖树中由 url crate
+# 传递引入——gpui::http_client::Url 原生使用，显式声明同 D-017 先例）
+percent-encoding = "2"
+# URL 解析（第十阶段；url 2.5.9 已在依赖树中由 gpui-pre 传递引入，
+# 显式声明零新增编译量，同 D-017 先例。domain 层不依赖 gpui 故单独声明）
+url = "2"

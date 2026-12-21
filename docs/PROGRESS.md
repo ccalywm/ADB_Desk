@@ -4,8 +4,7 @@
 
 ## 当前状态
 
-- **当前阶段：第十阶段（API 调试模块）规划中——第九阶段 Windows 部分已验收通过
-  （2026-12-21），macOS 验证延后（与第八阶段 macOS 复验合并，待用户具备条件）**
+- **当前阶段：第十阶段（API 调试模块）编码与实测完成，待用户验收**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -16,10 +15,9 @@
 - 第七阶段：已验收通过（2026-12-19，git 03c57ef）
 - 第八阶段：**暂时验收通过**（2026-12-19，git 3ca2052；用户 macOS 暂无条件验证，
       scrcpy 投屏/录屏的 macOS 路径待复验后关闭）
-- 第九阶段：**Windows Release 性能实测已验收通过**（2026-12-21 用户确认；基准数据
-      见「第九阶段 Windows Release 性能实测记录」，git 5832cfa）；macOS 跨平台验证
-      延后，与第八阶段 macOS 复验合并执行
-- 第十阶段：API 调试模块——规划中（依赖选型待用户确认）
+- 第九阶段：**Windows Release 性能实测已验收通过**（2026-12-21 用户确认，git 5832cfa）；
+      macOS 跨平台验证延后，与第八阶段 macOS 复验合并执行
+- 第十阶段：API 调试模块——编码 + 实测完成（2026-12-21），待用户验收
 - 规划更新：用户总指令（2026-12-19）新增第十阶段（API 调试模块）、第十一阶段
       （外部网络请求监控，售后诊断重点需求）、第十二阶段（整合与稳定性优化），
       已写入 DEVELOPMENT_PLAN.md；串行执行，未经确认不得跳过/合并阶段
@@ -1371,6 +1369,116 @@ macOS 跨平台验证：**待用户具备条件后执行**（本机无 macOS 环
 设备端 /data/local/tmp 无残留、config 还原（selected_device=.9、窗口
 1484×801 @329,162、[scrcpy] record=false、theme_mode=system）。
 
+## 第十阶段已完成任务（2026-12-21）
+
+依赖选型（D-031，新增 3 个直接依赖——核查确认 gpui 原生 http_client 无
+真实网络实现、reqwest 仅 wasm 目标编译，原生树无任何 HTTP/TLS 栈，
+无法零依赖实现 HTTPS）：
+- `ureq 3`（阻塞式，default-features=false + rustls-no-provider +
+  rustls-webpki-roots + gzip + json）——**不引入 tokio**（D-003/总指令），
+  阻塞调用跑在 gpui 后台执行器（与 Logcat 导出既有模式同构）；
+- `rustls 0.23`（ring 后端显式安装）——避开 ureq 默认 rustls feature
+  拉入的 aws-lc-rs（CMake/NASM 重型构建，实测后移除）；
+- `serde_json`/`percent-encoding`/`url`——均已在依赖树中（gpui/url 传递
+  引入），显式声明零新增编译量（D-017 先例）。
+- 编码前 TLS 链路风险验证（临时 example 实测后删除）：公网 HTTPS GET 200、
+  POST JSON 中文与 Authorization 头回显正确、1s 超时精准 1007ms、明文 HTTP 200。
+
+- [x] 10.1 `domain/api_debug.rs`（纯函数+单测 21 个）：HttpMethod 七种、
+      AuthKind（None/Basic/Bearer/ApiKey 含 header/query 两种位置）、
+      BodyKind（None/Json/Raw/FormUrlencoded/Multipart）、KvItem（enabled
+      开关）、ApiRequest、build_url（Query 追加+百分号编码+已有 query 续接+
+      无 scheme 补全+中文报错）、auth_headers/auth_query_param、
+      base64_encode（自实现，RFC 4648 测试向量验证）、encode_body 四形态
+      （multipart 手写 RFC 7578 CRLF boundary）、validate_json、
+      **format_json 保序美化**（自实现递归下降：serde_json 默认 BTreeMap
+      会重排键，调试场景不可接受；数字/字符串原文拷贝保精度）、
+      classify_content（Content-Type 优先+内容嗅探）、敏感头脱敏
+      （9 项白名单+mask_value 首尾3字符）、EnvVar/ApiEnv+substitute_vars
+      （{{name}} 未定义原样保留）、Cookie/CookieJar（Set-Cookie 解析含
+      Domain/Path/Max-Age/Expires/Secure/HttpOnly、域后缀+路径前缀匹配、
+      过期剔除、host-only 语义）、ApiRecord/status_group、export_har
+      （HAR 1.2，脱敏头）
+- [x] 10.2 `services/api_debug_service.rs`：ApiDebugService（Root 长驻
+      Entity，EventEmitter）——rustls ring provider 启动安装（Once）、
+      send（变量替换→JSON 校验→ApiKey query 并入→URL 组装→头组装
+      （Cookie 回送+认证头防用户覆盖+Content-Type 自动补）→后台执行器
+      阻塞 ureq→代际号防旧结果竞态）、软取消（D-031：丢弃结果+超时内
+      自然结束，UI 立即恢复，如实标注）、http_status_as_error(false)
+      （4xx/5xx 按响应展示，Postman 同语义）、超时（1~300s 钳制）/
+      重定向（max_redirects 0~50）、Cookie 自动收集回送、响应体 10MB
+      上限截断、错误中文化（超时/连接拒绝/重置/DNS 分类+原文保留，
+      约束 3.3-5）、历史有界 100 条（头脱敏存储、Body 截断 100KB）、
+      收藏（同 URL+方法去重）、环境 CRUD、持久化独立 JSON 文件
+      api_debug.json（config 同目录；历史含 Body 不进 TOML）
+- [x] 10.3 `ui/pages/api_debug.rs`：ApiDebugView 实体页（D-014 懒创建）——
+      自有设计语言（总指令 2.3，未复制 Postman）：顶部方法下拉+URL+
+      发送/取消；请求区 5 Tab（Params/Headers/Body/认证/设置）；KV 行
+      启用开关；Body 编辑器 Textarea（JSON/Raw）+表单行+multipart 行
+      （文件名可选）；认证四形态（密码类输入 masked+明文切换钮）；
+      响应区概要行（状态码着色/分组/耗时/大小/内容类型/截断标记）+
+      3 Tab（美化 JSON/原始/Headers）+复制+收藏+「显示敏感」脱敏开关
+      （仅内存态）；右栏历史/收藏/环境三 Tab（点击回填编辑器、星标
+      收藏、HAR 导出、清空二次确认；环境行选择+变量编辑+应用）；
+      Cookie 面板（设置 Tab：条目列表+清空）；输入变更经 subscribe_in
+      Change 事件同步 draft；编辑器重建只在事件回调（KI-012）；
+      布局左栏 min_w(380px)+右栏固定 320px（1280 实测无塌缩）
+- [x] 10.4 Root 接线 + pages/mod.rs：api_debug_service 长驻 + api_debug_view
+      懒创建；ModulePage::ApiDebug（导航 8→9 项，Braces 图标青绿配色）；
+      占位防御分支
+
+## 第十阶段真机实测记录（2026-12-21，Windows，debug 构建，
+本地测试服务器（HttpListener 127.0.0.1:18080，零依赖）+ 公网 httpbin.org，
+KI-011 纪律全程零 panic；共用机器焦点抢占严重，交互驱动按 KI-027 纪律
+改用 PostMessage 直发+剪贴板粘贴+持久化文件断言）
+
+1. **GET + Query**：`/get?a=1&b=hello` → 200/11ms/JSON 分类，服务端回显
+   query 正确；URL 输入经剪贴板粘贴链路（Ctrl+A/Ctrl+V）实测可用。
+2. **POST + JSON Body（中文）**：服务端回显 `method:POST、
+   contentType:application/json、Content-Length:34`——恰为
+   `{"name":"测试中文","value":42}` 的 UTF-8 字节数（9+12+13），
+   中文 Body 编码正确（PowerShell 控制台乱码为 GBK 显示问题，
+   落盘 JSON 复核为 UTF-8 正常）。
+3. **Basic 认证端到端**：user/pass → 测试服务器校验 base64 解码 →
+   200 `{"authenticated":true,"user":"user"}`；存储的历史记录中
+   Authorization 头为 `Bas***XNz`（**脱敏存储生效**，10.5）。
+4. **Cookie 管理往返（10.3）**：`/set-cookie`（Set-Cookie: testcookie=hello123）
+   → cookie_jar 持久化确认 → 后续请求自动携带 →
+   `/check-cookie` 服务端回显 `{"cookie_header":"testcookie=hello123"}`；
+   设置 Tab Cookie 面板渲染条目+清空按钮；POST 请求头中
+   `Cookie: testcookie=hello123` 自动回送确认。
+5. **404/HTML/重定向**：404 状态码如实记录（不弹错误，http_status_as_error
+   语义）；`/html` 分类 Html；`/redirect`（302→/get）自动跟随返回 200。
+6. **公网 HTTPS**：`https://httpbin.org/get?https=1` → 200/917ms/JSON
+   （rustls+ring+webpki-roots 全链路经服务层复验）。
+7. **取消（软取消语义）**：`/slow`（5s 延迟端点）发送中点击取消 →
+   日志「API 请求已取消（代际 14）」→ UI 立即恢复 → 2 秒后飞行中请求
+   自然完成，日志「API 请求结果已丢弃（代际不符：13）」——**不入库**，
+   历史记录无该条（D-031 取舍如实落地）。
+8. **环境变量替换**：创建「环境 1」+ 变量 host=127.0.0.1:18080 →
+   URL 输入 `http://{{host}}/get?var=1` → 发送日志显示替换后完整 URL
+   `http://127.0.0.1:18080/get?var=1`（未定义变量原样保留由单测覆盖）。
+9. **历史/收藏/回填**：历史 17 条（新在前，含方法/状态码/耗时/时间戳/URL，
+   失败记录含中文错误）；点击历史行 → 编辑器完整回填（方法 POST +
+   URL /basic + Basic 认证字段）；星标收藏 → favorites 持久化 1 条
+   （同 URL+方法去重）。
+10. **持久化跨重启**：WM_CLOSE 重启 → 日志「API 调试服务创建：历史 17 条，
+    收藏 1 条，环境 1 个」（api_debug.json 恢复）。
+11. **1280×800 布局回归**（KI-025 纪律）：窗口调至 macOS 默认尺寸，
+    左栏/右栏/Tab/按钮全部正常渲染无塌缩（OCR 逐项确认）。
+12. **退出零残留**：WM_CLOSE → adb-desk 进程退出；测试服务器（独立
+    PowerShell 进程）人工停止、端口释放确认；应用运行期 WS 72.8MB/
+    线程 17（含 17 条历史+响应在内存，与空闲基线 52.6MB 差值合理）。
+13. 测试 126/126 通过（第十阶段新增 21 个 domain 单测）；debug/release
+    零警告；aws-lc-rs 已从依赖树移除（cargo tree -i 确认 ring 后端）。
+14. 测试产物清理：api_debug.json（测试数据）删除、测试服务器进程终止、
+    shots 目录删除、config 还原（窗口 1484×801 @329,162、selected_device=.9、
+    theme_mode=system）。
+
+第十阶段未实现项：multipart 二进制文件字段（当前仅文本值；文件上传
+形态待需求明确）、请求集合/目录组织（当前扁平历史+收藏）、响应体
+二进制预览（Hex/图片）、cURL 导入导出、WS/SSE。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1381,10 +1489,12 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第九阶段进行中：Windows Release 性能实测已完成（2026-12-19，基准数据
-见上节），macOS 跨平台验证待用户具备条件后执行。** macOS 验证完成并
-验收后，按用户总指令（2026-12-19）进入第十阶段：API 调试模块（类
-Postman 轻量工具，Rust 原生 HTTP、禁 WebView/Electron、新增依赖须先
-询问）；其后第十一阶段（外部网络请求监控，售后诊断重点）、第十二阶段
-（整合与稳定性优化）。串行执行，未经用户确认不得跳过/合并阶段。
+**第十阶段（API 调试模块）编码与实测完成，等用户验收。** 验收通过后
+按用户总指令进入第十一阶段：外部网络请求监控（售后诊断重点需求——
+Standard 模式（ADB 全局代理+桌面端 HTTP/HTTPS MITM/MQTT 代理）与
+Root 增强模式（tcpdump/iptables 检测后选择性使用，规则带独立标识、
+只删自建）、统一数据模型、本地 CA 管理与解密状态分类、MQTT 全报文
+类型解析、业务可读 UI、HAR/JSON 导出与脱敏；红线：绝不修改目标 App）。
+macOS 跨平台验证（第八/九阶段遗留）待用户具备条件后合并执行。
+串行执行，未经用户确认不得跳过/合并阶段。
 

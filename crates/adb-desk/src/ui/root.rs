@@ -115,6 +115,10 @@ pub struct Root {
     scrcpy_view: Option<Entity<crate::ui::pages::scrcpy::ScrcpyView>>,
     /// scrcpy 检测结果快照（设置页展示）。
     scrcpy_info: ScrcpyInfo,
+    /// API 调试服务（阶段十，长驻实体：历史/收藏/环境/Cookie 跨页面保留）。
+    api_debug_service: Entity<crate::services::api_debug_service::ApiDebugService>,
+    /// API 调试页面实体（首次进入 API 调试页时在 set_module 中懒创建）。
+    api_debug_view: Option<Entity<crate::ui::pages::api_debug::ApiDebugView>>,
     /// 操作日志实体（长驻；同时注册为 Global 供各页面写入，底部面板「操作事件」渲染）。
     operation_log: Entity<OperationLog>,
     /// 自绘目录选择器浮层（Some = 打开中；整改 #6/#8：不用系统对话框）。
@@ -152,6 +156,8 @@ impl Root {
         });
         // scrcpy 投屏服务（阶段八，长驻实体：多设备会话管理；Drop 即 kill）。
         let scrcpy_service = cx.new(|_| crate::services::scrcpy_service::ScrcpyService::new());
+        // API 调试服务（阶段十，长驻实体：历史/收藏/环境/Cookie 持久化跨页面保留）。
+        let api_debug_service = cx.new(|_| crate::services::api_debug_service::ApiDebugService::new());
         // 操作日志（整改 #2/#3）：长驻实体 + Global 注册，
         // 各页面经 operation_log::notify_* 封装"弹通知 + 记日志"。
         let operation_log = cx.new(|_| OperationLog::new());
@@ -265,6 +271,8 @@ impl Root {
             scrcpy_service,
             scrcpy_view: None,
             scrcpy_info: ScrcpyInfo::default(),
+            api_debug_service,
+            api_debug_view: None,
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
@@ -817,6 +825,14 @@ impl Root {
                 view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
             }
         }
+        // API 调试页（阶段十）：懒创建；服务长驻（历史/收藏/环境跨页面保留）
+        if module == ModulePage::ApiDebug && self.api_debug_view.is_none() {
+            let service = self.api_debug_service.clone();
+            let view = cx.new(|cx| {
+                crate::ui::pages::api_debug::ApiDebugView::new(service, window, cx)
+            });
+            self.api_debug_view = Some(view);
+        }
         cx.notify();
     }
 
@@ -1031,6 +1047,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Scrcpy => match &self.scrcpy_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::ApiDebug => match &self.api_debug_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
