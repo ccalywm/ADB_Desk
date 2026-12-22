@@ -927,6 +927,53 @@ pub fn is_sensitive(name: &str) -> bool {
     crate::domain::api_debug::is_sensitive_header(name)
 }
 
+/// URL 显示解码（返工 R2）：query 部分的百分号编码解码为可读文本
+/// （`data=%7B%22partition_id%22%3A4%7D` → `data={"partition_id":4}`）。
+/// 仅影响展示；记录的 url 字段与复制/导出保留原始编码（可精确重放）。
+/// 刻意不做 `+`→空格转换（表单编码语义会破坏 base64 签名等含 `+` 的值）；
+/// path 部分不解码（%2F 是路径分隔语义，解码会误导）；非法 % 序列原样
+/// 保留（decode_utf8_lossy + percent_decode 的宽容语义）。
+pub fn decode_url_for_display(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let decoded: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => format!("{}={}", percent_decode(k), percent_decode(v)),
+            None => percent_decode(pair),
+        })
+        .collect();
+    if decoded.is_empty() {
+        url.to_string()
+    } else {
+        format!("{base}?{}", decoded.join("&"))
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// 拆 URL query 为解码后的键值对（详情面板逐行展示参数用，返工 R2）。
+/// 无 query 返回空；同名参数保留多条（按原顺序）。
+pub fn split_query_params(url: &str) -> Vec<(String, String)> {
+    let Some((_, query)) = url.split_once('?') else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1437,5 +1484,56 @@ mod tests {
         let d = decode_http_body(&headers, r#"{"中文":"值"}"#.as_bytes());
         assert_eq!(d.text.as_deref(), Some(r#"{"中文":"值"}"#));
         assert!(d.note.is_none()); // 常规路径无说明
+    }
+
+    #[test]
+    fn url显示解码_query百分号还原() {
+        // 真机用户反馈的实际 URL 形态（返工 R2）
+        let url = "http://172.16.14.170/api/v24/partition/getBedNums?data=%7B%22partition_id%22%3A4%7D&company=BL&device_name=TH-3100R&sign=SIG&actioncode=ACTIONCODE";
+        let d = decode_url_for_display(url);
+        assert!(d.contains(r#"data={"partition_id":4}"#), "got: {d}");
+        assert!(d.contains("device_name=TH-3100R"));
+        // base 部分不变
+        assert!(d.starts_with("http://172.16.14.170/api/v24/partition/getBedNums?"));
+
+        // 无 query 原样返回
+        assert_eq!(decode_url_for_display("http://a.com/p"), "http://a.com/p");
+        // 空 query 原样返回
+        assert_eq!(decode_url_for_display("http://a.com/p?"), "http://a.com/p?");
+        // + 号不动（base64 签名常含 +，表单语义转换会破坏值）
+        assert_eq!(
+            decode_url_for_display("http://a.com/p?sign=ab+cd%3D"),
+            "http://a.com/p?sign=ab+cd="
+        );
+        // path 中的 %2F 不解码（路径分隔语义）
+        assert_eq!(
+            decode_url_for_display("http://a.com/a%2Fb?x=%2F"),
+            "http://a.com/a%2Fb?x=/"
+        );
+        // 非法 % 序列宽容保留
+        assert_eq!(
+            decode_url_for_display("http://a.com/p?x=100%zz"),
+            "http://a.com/p?x=100%zz"
+        );
+        // 中文参数值
+        assert_eq!(
+            decode_url_for_display("http://a.com/p?name=%E5%BC%A0%E4%B8%89"),
+            "http://a.com/p?name=张三"
+        );
+    }
+
+    #[test]
+    fn query参数拆分_解码键值对() {
+        // 真机形态：JSON 参数 + 普通参数 + 无值参数
+        let url = "http://172.16.14.170/api/v24/partition/getBedNums?data=%7B%22partition_id%22%3A4%7D&company=BL&device_name=TH-3100R&flag";
+        let params = split_query_params(url);
+        assert_eq!(params.len(), 4);
+        assert_eq!(params[0], ("data".to_string(), r#"{"partition_id":4}"#.to_string()));
+        assert_eq!(params[1], ("company".to_string(), "BL".to_string()));
+        assert_eq!(params[2], ("device_name".to_string(), "TH-3100R".to_string()));
+        assert_eq!(params[3], ("flag".to_string(), String::new()));
+        // 无 query → 空
+        assert!(split_query_params("http://a.com/p").is_empty());
+        assert!(split_query_params("http://a.com/p?").is_empty());
     }
 }

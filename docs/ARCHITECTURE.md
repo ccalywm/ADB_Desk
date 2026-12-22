@@ -61,7 +61,7 @@ ADB_Desk/
             │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
             │   ├── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
             │   ├── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
-            │   └── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
+            │   └── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ ChunkedDecoder/decode_http_body（chunked/gzip/charset 解码，返工 R1）+ decode_url_for_display/split_query_params（URL 显示解码，返工 R2）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
@@ -601,9 +601,21 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   不重复逻辑）；详情面板按记录类型分派（HTTP 请求/响应 Tab + JSON 保序
   美化复用 domain::api_debug::format_json + 复制；TLS 元数据视图；MQTT
   M3 就位）。
+- **展示层解码与原始数据解耦（返工 R1/R2）**：记录的 url/body 字段一律
+  存**原始 wire 语义**（Body 经 chunked/gzip/charset 解码为可读文本，
+  但 URL 保留百分号编码）；显示时才 `decode_url_for_display`（仅 query
+  解码；path 不解码保 `%2F` 路径语义；`+` 不转空格保 base64 签名值）
+  与 `split_query_params`（详情 Query 参数表逐行「键 → 解码值」）；
+  复制按钮与 JSON/HAR 导出保留原始编码 URL（可精确重放）。Body 区
+  优先展示（独立复制 + 解码说明标注 gzip/GBK/截断/二进制），Headers
+  默认折叠（点击展开显示条数，换记录自动收回），默认 Tab =「响应」。
 - 能力边界横幅常驻页面顶部（总指令 5.3）：全局代理 ≠ 全部流量；原生
   socket/直连 TCP 不经代理；Android 7+ 应用默认不信任用户 CA；Pinning/
-  HTTP3/QUIC 无法捕获。
+  HTTP3/QUIC 无法捕获。**真机诊断实证（返工 R2）**：目标医护 App
+  （com.itc.medicalcare）并发持有 MQTT 1883、绕过全局代理的直连明文
+  HTTP :80、UDP SIP 5060 三类连接——前两类是「大部分接口抓不到」的
+  结构性来源，须由 M4 Root tcpdump 被动抓包覆盖（MQTT 报文解析归 M3，
+  消费 M4 的 TCP 重组流）；UDP SIP 语音非 HTTP/MQTT，本工具范围外。
 - CA 私钥仅本机（config 目录，不上传不导出——「导出 CA 证书」只含公钥
   证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
   脱敏存储（与第十阶段同规则）。
@@ -720,10 +732,12 @@ pub enum CaptureRecord {                              // serde 外部标签枚�
     Http(Box<HttpCapture>), Tls(Box<TlsMeta>), Mqtt(Box<MqttCapture>),
 }
 pub struct HttpCapture {                              // 明文 HTTP / 解密后 HTTPS 同构
-    timestamp_unix, method, url, host, path,
+    timestamp_unix, method, url, host, path,          // url 保留原始百分号编码（显示层解码，返工 R2）
     request_headers: Vec<(String,String)>, request_body: Option<String>,
+    request_body_note: Option<String>,                // 解码说明：gzip/GBK/截断/二进制标注（返工 R1，serde default 兼容）
     status: Option<u16>, response_headers, response_body: Option<String>,
-    duration_ms, request_size, response_size,
+    response_body_note: Option<String>,
+    duration_ms, request_size, response_size,         // size = 解码后字节数
     mode: CaptureMode, decrypt: DecryptStatus, is_https: bool,
     client_addr: Option<String>, server_addr: Option<String>,
 }
@@ -768,7 +782,13 @@ multipart 手写 RFC 7578）、`format_json`（**保序** JSON 美化——serde
 集成测试发现的丢端口 502 bug 已修+回归测试）、`mask_capture_headers`
 （复用 api_debug 脱敏规则）、`CaptureFilter::matches`（六维 AND 过滤）、
 `export_json_diagnostic`（原始记录全保真）/`export_capture_har`（HAR 1.2，
-含 _captureMode/_decryptStatus 扩展字段，TLS/MQTT 不进 HAR）。
+含 _captureMode/_decryptStatus/_requestBodyNote/_responseBodyNote 扩展
+字段，TLS/MQTT 不进 HAR）。返工 R1/R2 新增：`ChunkedDecoder`（增量帧
+解析，块长驱动，chunk-ext/trailer/大写块长/非法块长全覆盖）、
+`decode_http_body`（解帧→gzip/deflate 解压→声明 charset/UTF-8/GBK 回退
+→二进制诚实标注；Brotli 不支持则说明，D-034）、`decode_url_for_display`
+（仅 query 百分号解码，path/`+` 刻意不动）、`split_query_params`
+（详情参数表数据源）。
 
 ## 5. 服务依赖关系
 

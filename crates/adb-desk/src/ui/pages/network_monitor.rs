@@ -34,7 +34,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::api_debug::format_json;
 use crate::domain::net_capture::{
-    header_get, now_unix_secs, CaptureFilter, CaptureKind, CaptureRecord, DecryptStatus,
+    decode_url_for_display, header_get, now_unix_secs, CaptureFilter, CaptureKind, CaptureRecord,
+    DecryptStatus,
 };
 use crate::services::network_monitor_service::{MonitorEvent, NetworkMonitorService};
 
@@ -844,7 +845,9 @@ fn record_row_cells(
                 },
                 status_color,
                 col1,
-                h.url.clone(),
+                // 列表/悬停展示解码后的 URL（返工 R2：`data=%7B...%7D`
+                // 这类参数编码不可读）；记录与导出仍存原始编码
+                decode_url_for_display(&h.url),
                 col3,
                 col4,
             )
@@ -906,7 +909,11 @@ impl NetworkMonitorView {
                 let headers_expanded = self.headers_expanded;
 
                 // 概要区（方法/状态/耗时/大小 + 完整 URL 换行全显 + 复制）
+                // 展示解码后的 URL（返工 R2：query 百分号编码不可读）；
+                // 复制按钮保留原始编码（可直接重放请求）
                 let url_for_copy = h.url.clone();
+                let url_display = decode_url_for_display(&h.url);
+                let query_params = crate::domain::net_capture::split_query_params(&h.url);
                 let summary = v_flex()
                     .w_full()
                     .px_2()
@@ -941,7 +948,7 @@ impl NetworkMonitorView {
                                 .text_color(muted_fg),
                             ),
                     )
-                    // 完整 URL：不截断（换行全显，返工 R2）+ 一键复制
+                    // 完整 URL：解码显示 + 不截断（换行全显，返工 R2）+ 复制原始
                     .child(
                         h_flex()
                             .w_full()
@@ -953,7 +960,7 @@ impl NetworkMonitorView {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(muted_fg)
-                                    .child(h.url.clone()),
+                                    .child(url_display),
                             )
                             .child(
                                 Button::new("netmon-detail-copy-url")
@@ -961,7 +968,7 @@ impl NetworkMonitorView {
                                     .xsmall()
                                     .icon(IconName::Copy)
                                     .flex_none()
-                                    .tooltip("复制完整 URL")
+                                    .tooltip("复制原始 URL（保留 %编码，可直接重放）")
                                     .on_click(move |_, window, cx| {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                             url_for_copy.clone(),
@@ -996,7 +1003,44 @@ impl NetworkMonitorView {
                                         .text_color(muted_fg),
                                 )
                             }),
-                    );
+                    )
+                    // Query 参数表（返工 R2：解码后逐行可读；JSON 值原样
+                    // 展示不二次美化——参数值语义由业务决定）
+                    .when(!query_params.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .gap_0p5()
+                                .pb_1()
+                                .children(query_params.into_iter().map(|(k, v)| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .items_start()
+                                        .child(
+                                            Label::new(k)
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .flex_none()
+                                                .max_w(px(120.))
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .child(if v.is_empty() {
+                                                    "—".to_string()
+                                                } else {
+                                                    v
+                                                }),
+                                        )
+                                        .into_any_element()
+                                })),
+                        )
+                    });
 
                 // Tab 切换（请求/响应；默认响应，返工 R2）
                 let tabs = h_flex()

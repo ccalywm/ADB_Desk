@@ -453,6 +453,36 @@ UnknownCA alert → 「证书不受信任」分类+元数据记录不伪装明�
 M3/M4/M5 未实施项：MQTT 报文解析与代理、Root tcpdump 被动抓包、
 导出选中记录/时间范围过滤。
 
+**返工 R1（2026-12-22，Body 乱码 + URL 显示/复制 + 详情布局，已真机
+复验）：** Body 乱码四个叠加根因全修——chunked 分帧字节混入正文（旧
+字节模式终止判定会被 body 内容误判）→ `ChunkedDecoder` 增量帧解析；
+`Content-Encoding: gzip` 未解压（真实 App 流量普遍带 gzip，M1+M2 验收
+漏测项）→ `decode_http_body` 解码链（解帧→gzip/deflate 解压→charset/
+UTF-8/GBK 回退→二进制诚实标注，Brotli 不支持则如实说明）；转发路径
+全程原始 wire 字节不改写（chunked 请求体解帧后以 Content-Length 重发）。
+依赖 flate2 + encoding_rs 显式声明（均已在依赖树，零新增编译量，D-034；
+**该决策在用户未答复询问时自主做出，验收可否决回退**）。UI：列表行
+tooltip 完整 URL、详情 URL 换行全显+复制按钮、Body 区优先（独立复制+
+解码说明标注）、Headers 默认折叠、默认 Tab 改「响应」。真机实证：五类
+测试端点（gzip/chunked/chunked+gzip/GBK/PNG）+ 真实 App 流量（医护 App
+HTTPS 经 MITM 解密，Body 中文正常；doubao App 拒绝代理 CA → 证书不受
+信任分类）；155/155 测试。
+
+**返工 R2（2026-12-22，URL 参数编码显示 + 抓取覆盖面诊断，已真机复验）：**
+① 用户反馈的「URL 参数乱码」定性为**百分号编码非乱码**，按显示层解码
+处理：`decode_url_for_display`（仅 query 解码；path 不解码保 `%2F` 路径
+语义；`+` 不转空格保 base64 签名）+ `split_query_params` + 详情**Query
+参数表**（逐行键→解码值）；复制/导出保留原始编码（可精确重放）。
+② 「同一 App 大部分接口抓不到」真机诊断（inode 级归属确认，设备
+172.16.14.9 前台 com.itc.medicalcare）：该 App 并发持有 **MQTT
+172.16.14.170:1883**、**绕过全局代理的直连明文 HTTP 172.16.14.170:80**、
+**UDP SIP 5060**（医护对讲语音，本工具范围外）三类连接——前两类是
+覆盖面缺口的结构性来源，代理模式无法覆盖。
+**里程碑顺序建议改为 M4 → M3 → M5（待用户确认）：** 两类缺口都能由
+M4 Root tcpdump 被动抓包一并解决（设备 su ✓ + tcpdump ✓），且 M4 的
+TCP 重组流正是 M3 MQTT 解析的数据来源；原顺序 M3 先行会处于「无数据
+来源、无法真机验收」状态。157/157 测试。
+
 ### 第十二阶段：功能整合与稳定性优化（第十、十一阶段完成后）
 
 任务：API 调试与网络监控独立运行 + 共享数据模型/基础设施（JSON 格式化/
