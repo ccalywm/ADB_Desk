@@ -41,11 +41,11 @@ use crate::services::network_monitor_service::{MonitorEvent, NetworkMonitorServi
 /// 行高（虚拟列表统一行高，与其他页面一致）。
 const ROW_HEIGHT: f32 = 26.0;
 
-/// 详情面板 Tab。
+/// 详情面板 Tab（默认响应——返工 R2：Body 是用户最关心的内容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DetailTab {
-    #[default]
     Request,
+    #[default]
     Response,
 }
 
@@ -73,6 +73,8 @@ pub struct NetworkMonitorView {
     selected: Option<usize>,
     /// 详情面板 Tab
     detail_tab: DetailTab,
+    /// 详情 Headers 是否展开（返工 R2：默认折叠，Body 优先）
+    headers_expanded: bool,
 
     _subs: Vec<Subscription>,
 }
@@ -102,6 +104,7 @@ impl NetworkMonitorView {
             visible: Vec::new(),
             selected: None,
             detail_tab: DetailTab::default(),
+            headers_expanded: false,
             _subs: Vec::new(),
         };
         // 过滤输入 → 重建可见列表
@@ -309,6 +312,8 @@ impl NetworkMonitorView {
     fn row_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected = Some(ix);
         self.detail_tab = DetailTab::default();
+        // 换记录时 Headers 回到默认折叠（返工 R2）
+        self.headers_expanded = false;
         cx.notify();
     }
 }
@@ -598,6 +603,9 @@ impl Render for NetworkMonitorView {
             let weak_click = weak_row.clone();
 
             let (icon, icon_color, col1, col2, col3, col4) = record_row_cells(record, cx);
+            // 悬停提示完整 URL/Topic（返工 R2：列表列宽有限必截断，
+            // 用 tooltip 补全信息，点击进详情可复制）
+            let tooltip_text = col2.clone();
 
             h_flex()
                 .id(SharedString::from(format!("netmon-row-{ix}")))
@@ -608,6 +616,9 @@ impl Render for NetworkMonitorView {
                 .items_center()
                 .cursor_pointer()
                 .when(is_selected, |this| this.bg(cx.theme().list_active))
+                .tooltip(move |_window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone()).build(_window, cx)
+                })
                 .on_click(move |_, _, cx| {
                     let _ = weak_click.update(cx, |view, cx| view.row_click(ix, cx));
                 })
@@ -890,14 +901,19 @@ impl NetworkMonitorView {
             Some(CaptureRecord::Http(h)) => {
                 let weak_tab1 = weak.clone();
                 let weak_tab2 = weak.clone();
+                let weak_headers = weak.clone();
                 let detail_tab = self.detail_tab;
+                let headers_expanded = self.headers_expanded;
 
-                // 概要区（方法/URL/状态/耗时/大小/模式/解密状态）
+                // 概要区（方法/状态/耗时/大小 + 完整 URL 换行全显 + 复制）
+                let url_for_copy = h.url.clone();
                 let summary = v_flex()
                     .w_full()
                     .px_2()
                     .py_1()
                     .gap_0p5()
+                    .border_b_1()
+                    .border_color(border)
                     .child(
                         h_flex()
                             .w_full()
@@ -925,17 +941,45 @@ impl NetworkMonitorView {
                                 .text_color(muted_fg),
                             ),
                     )
+                    // 完整 URL：不截断（换行全显，返工 R2）+ 一键复制
                     .child(
-                        Label::new(h.url.clone())
-                            .text_xs()
-                            .text_color(muted_fg)
+                        h_flex()
                             .w_full()
-                            .truncate(),
+                            .gap_1()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(h.url.clone()),
+                            )
+                            .child(
+                                Button::new("netmon-detail-copy-url")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .flex_none()
+                                    .tooltip("复制完整 URL")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            url_for_copy.clone(),
+                                        ));
+                                        crate::services::operation_log::notify_info(
+                                            window,
+                                            cx,
+                                            "URL 已复制",
+                                        );
+                                    }),
+                            ),
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .gap_2()
                             .items_center()
+                            .pb_1()
                             .child(
                                 Label::new(format!(
                                     "采集：{} ｜ 解密：{}",
@@ -954,7 +998,7 @@ impl NetworkMonitorView {
                             }),
                     );
 
-                // Tab 切换（请求/响应）
+                // Tab 切换（请求/响应；默认响应，返工 R2）
                 let tabs = h_flex()
                     .w_full()
                     .h(px(28.))
@@ -988,10 +1032,18 @@ impl NetworkMonitorView {
                             }),
                     );
 
-                // 内容（Headers + Body；JSON 自动美化）
-                let (headers, body_text) = match detail_tab {
-                    DetailTab::Request => (&h.request_headers, &h.request_body),
-                    DetailTab::Response => (&h.response_headers, &h.response_body),
+                // 内容（Body 优先展示；Headers 默认折叠，返工 R2）
+                let (headers, body_text, body_note) = match detail_tab {
+                    DetailTab::Request => (
+                        &h.request_headers,
+                        &h.request_body,
+                        h.request_body_note.clone(),
+                    ),
+                    DetailTab::Response => (
+                        &h.response_headers,
+                        &h.response_body,
+                        h.response_body_note.clone(),
+                    ),
                 };
                 let headers_text = headers
                     .iter()
@@ -1004,73 +1056,149 @@ impl NetworkMonitorView {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                // JSON 体自动美化（保序格式化；失败回退原文）
-                let body_display = body_text
-                    .as_ref()
-                    .map(|text| {
-                        let ct = header_get(headers, "content-type").unwrap_or("");
+                // Body 展示文本：JSON 自动美化（保序格式化；失败回退原文）；
+                // 二进制/不可文本展示时用解码 note 如实说明（不伪装明文）
+                let ct = header_get(headers, "content-type").unwrap_or("");
+                let body_display = match body_text {
+                    Some(text) => {
                         if ct.contains("json") || looks_like_json(text) {
                             format_json(text).unwrap_or_else(|| text.clone())
                         } else {
                             text.clone()
                         }
-                    })
-                    .unwrap_or_else(|| "（无 Body）".to_string());
+                    }
+                    None => body_note
+                        .clone()
+                        .unwrap_or_else(|| "（无 Body）".to_string()),
+                };
+                // Body 区标签行：标题 + 解码说明（gzip/GBK/截断等如实标注）
+                let body_label_row = h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Label::new("Body")
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .font_semibold()
+                            .flex_none(),
+                    )
+                    .when_some(body_note.clone(), |this, note| {
+                        this.child(
+                            Label::new(note)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    });
 
-                let weak_copy = weak.clone();
-                let copy_text = format!("{headers_text}\n\n{body_display}");
+                let weak_copy_body = weak.clone();
+                let body_copy_text = body_display.clone();
                 let content = div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .relative()
                     .child(
                         div()
                             .size_full()
-                            .p_2()
                             .overflow_y_scrollbar()
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_2()
-                                    .child(
-                                        Label::new("Headers")
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .font_semibold(),
-                                    )
+                                    .gap_1()
+                                    .p_2()
+                                    // ---- Body（优先，占满剩余高度）----
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_family(mono_font.clone())
-                                            .child(headers_text),
+                                            .w_full()
+                                            .flex_1()
+                                            .min_h(px(120.))
+                                            .gap_1()
+                                            .child(body_label_row)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex_1()
+                                                    .min_h(px(80.))
+                                                    .p_2()
+                                                    .rounded_md()
+                                                    .bg(cx.theme().muted)
+                                                    .overflow_y_scrollbar()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(mono_font.clone())
+                                                            .child(body_display.clone()),
+                                                    ),
+                                            ),
                                     )
+                                    // ---- Headers（默认折叠，返工 R2）----
                                     .child(
-                                        Label::new("Body")
-                                            .text_xs()
-                                            .text_color(muted_fg)
-                                            .font_semibold(),
+                                        h_flex()
+                                            .id("netmon-detail-headers-toggle")
+                                            .w_full()
+                                            .py_1()
+                                            .gap_1()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .border_t_1()
+                                            .border_color(border)
+                                            .child(
+                                                Icon::new(if headers_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .xsmall()
+                                                .text_color(muted_fg),
+                                            )
+                                            .child(
+                                                Label::new(format!(
+                                                    "Headers（{}）",
+                                                    headers.len()
+                                                ))
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .font_semibold(),
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let _ = weak_headers.update(cx, |view, cx| {
+                                                    view.headers_expanded = !view.headers_expanded;
+                                                    cx.notify();
+                                                });
+                                            }),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(mono_font.clone())
-                                            .child(body_display),
-                                    ),
+                                    .when(headers_expanded, |this| {
+                                        this.child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .child(headers_text.clone()),
+                                        )
+                                    }),
                             ),
                     )
+                    // 复制按钮：只复制 Body（用户最关心；Headers 展开后随全文本可选）
                     .child(
                         div().absolute().top_1().right_2().child(
                             Button::new("netmon-detail-copy")
                                 .ghost()
                                 .small()
                                 .icon(IconName::Copy)
-                                .tooltip("复制当前 Tab 全部内容")
-                                .on_click(move |_, _, cx| {
+                                .tooltip("复制 Body 内容")
+                                .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        copy_text.clone(),
+                                        body_copy_text.clone(),
                                     ));
-                                    let _ = weak_copy.update(cx, |_view, _cx| {});
+                                    crate::services::operation_log::notify_info(
+                                        window,
+                                        cx,
+                                        "Body 已复制",
+                                    );
+                                    let _ = weak_copy_body.update(cx, |_view, _cx| {});
                                 }),
                         ),
                     );

@@ -1635,6 +1635,76 @@ socket/直连 TCP 不经代理；Android 7+ 生产应用大多不信任用户 CA
 HTTPS 只记元数据；Pinning/HTTP3/QUIC 无法捕获。
 macOS 验证待用户具备条件后合并执行（与第八/九/十阶段遗留一致）。
 
+## 第十一阶段返工 R1（2026-12-22，用户真机使用反馈两点）
+
+**反馈 1：详情 Body 乱码（最关心的响应体不可读）。** 定位四个叠加根因：
+① chunked 分帧字节（十六进制块长行）直接混进记录文本，旧「字节模式找
+终止块」判定会被 body 内恰好出现的 `\r\n0\r\n\r\n` 误判提前截断；
+② `Content-Encoding: gzip` 压缩体未解压（此前 curl/openssl 手工测试不带
+Accept-Encoding 故未暴露，真实 App 请求普遍带 gzip——M1+M2 验收漏测项）；
+③ `charset=GBK` 页面按 UTF-8 有损转换即乱码；④ 二进制体（图片等）伪装
+成文本。修复（D-034，flate2+encoding_rs 均已在依赖树显式声明，零新增
+编译量；**依赖批准询问已发出但用户未答复，按既有 D-017 先例自主决策，
+验收时可否决回退**）：
+- domain/net_capture.rs：`ChunkedDecoder` 增量帧解析（O(n)，块长驱动，
+  内容不影响判定）+ `decode_http_body` 解码链（解帧→gzip/deflate 解压
+  （Brotli 不支持则如实标注）→声明 charset/UTF-8/GBK 回退解码→二进制
+  诚实标注「不以文本展示」）；HttpCapture 新增 request/response_body_note
+  字段（serde default 兼容）；HAR 导出补 `_requestBodyNote/_responseBodyNote`
+- proxy_service.rs：记录路径改用解码结果；**转发路径全程原始 wire 字节
+  不改写**（回写客户端字节与上游一致）；chunked 请求体转发解帧后以
+  Content-Length 重发（Transfer-Encoding 逐跳头不转发——旧实现透传解码
+  文本会损坏压缩/二进制请求体，连带修复）；响应读取支持 EOF 界定
+  （HTTP/1.0 无长度声明语义）
+- 新增 6 个单测：chunked 基本/增量/chunk-ext/trailer/大写块长/非法块长、
+  体内伪终止序列回归、gzip 与 chunked+gzip 组合、GBK 声明与无声明回退、
+  PNG 二进制标注+Brotli 不支持标注、UTF-8 透传
+
+**反馈 2：列表左侧 URL 显示不完整、右侧详情也截断且不能复制；Body 最
+重要但被 Headers 挤占，其它信息希望默认隐藏。** 修复（UI 布局返工）：
+- 列表行悬停 tooltip 显示完整 URL/Topic（gpui Tooltip 组件，行 div 已有
+  .id() 满足 StatefulInteractiveElement）
+- 详情概要 URL 从单行 truncate 改为**换行全显**（flex_1+min_w_0 自然
+  折行）+ 独立「复制完整 URL」按钮（剪贴板实证 `http://127.0.0.1:18099/
+  gbk-html` 精确复制）
+- 详情面板重排：**Body 区优先**（占满剩余高度、独立复制按钮、muted 底色
+  代码块、解码说明标注 gzip/GBK/截断）；**Headers 默认折叠**（点击展开，
+  显示条数，换记录自动收回）；默认 Tab 从「请求」改为「**响应**」
+  （用户最关心响应 Body）
+
+**返工真机复验（2026-12-22，Windows，debug 构建，真机 172.16.14.18:5555
++ 172.16.14.9:5555（SM-T500），KI-011/KI-027 纪律，进程按 PID 锁定
+避免误操作用户自开实例）：**
+1. 本地 HttpListener 测试服务器五类端点经代理：/gzip-json（gzip JSON
+   → 详情 Body 美化显示 `"msg":"gzip-ok"` 与 items 数组）、/chunked-text
+   （纯分帧 → `chunked-line-1/2` 无帧字节）、/chunked-gzip（组合 →
+   `"mode":"chunked+gzip"` + 2000 字符正文完整）、/gbk-html（→「按声明
+   字符集 GBK 解码」标注 + 中文标题正常显示）、/binary-png（→「二进制
+   内容（image/png），72 字节，不以文本展示」诚实标注）；/plain 对照正常。
+2. **真实 App 流量实证**（比模拟更有说服力）：设备 172.16.14.9 上医护
+   App 的 HTTPS 请求被 MITM 解密——完整 URL 跨 4 行全显
+   `https://172.16.14.10/api24/patient/...bedPreviewNursingLevelCount?
+   data=%7B...%7D&deviceName=TH-E100R&sign=...`，Body 解码出
+   `"result":200,"msg":"请求成功"` 中文正常；doubao App 的
+   log.doubao.com/api0-normal-gl.doubao.com CONNECT 拒绝代理 CA →
+   「证书不受信任」分类 + note `received fatal alert: CertificateUnknown`
+   （M2 分类修复在真机真实 App 上的独立验证）。
+3. Headers 折叠→点击展开（Content-Length/Content-Type charset=GBK/
+   Server/Date 四头）→ 换记录自动收回；URL 复制与 Body 复制剪贴板
+   字节级实证（GBK 中文 HTML 精确复制）。
+4. 1280×800 布局回归（KI-025）：列表 URL 省略号截断+tooltip 补全、
+   详情面板 Body 优先区/折叠 Headers/复制按钮全部正常渲染无塌缩。
+5. 停止监控 → 设备代理恢复 `:0`；WM_CLOSE → 测试实例退出、监听端口
+   释放、用户自开实例全程未受影响（PID 锁定纪律）。
+6. 测试 155/155 通过（新增 6 个解码单测）；debug 构建零警告；新文件
+   clippy 清零（matches! 宏化 + io::Error::other）。
+7. 测试产物清理：shots/ 删除、mini 服务器终止、config 窗口坐标还原
+   （用户实例退出会写盘，两次还原）、无 Downloads/target 残留。
+
+**遗留说明：** tooltip 依赖真实鼠标悬停，自动化无法触发截图验证——
+代码用组件库标准 Tooltip::new().build()（与 Button.tooltip 同机制），
+完整 URL 的可达性已由详情换行全显+复制按钮双保险实证。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

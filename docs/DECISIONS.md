@@ -703,3 +703,35 @@
   风险），整体留待后续独立评估。
 - **影响：** M4 里程碑范围收窄为 tcpdump 被动捕获；iptables/ip6tables
   相关代码本阶段不写（避免半成品风险代码入库）。
+
+## D-034 Body 解码依赖：flate2 + encoding_rs 显式声明（返工 R1）
+
+- **日期：** 2026-12-22（第十一阶段返工，真机用户反馈「Body 乱码」）
+- **问题：** 真机 App 流量的响应体在详情面板显示乱码。定位出四个叠加
+  根因：① chunked 分帧字节（十六进制块长行）直接混进记录文本，且旧
+  「找终止块字节模式」判定会被 body 内恰好出现的 `\r\n0\r\n\r\n`
+  误判提前截断；② `Content-Encoding: gzip` 压缩体未解压（curl/openssl
+  手工测试不带 Accept-Encoding 故未暴露，真实 App 请求普遍带 gzip）；
+  ③ `charset=GBK/GB2312` 页面按 UTF-8 有损转换即乱码；④ 二进制体
+  （图片等）伪装成文本。
+- **备选方案：** 1) 显式声明 flate2 + encoding_rs（两者均已在依赖树中，
+  零新增编译量）；2) 手写 gzip/GBK 解码（重复造轮子，违反依赖纪律的
+  初衷——纪律是防无谓引入，不是禁止使用树中已有库）；3) 只修 chunked
+  不解压不转码（治标不治本，gzip 是乱码主因）。
+- **决定：** 方案 1。flate2 1（已在树：gpui-component→resvg→usvg 传递
+  引入，含 rust_backend/miniz_oxide 纯 Rust 后端，无 C 依赖）；
+  encoding_rs 0.8（已在树：rust-i18n-support→serde-saphyr 传递引入，
+  WHATWG 编码标准实现）。同 D-017 显式声明先例。
+  **注意：** 本决策在用户未答复询问的情况下由代理自主做出（询问已发出
+  但用户未回复），用户验收时可否决——否决则回退到方案 3 并如实标注
+  「gzip 体不支持解码」。
+- **原因：** 零新增编译量（cargo tree -i 确认两库已在树且特性满足）；
+  解码只影响**捕获记录展示**，转发路径全程原始 wire 字节不改写；
+  Brotli 不在树中——不支持则如实标注「暂不支持解码」，不显示压缩乱码
+  （总指令「不能把加密数据伪装成明文」同原则）。
+- **影响：** domain/net_capture.rs 新增 ChunkedDecoder（增量帧解析）与
+  decode_http_body（解帧→解压→charset/UTF-8/GBK→二进制诚实标注）；
+  proxy_service.rs 记录路径改用解码结果（HttpCapture 新增
+  request/response_body_note 字段，serde default 兼容旧导出）；
+  转发 chunked 请求体解帧后以 Content-Length 重发（Transfer-Encoding
+  是逐跳头不转发，旧实现直接透传解码文本会损坏压缩/二进制请求体）。

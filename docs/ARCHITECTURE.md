@@ -562,9 +562,13 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
 
 数据面（代理线程内，全部阻塞 IO + 30s 超时）：
   明文 HTTP（M1）：读请求头（httparse，64KB 上限）→ 读体
-    （Content-Length/chunked/EOF 三形态，MAX_BODY 32MB）→ rebuild_url
+    （Content-Length/chunked/EOF 三形态，MAX_BODY 32MB；chunked 用
+    ChunkedDecoder 增量帧解析，返工 R1）→ rebuild_url
     （绝对形态保留非标端口）→ TcpStream 连上游 → origin-form 重建转发
-    （逐跳头剥离 RFC 2616 13.5.1）→ 读响应 → 原样字节回写客户端 →
+    （逐跳头剥离 RFC 2616 13.5.1；chunked 体解帧后以 Content-Length
+    重发）→ 读响应 → 原样字节回写客户端 → 记录路径独立经
+    decode_http_body（解帧→gzip/deflate 解压→charset/UTF-8/GBK 解码→
+    二进制诚实标注 note，D-034；转发字节与记录解码解耦）→
     record_http（头脱敏 mask_capture_headers）→ send_blocking（满则阻塞
     代理线程 = 天然背压，总指令「高频必须背压+缓冲上限」）
   CONNECT（M2 MITM）：回 200 Established → rustls ServerConnection

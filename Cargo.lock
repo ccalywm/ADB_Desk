@@ -169,6 +169,8 @@ dependencies = [
  "async-channel",
  "async-process",
  "directories",
+ "encoding_rs",
+ "flate2",
  "futures",
  "futures-lite",
  "gpui-kit",

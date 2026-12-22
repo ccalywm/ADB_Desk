@@ -51,3 +51,12 @@ webpki-roots = "1"
 # 有界跨线程 channel（代理 std 线程 → gpui task 回传记录，满则阻塞=背压）；
 # async-channel 已在依赖树中由 async-process/smol 传递引入，显式声明同 D-017
 async-channel = "2"
+# 响应体解码（第十一阶段返工 R1，D-034）：真实 App 流量响应普遍带
+# Content-Encoding: gzip，不解压直接按文本存就是乱码。flate2 已在依赖树中
+# 由 gpui-component→resvg→usvg 传递引入（含 rust_backend/miniz_oxide，
+# 无 C 依赖），显式声明零新增编译量，同 D-017 先例。
+flate2 = "1"
+# 中文页面字符集解码（返工 R1，D-034）：Content-Type charset=GBK/GB2312 的
+# 响应体按 UTF-8 有损转换即乱码。encoding_rs 已在依赖树中由
+# rust-i18n-support→serde-saphyr 传递引入，显式声明零新增编译量。
+encoding_rs = "0.8"

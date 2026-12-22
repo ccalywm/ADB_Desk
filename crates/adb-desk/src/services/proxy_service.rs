@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::domain::net_capture::{
-    content_length, header_get, is_chunked, mask_capture_headers, now_unix_secs,
-    parse_request_head, parse_response_head, rebuild_url, CaptureMode, CaptureRecord,
-    DecryptStatus, HttpCapture, TlsMeta, REQUEST_HEAD_LIMIT,
+    content_length, decode_http_body, dechunk, header_get, is_chunked, mask_capture_headers,
+    now_unix_secs, parse_request_head, parse_response_head, rebuild_url, CaptureMode,
+    CaptureRecord, DecodedBody, DecryptStatus, HttpCapture, TlsMeta, REQUEST_HEAD_LIMIT,
 };
 use crate::services::cert_authority::CertAuthority;
 
@@ -252,23 +252,20 @@ fn handle_plain_http(
 ) {
     let started = Instant::now();
     let timestamp = now_unix_secs();
-    // 读完整个请求体（head_buf 里 head_len 之后是 body 起始）
-    let (req_body, req_body_bytes) = match read_body(&mut client, &head.headers, head_buf, head.head_len) {
-        Ok((body, raw)) => (body, raw),
-        Err(err) => {
-            tracing::debug!("读取明文请求体失败：{err}");
-            return;
-        }
-    };
-    let _ = &req_body_bytes;
+    // 读完整个请求体（head_buf 里 head_len 之后是 body 的原始 wire 字节；
+    // 请求不以 EOF 界定，无长度声明即无体）
+    if let Err(err) = read_body_wire(&mut client, &head.headers, head_buf, head.head_len, false) {
+        tracing::debug!("读取明文请求体失败：{err}");
+        return;
+    }
+    let req_wire = head_buf[head.head_len..].to_vec();
+    // 记录用解码体（解 chunked/gzip/charset；转发仍用原始字节，互不影响）
+    let req_decoded = decode_http_body(&head.headers, &req_wire);
 
     // 解析目标 URL（绝对形态）→ host:port
     let (url, host, path) = rebuild_url(&head.target, &head.headers, false);
     let (upstream_host, upstream_port) = split_host_port(&host, 80);
 
-    // 连接上游并转发（重建为 origin-form 请求）
-    let forward_result = upstream_host.parse::<std::net::IpAddr>().ok();
-    let _ = forward_result;
     let addr = format!("{upstream_host}:{upstream_port}");
     let mut upstream = match TcpStream::connect(&addr) {
         Ok(s) => s,
@@ -282,7 +279,7 @@ fn handle_plain_http(
                 &host,
                 &path,
                 &head.headers,
-                req_body.as_deref(),
+                Some(&req_decoded),
                 None,
                 &[],
                 None,
@@ -298,20 +295,25 @@ fn handle_plain_http(
     let _ = upstream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = upstream.set_write_timeout(Some(IO_TIMEOUT));
 
-    // 重建 origin-form 请求转发（去掉代理特有的绝对 URL 与 Proxy-Connection）
-    if let Err(err) = forward_request(&mut upstream, &head, &upstream_host, req_body.as_deref()) {
+    // 重建 origin-form 请求转发（原始 wire 字节；chunked 请求体解帧后
+    // 以 Content-Length 重发——Transfer-Encoding 是逐跳头不转发）
+    if let Err(err) = forward_request(&mut upstream, &head, &upstream_host, &req_wire) {
         tracing::debug!("转发明文请求失败：{err}");
         let _ = send_502(&mut client);
         return;
     }
 
-    // 读上游响应
+    // 读上游响应（原始字节进 resp_buf，回写客户端原样不动）
     let mut resp_buf = Vec::new();
-    match read_response(&mut upstream, &mut resp_buf) {
-        Ok(Some((resp_head, resp_body))) => {
+    match read_response_into(&mut upstream, &mut resp_buf) {
+        Ok(Some(resp_head)) => {
             // 回写客户端（原样字节）
             let _ = client.write_all(&resp_buf);
             let _ = client.flush();
+            let resp_decoded = decode_http_body(
+                &resp_head.headers,
+                &resp_buf[resp_head.head_len.min(resp_buf.len())..],
+            );
             record_http(
                 &record_tx,
                 timestamp,
@@ -320,10 +322,10 @@ fn handle_plain_http(
                 &host,
                 &path,
                 &head.headers,
-                req_body.as_deref(),
+                Some(&req_decoded),
                 Some(resp_head.status),
                 &resp_head.headers,
-                resp_body.as_deref(),
+                Some(&resp_decoded),
                 started.elapsed(),
                 false,
                 DecryptStatus::Decrypted,
@@ -522,16 +524,20 @@ fn mitm_relay(
             break;
         }
         let req_started = Instant::now();
-        // 读请求体
-        let req_body = match read_body_stream(
+        // 读请求体（原始 wire 字节进 current_buf；请求不以 EOF 界定）
+        if read_body_wire(
             &mut tls_stream,
             &current_head.headers,
             &mut current_buf,
             current_head.head_len,
-        ) {
-            Ok((body, _)) => body,
-            Err(_) => break,
-        };
+            false,
+        )
+        .is_err()
+        {
+            break;
+        }
+        let req_wire = current_buf[current_head.head_len..].to_vec();
+        let req_decoded = decode_http_body(&current_head.headers, &req_wire);
         let (url, host, path) = rebuild_url(&current_head.target, &current_head.headers, true);
 
         // 连真实上游（TLS 客户端）
@@ -548,7 +554,7 @@ fn mitm_relay(
                     &host,
                     &path,
                     &current_head.headers,
-                    req_body.as_deref(),
+                    Some(&req_decoded),
                     None,
                     &[],
                     None,
@@ -562,22 +568,26 @@ fn mitm_relay(
             }
         };
 
-        // 转发请求到上游
-        if let Err(err) = forward_request_stream(&mut upstream, &current_head, &host, req_body.as_deref()) {
+        // 转发请求到上游（原始字节；chunked 解帧后以 Content-Length 重发）
+        if let Err(err) = forward_request_stream(&mut upstream, &current_head, &host, &req_wire) {
             tracing::debug!("MITM 转发失败：{err}");
             let _ = write_502_stream(&mut tls_stream);
             break;
         }
 
-        // 读上游响应
+        // 读上游响应（原始字节，回写客户端原样不动）
         let mut resp_buf = Vec::new();
-        match read_response_stream(&mut upstream, &mut resp_buf) {
-            Ok(Some((resp_head, resp_body))) => {
+        match read_response_stream_into(&mut upstream, &mut resp_buf) {
+            Ok(Some(resp_head)) => {
                 // 回写给客户端（解密后再用我们的服务端 TLS 加密）
                 if tls_stream.write_all(&resp_buf).is_err() {
                     break;
                 }
                 let _ = tls_stream.flush();
+                let resp_decoded = decode_http_body(
+                    &resp_head.headers,
+                    &resp_buf[resp_head.head_len.min(resp_buf.len())..],
+                );
                 record_http(
                     record_tx,
                     timestamp,
@@ -586,10 +596,10 @@ fn mitm_relay(
                     &host,
                     &path,
                     &current_head.headers,
-                    req_body.as_deref(),
+                    Some(&req_decoded),
                     Some(resp_head.status),
                     &resp_head.headers,
-                    resp_body.as_deref(),
+                    Some(&resp_decoded),
                     req_started.elapsed(),
                     true,
                     DecryptStatus::Decrypted,
@@ -653,6 +663,10 @@ fn connect_upstream_tls(
 }
 
 // ---- HTTP 消息读取/转发（明文 TcpStream 与 rustls Stream 两套，逻辑同构）----
+//
+// 读写全程用**原始 wire 字节**（转发路径不做任何改写，客户端拿到什么
+// 字节由上游决定）；记录路径单独经 decode_http_body 解码（chunked 帧/
+// gzip/charset），两者互不影响——「转发正确」与「展示可读」解耦。
 
 /// 响应头解析结果。
 struct ResponseHead {
@@ -661,19 +675,19 @@ struct ResponseHead {
     head_len: usize,
 }
 
-/// 从明文流读响应（头+体），返回解析结果与原始字节（原样回写客户端）。
-fn read_response(
+/// 从明文流读完整响应（头+体原始字节进 raw，供原样回写客户端）。
+fn read_response_into(
     stream: &mut TcpStream,
     raw: &mut Vec<u8>,
-) -> std::io::Result<Option<(ResponseHead, Option<String>)>> {
+) -> std::io::Result<Option<ResponseHead>> {
     read_response_generic(stream, raw)
 }
 
-/// 从 rustls Stream 读响应。
-fn read_response_stream(
+/// 从 rustls Stream 读完整响应。
+fn read_response_stream_into(
     stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     raw: &mut Vec<u8>,
-) -> std::io::Result<Option<(ResponseHead, Option<String>)>> {
+) -> std::io::Result<Option<ResponseHead>> {
     read_response_generic(stream, raw)
 }
 
@@ -681,7 +695,7 @@ fn read_response_stream(
 fn read_response_generic<R: Read>(
     stream: &mut R,
     raw: &mut Vec<u8>,
-) -> std::io::Result<Option<(ResponseHead, Option<String>)>> {
+) -> std::io::Result<Option<ResponseHead>> {
     let mut tmp = [0u8; 8192];
     let head = loop {
         if let Some(h) = parse_response_head(raw) {
@@ -703,91 +717,72 @@ fn read_response_generic<R: Read>(
         }
         raw.extend_from_slice(&tmp[..n]);
     };
-    // 读体
-    let body = read_body_after_head(stream, &head.headers, raw, head.head_len)?;
-    Ok(Some((head, body)))
+    // 读体（204/304 无体；无 Content-Length 且非 chunked 时以 EOF 界定）
+    let eof_delimited = head.status != 204
+        && head.status != 304
+        && content_length(&head.headers).is_none()
+        && !is_chunked(&head.headers);
+    read_body_wire(stream, &head.headers, raw, head.head_len, eof_delimited)?;
+    Ok(Some(head))
 }
 
-/// 读完请求体（明文流），返回 (体文本, 原始体字节)。
-fn read_body(
-    stream: &mut TcpStream,
-    headers: &[(String, String)],
-    buf: &mut Vec<u8>,
-    head_len: usize,
-) -> std::io::Result<(Option<String>, Vec<u8>)> {
-    let body = read_body_after_head(stream, headers, buf, head_len)?;
-    Ok((body, Vec::new()))
-}
-
-/// 从 rustls Stream 读请求体。
-fn read_body_stream(
-    stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-    headers: &[(String, String)],
-    buf: &mut Vec<u8>,
-    head_len: usize,
-) -> std::io::Result<(Option<String>, Vec<u8>)> {
-    let body = read_body_after_head(stream, headers, buf, head_len)?;
-    Ok((body, Vec::new()))
-}
-
-/// 通用：头部之后读 body（buf 已含 head_len 之后的部分体）。
-/// 返回体文本（UTF-8 有损；二进制体由 UI 按 content-kind 决定展示）。
-fn read_body_after_head<R: Read>(
+/// 通用：头部之后把 body 的**原始 wire 字节**读满进 buf（保留原始分帧/
+/// 压缩形态，转发原样不动）。eof_delimited=true 时读到连接关闭为止
+/// （响应无长度声明的 HTTP/1.0 语义；请求路径传 false 防阻塞）。
+fn read_body_wire<R: Read>(
     stream: &mut R,
     headers: &[(String, String)],
     buf: &mut Vec<u8>,
     head_len: usize,
-) -> std::io::Result<Option<String>> {
+    eof_delimited: bool,
+) -> std::io::Result<()> {
     // buf[head_len..] 是已读入的 body 前缀
-    let mut body: Vec<u8> = buf[head_len..].to_vec();
+    let mut wire: Vec<u8> = buf[head_len..].to_vec();
 
     if is_chunked(headers) {
-        // chunked：读到终止块 0\r\n\r\n
+        // chunked：ChunkedDecoder 增量解析判断「帧是否完整」——旧实现按
+        // 字节模式扫终止块，body 恰含 "\r\n0\r\n\r\n" 会误判提前截断，
+        // 且帧字节混进记录文本就是乱码（返工 R1 根因之一）
+        let mut decoder = crate::domain::net_capture::ChunkedDecoder::new();
         let mut tmp = [0u8; 8192];
-        while !ends_with_chunk_terminator(&body) {
-            if body.len() > MAX_BODY {
-                break;
+        decoder.advance(&wire);
+        while !decoder.is_finished() {
+            if wire.len() > MAX_BODY * 2 {
+                break; // wire 帧字节防御上限（解码器另有载荷上限）
             }
             let n = stream.read(&mut tmp)?;
             if n == 0 {
-                break;
+                break; // 对端关闭（EOF 界定，帧不完整由解码器如实标注）
             }
-            body.extend_from_slice(&tmp[..n]);
+            wire.extend_from_slice(&tmp[..n]);
+            decoder.advance(&wire);
         }
     } else if let Some(len) = content_length(headers) {
-        let len = len as usize;
-        while body.len() < len {
-            if body.len() > MAX_BODY {
-                break;
-            }
-            let mut tmp = vec![0u8; (len - body.len()).min(8192)];
+        let len = (len as usize).min(MAX_BODY);
+        while wire.len() < len {
+            let mut tmp = vec![0u8; (len - wire.len()).min(8192)];
             let n = stream.read(&mut tmp)?;
             if n == 0 {
                 break;
             }
-            body.extend_from_slice(&tmp[..n]);
+            wire.extend_from_slice(&tmp[..n]);
         }
-    } else {
-        // 无 Content-Length 且非 chunked：对响应而言读到 EOF（连接关闭界定）
-        // 对请求（GET 等）通常无体，这里不主动读以免阻塞
-        // 由调用方语义决定——请求路径 body 为空即可
+    } else if eof_delimited {
+        let mut tmp = [0u8; 8192];
+        while wire.len() <= MAX_BODY {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&tmp[..n]);
+        }
     }
+    // 无 Content-Length 且非 chunked 的请求（GET 等）：不读体（无体语义），
+    // 已读入前缀原样保留
 
-    // 把读到的 body 追加回 buf（供原样转发）
     buf.truncate(head_len);
-    buf.extend_from_slice(&body);
-
-    if body.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(String::from_utf8_lossy(&body).into_owned()))
-    }
-}
-
-/// 判断 chunked body 是否已到终止块（0\r\n\r\n，允许尾随 trailer）。
-fn ends_with_chunk_terminator(body: &[u8]) -> bool {
-    // 简化判定：包含 "\r\n0\r\n\r\n" 或以 "0\r\n\r\n" 开头
-    body.windows(7).any(|w| w == b"\r\n0\r\n\r\n") || body.starts_with(b"0\r\n\r\n")
+    buf.extend_from_slice(&wire);
+    Ok(())
 }
 
 /// 从 rustls Stream 读下一个请求头（keep-alive 循环）。
@@ -819,14 +814,14 @@ fn read_request_head_stream(
     }
 }
 
-/// 转发请求到明文上游（重建 origin-form）。
+/// 转发请求到明文上游（重建 origin-form，原始 wire 字节体）。
 fn forward_request(
     upstream: &mut TcpStream,
     head: &RequestHead,
     host_header: &str,
-    body: Option<&str>,
+    body_wire: &[u8],
 ) -> std::io::Result<()> {
-    let bytes = build_forward_request(head, host_header, body);
+    let bytes = build_forward_request(head, host_header, body_wire);
     upstream.write_all(&bytes)?;
     upstream.flush()
 }
@@ -836,15 +831,18 @@ fn forward_request_stream(
     upstream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     head: &RequestHead,
     host_header: &str,
-    body: Option<&str>,
+    body_wire: &[u8],
 ) -> std::io::Result<()> {
-    let bytes = build_forward_request(head, host_header, body);
+    let bytes = build_forward_request(head, host_header, body_wire);
     upstream.write_all(&bytes)?;
     upstream.flush()
 }
 
 /// 构建转发的请求字节：origin-form 请求行 + Host 头 + 其余头 + 体。
-fn build_forward_request(head: &RequestHead, host_header: &str, body: Option<&str>) -> Vec<u8> {
+/// body_wire 是原始 wire 字节；chunked 请求体已解帧（逐跳头
+/// Transfer-Encoding 剥离后必须以 Content-Length 重发，否则上游按
+/// 无体解析——返工 R1 修复：旧实现传解码文本会把压缩/二进制体损坏）。
+fn build_forward_request(head: &RequestHead, host_header: &str, body_wire: &[u8]) -> Vec<u8> {
     // origin-form path（绝对 URL 取 path?query）
     let path = if head.target.starts_with("http://") || head.target.starts_with("https://") {
         url::Url::parse(&head.target)
@@ -859,6 +857,19 @@ fn build_forward_request(head: &RequestHead, host_header: &str, body: Option<&st
     } else {
         head.target.clone()
     };
+
+    // chunked 体解帧（转发用 Content-Length 重发）
+    let was_chunked = is_chunked(&head.headers);
+    let body: std::borrow::Cow<'_, [u8]> = if was_chunked {
+        match dechunk(body_wire) {
+            Some(payload) => std::borrow::Cow::Owned(payload),
+            None => std::borrow::Cow::Borrowed(body_wire), // 帧不完整：尽力原样
+        }
+    } else {
+        std::borrow::Cow::Borrowed(body_wire)
+    };
+    // 原 Content-Length 是逐跳语义下 chunked 时不存在的；解帧后补上
+    let has_cl = header_get(&head.headers, "content-length").is_some();
 
     let mut out = format!("{} {} HTTP/1.1\r\n", head.method, path).into_bytes();
     // Host 头：优先用原请求的 Host，否则用目标 host
@@ -876,10 +887,11 @@ fn build_forward_request(head: &RequestHead, host_header: &str, body: Option<&st
         }
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
-    out.extend_from_slice(b"\r\n");
-    if let Some(body) = body {
-        out.extend_from_slice(body.as_bytes());
+    if was_chunked && !body.is_empty() && !has_cl {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&body);
     out
 }
 
@@ -914,7 +926,9 @@ fn should_keep_alive(
 
 // ---- 记录组装（脱敏后经有界 channel 回传，满则阻塞=背压）----
 
-/// 记录 HTTP 捕获（脱敏头 + 阻塞发送到有界 channel）。
+/// 记录 HTTP 捕获（脱敏头 + 解码体 + 阻塞发送到有界 channel）。
+/// req/resp 传解码结果（chunked/gzip/charset 已解，二进制 text=None +
+/// note 如实标注）；尺寸取解码后字节数（展示语义：内容实际大小）。
 #[allow(clippy::too_many_arguments)]
 fn record_http(
     record_tx: &async_channel::Sender<CaptureRecord>,
@@ -924,16 +938,22 @@ fn record_http(
     host: &str,
     path: &str,
     req_headers: &[(String, String)],
-    req_body: Option<&str>,
+    req_body: Option<&DecodedBody>,
     status: Option<u16>,
     resp_headers: &[(String, String)],
-    resp_body: Option<&str>,
+    resp_body: Option<&DecodedBody>,
     duration: Duration,
     is_https: bool,
     decrypt: DecryptStatus,
     peer: Option<SocketAddr>,
     error_note: Option<String>,
 ) {
+    // 错误说明并入响应体 note（UI 详情如实展示；server_addr 保持纯地址语义）
+    let resp_note = match (resp_body.and_then(|b| b.note.clone()), error_note.clone()) {
+        (Some(n), Some(e)) => Some(format!("{n}；{e}")),
+        (None, Some(e)) => Some(e),
+        (n, None) => n,
+    };
     let record = HttpCapture {
         timestamp_unix: timestamp,
         method: method.to_string(),
@@ -941,20 +961,21 @@ fn record_http(
         host: host.to_string(),
         path: path.to_string(),
         request_headers: mask_capture_headers(req_headers.to_vec()),
-        request_body: req_body.map(|s| s.to_string()),
+        request_body: req_body.and_then(|b| b.text.clone()),
+        request_body_note: req_body.and_then(|b| b.note.clone()),
         status,
         response_headers: mask_capture_headers(resp_headers.to_vec()),
-        response_body: resp_body.map(|s| s.to_string()),
+        response_body: resp_body.and_then(|b| b.text.clone()),
+        response_body_note: resp_note,
         duration_ms: duration.as_millis() as u64,
-        request_size: req_body.map(|b| b.len() as u64).unwrap_or(0),
-        response_size: resp_body.map(|b| b.len() as u64).unwrap_or(0),
+        request_size: req_body.map(|b| b.decoded_len as u64).unwrap_or(0),
+        response_size: resp_body.map(|b| b.decoded_len as u64).unwrap_or(0),
         mode: CaptureMode::Proxy,
         decrypt,
         is_https,
         client_addr: peer.map(|p| p.to_string()),
-        server_addr: error_note.clone().or_else(|| Some(host.to_string())),
+        server_addr: Some(host.to_string()),
     };
-    let _ = error_note;
     // 有界 channel：满则阻塞代理线程（背压，总指令要求）
     let _ = record_tx.send_blocking(CaptureRecord::Http(Box::new(record)));
 }

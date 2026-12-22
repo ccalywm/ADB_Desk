@@ -81,14 +81,20 @@ pub struct HttpCapture {
     pub path: String,
     /// 请求头（**存储即脱敏**，总指令 5.9）
     pub request_headers: HeaderList,
-    /// 请求体（None = 无 Body；截断上限由服务层控制）
+    /// 请求体（None = 无 Body 或二进制不可文本展示；已解 chunked/gzip/charset）
     pub request_body: Option<String>,
+    /// 请求体解码说明（二进制标注/解压/字符集回退等如实说明；None = 常规文本）
+    #[serde(default)]
+    pub request_body_note: Option<String>,
     /// 响应状态码（未收到响应为 None）
     pub status: Option<u16>,
     /// 响应头（脱敏存储）
     pub response_headers: HeaderList,
-    /// 响应体
+    /// 响应体（None = 无 Body 或二进制不可文本展示；已解 chunked/gzip/charset）
     pub response_body: Option<String>,
+    /// 响应体解码说明（同 request_body_note）
+    #[serde(default)]
+    pub response_body_note: Option<String>,
     /// 耗时（毫秒；从收到请求首字节到响应完成）
     pub duration_ms: u64,
     /// 请求/响应字节数
@@ -315,6 +321,346 @@ pub fn is_chunked(headers: &[(String, String)]) -> bool {
     header_get(headers, "transfer-encoding")
         .map(|v| v.to_lowercase().contains("chunked"))
         .unwrap_or(false)
+}
+
+// ---- Body 解码（返工 R1：乱码根因修复）----
+//
+// 真实 App 响应普遍是 chunked 分帧 + Content-Encoding: gzip，旧实现把
+// 分帧字节（十六进制块长行）与压缩二进制直接 from_utf8_lossy 存进记录，
+// 用户看到的就是乱码。解码链：解 chunked 帧 → 解压（gzip/deflate；
+// Brotli 依赖树没有，如实标注不支持）→ 按声明 charset / UTF-8 / GBK
+// 回退解码 → 二进制内容诚实标注（不伪装成文本，总指令 5.4 同原则）。
+// 纯函数无 gpui 依赖，可独立单测。
+
+/// 解码后 Body 载荷上限（与代理 MAX_BODY 同量级；防解压炸弹）。
+pub const MAX_BODY_DECODE: usize = 32 * 1024 * 1024;
+
+/// chunked 传输分帧增量解码器（RFC 7230：chunked-body = *chunk
+/// last-chunk trailer-part CRLF）。随读到的字节推进（advance 传**累计**
+/// wire 字节，内部记住解析位置，全程 O(n)），代理读循环用它判断
+/// 「帧是否完整、还要不要继续读」。
+#[derive(Debug, Default)]
+pub struct ChunkedDecoder {
+    /// 已解析到的位置
+    pos: usize,
+    /// 已读到终止块（0 长块），后续字节是 trailer-part + 最终 CRLF
+    in_trailer: bool,
+    /// 拼接出的分块载荷
+    out: Vec<u8>,
+    complete: bool,
+    malformed: bool,
+    truncated: bool,
+}
+
+impl ChunkedDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 推进解析（wire = 迄今读到的全部 body 字节；可重复调用，
+    /// 从上次位置继续，数据不足时原地等待）。
+    pub fn advance(&mut self, wire: &[u8]) {
+        if self.complete || self.malformed {
+            return;
+        }
+        let mut pos = self.pos;
+        loop {
+            if self.in_trailer {
+                // last-chunk 之后是 trailer-part（*( field-line CRLF )）
+                // 再跟最终 CRLF；无 trailer 时即 "0\r\n\r\n"
+                if wire.len() >= pos + 2 && &wire[pos..pos + 2] == b"\r\n" {
+                    self.complete = true;
+                    pos += 2;
+                    break;
+                }
+                match find_crlf(&wire[pos..]) {
+                    Some(le) => pos += le + 2, // 跳过一条 trailer 行
+                    None => break,             // 数据未齐，等更多
+                }
+                continue;
+            }
+            // 块起点：数据不足时必须回退到这里（pos 不能停在块长行之后，
+            // 否则下次 advance 会把块数据误当十六进制块长解析）
+            let chunk_start = pos;
+            // chunk-size 行（允许 chunk-ext：分号后扩展，忽略）
+            let Some(line_end) = find_crlf(&wire[pos..]) else {
+                break; // 行未完整，等更多数据
+            };
+            let line = &wire[pos..pos + line_end];
+            let size_field = match line.iter().position(|b| *b == b';') {
+                Some(i) => &line[..i],
+                None => line,
+            };
+            let Some(size) = parse_hex_usize(size_field) else {
+                self.malformed = true;
+                break;
+            };
+            pos += line_end + 2;
+            if size == 0 {
+                self.in_trailer = true;
+                continue;
+            }
+            if wire.len() < pos + size + 2 {
+                pos = chunk_start; // 块数据未完整：回退等更多
+                break;
+            }
+            if &wire[pos + size..pos + size + 2] != b"\r\n" {
+                self.malformed = true;
+                break;
+            }
+            if self.out.len() + size > MAX_BODY_DECODE {
+                // 载荷超上限：只取到上限（截断如实标注），帧继续解析
+                let take = MAX_BODY_DECODE.saturating_sub(self.out.len());
+                self.out.extend_from_slice(&wire[pos..pos + take]);
+                self.truncated = true;
+            } else {
+                self.out.extend_from_slice(&wire[pos..pos + size]);
+            }
+            pos += size + 2;
+        }
+        self.pos = pos;
+    }
+
+    /// complete 或 malformed 都意味着「不用再等更多数据」。
+    pub fn is_finished(&self) -> bool {
+        self.complete || self.malformed
+    }
+
+    /// 载荷超上限被截断。
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// 拼接后的分块载荷（仅 complete 且非 malformed 时有效）。
+    pub fn payload(&self) -> Option<&[u8]> {
+        if self.complete && !self.malformed {
+            Some(&self.out)
+        } else {
+            None
+        }
+    }
+}
+
+/// 一次性解 chunked 帧（完整且合法返回载荷；不完整/非法返回 None）。
+pub fn dechunk(wire: &[u8]) -> Option<Vec<u8>> {
+    let mut d = ChunkedDecoder::new();
+    d.advance(wire);
+    d.payload().map(|p| p.to_vec())
+}
+
+fn find_crlf(data: &[u8]) -> Option<usize> {
+    data.windows(2).position(|w| w == b"\r\n")
+}
+
+fn parse_hex_usize(field: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(field).ok()?.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::from_str_radix(s, 16).ok()
+}
+
+/// Body 解码结果（text=None 表示二进制或不可文本展示；note 为如实
+/// 解码说明，UI 原样展示，绝不把不可读内容伪装成明文）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecodedBody {
+    pub text: Option<String>,
+    pub note: Option<String>,
+    /// 原始 wire 字节数（传输量统计用）
+    pub raw_len: usize,
+    /// 解码后字节数（解压/解帧后的实际内容大小）
+    pub decoded_len: usize,
+}
+
+/// 解码 HTTP Body 用于记录展示：解 chunked 帧 → 解压 Content-Encoding →
+/// charset/UTF-8/GBK 解码 → 二进制诚实标注。
+/// **只影响捕获记录，不影响转发**——代理回写客户端/上游的仍是原始字节。
+pub fn decode_http_body(headers: &HeaderList, wire: &[u8]) -> DecodedBody {
+    if wire.is_empty() {
+        return DecodedBody::default();
+    }
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1) chunked 分帧
+    let mut payload: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(wire);
+    if is_chunked(headers) {
+        let mut d = ChunkedDecoder::new();
+        d.advance(wire);
+        match d.payload() {
+            Some(p) => {
+                if d.is_truncated() {
+                    notes.push(format!(
+                        "Body 超过 {} 上限，已截断",
+                        crate::domain::file::human_size(MAX_BODY_DECODE as u64)
+                    ));
+                }
+                payload = std::borrow::Cow::Owned(p.to_vec());
+            }
+            None => notes.push("chunked 分帧不完整，按原始字节解码".to_string()),
+        }
+    }
+
+    // 2) Content-Encoding 解压
+    let ce = header_get(headers, "content-encoding")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !ce.is_empty() && ce != "identity" {
+        if ce.contains("br") {
+            return DecodedBody {
+                text: None,
+                note: Some(format!(
+                    "响应为 Brotli 压缩，本版本暂不支持解码（压缩体 {} 字节）",
+                    payload.len()
+                )),
+                raw_len: wire.len(),
+                decoded_len: payload.len(),
+            };
+        }
+        if ce.contains("gzip") || ce.contains("x-gzip") {
+            match gunzip(&payload) {
+                Some(v) => payload = std::borrow::Cow::Owned(v),
+                None => notes.push("gzip 解压失败，按原始内容展示".to_string()),
+            }
+        } else if ce.contains("deflate") {
+            // deflate 历史歧义：zlib 包装或裸 raw，两种都试
+            match inflate_zlib(&payload).or_else(|| inflate_raw(&payload)) {
+                Some(v) => payload = std::borrow::Cow::Owned(v),
+                None => notes.push("deflate 解压失败，按原始内容展示".to_string()),
+            }
+        }
+    }
+
+    // 3) 内容类型判定：Content-Type 明确声明二进制（image/* 等）时不再
+    //    尝试文本解码；声明文本或未声明/嗅探的走解码链
+    let ct = header_get(headers, "content-type");
+    let declared_binary = matches!(
+        crate::domain::api_debug::classify_content(ct, &payload),
+        crate::domain::api_debug::ContentKind::Binary
+    ) && ct
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            !c.is_empty() && !c.contains("octet-stream")
+        })
+        .unwrap_or(false);
+    let sizes = (wire.len(), payload.len());
+    if declared_binary {
+        notes.push(format!(
+            "二进制内容（{}），{} 字节，不以文本展示",
+            ct.unwrap_or("未知类型"),
+            payload.len()
+        ));
+        return DecodedBody {
+            text: None,
+            note: Some(notes.join("；")),
+            raw_len: sizes.0,
+            decoded_len: sizes.1,
+        };
+    }
+
+    // 4) 文本解码链：声明 charset → UTF-8 → GBK 回退（中文页面常见）
+    match decode_text(&payload, ct.and_then(extract_charset), &mut notes) {
+        Some(text) => DecodedBody {
+            text: Some(text),
+            note: if notes.is_empty() {
+                None
+            } else {
+                Some(notes.join("；"))
+            },
+            raw_len: sizes.0,
+            decoded_len: sizes.1,
+        },
+        None => {
+            notes.push(format!(
+                "二进制内容（{}），{} 字节，不以文本展示",
+                ct.unwrap_or("未知类型"),
+                payload.len()
+            ));
+            DecodedBody {
+                text: None,
+                note: Some(notes.join("；")),
+                raw_len: sizes.0,
+                decoded_len: sizes.1,
+            }
+        }
+    }
+}
+
+/// Content-Type 中提取 charset 参数值。
+fn extract_charset(ct: &str) -> Option<String> {
+    ct.split(';')
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            if k.trim().eq_ignore_ascii_case("charset") {
+                Some(v.trim().trim_matches('"').to_string())
+            } else {
+                None
+            }
+        })
+}
+
+/// 文本解码链：声明 charset（WHATWG 标签表）→ UTF-8 严格 → GBK 回退。
+/// 全部失败返回 None（按二进制处理）。非 UTF-8 解码成功时追加如实说明。
+fn decode_text(bytes: &[u8], charset: Option<String>, notes: &mut Vec<String>) -> Option<String> {
+    if let Some(cs) = &charset {
+        if let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes()) {
+            let (text, _, had_errors) = enc.decode(bytes);
+            if !had_errors {
+                if !enc.name().eq_ignore_ascii_case("utf-8") {
+                    notes.push(format!("按声明字符集 {} 解码", enc.name()));
+                }
+                return Some(text.into_owned());
+            }
+            notes.push(format!("声明字符集 {cs} 解码失败，回退 UTF-8/GBK"));
+        } else {
+            notes.push(format!("未知字符集声明 {cs}，回退 UTF-8/GBK"));
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_string());
+    }
+    // GBK 回退：无 charset 声明的中文页面（GB2312/GBK 常被漏标）
+    let (text, _, had_errors) = encoding_rs::GBK.decode(bytes);
+    if !had_errors {
+        notes.push("按 GBK 解码（未声明字符集）".to_string());
+        return Some(text.into_owned());
+    }
+    None
+}
+
+fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    // MultiGzDecoder 兼容多成员拼接；take 上限防解压炸弹
+    let mut d = flate2::read::MultiGzDecoder::new(data).take(MAX_BODY_DECODE as u64 + 1);
+    let r = d.read_to_end(&mut out);
+    if out.is_empty() && r.is_err() {
+        return None;
+    }
+    if out.len() > MAX_BODY_DECODE {
+        out.truncate(MAX_BODY_DECODE);
+    }
+    Some(out)
+}
+
+fn inflate_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let mut d = flate2::read::ZlibDecoder::new(data).take(MAX_BODY_DECODE as u64 + 1);
+    if d.read_to_end(&mut out).is_err() && out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn inflate_raw(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let mut d = flate2::read::DeflateDecoder::new(data).take(MAX_BODY_DECODE as u64 + 1);
+    if d.read_to_end(&mut out).is_err() && out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 /// 重建完整 URL：明文代理的绝对 target 原样；否则 scheme://host + target。
@@ -549,6 +895,10 @@ pub fn export_capture_har(records: &[&CaptureRecord]) -> String {
                     "timings": { "send": 0, "wait": h.duration_ms as i64, "receive": 0 },
                     "_captureMode": h.mode.label(),
                     "_decryptStatus": h.decrypt.label(),
+                    // 解码说明（二进制/gzip 失败/截断等；text 为空时消费方
+                    // 可据此知道原因，返工 R1）
+                    "_requestBodyNote": h.request_body_note.clone().unwrap_or_default(),
+                    "_responseBodyNote": h.response_body_note.clone().unwrap_or_default(),
                 }))
             }
             _ => None,
@@ -729,9 +1079,11 @@ mod tests {
             path: "/x".into(),
             request_headers: vec![],
             request_body: None,
+            request_body_note: None,
             status: Some(200),
             response_headers: vec![],
             response_body: None,
+            response_body_note: None,
             duration_ms: 5,
             request_size: 10,
             response_size: 20,
@@ -800,9 +1152,11 @@ mod tests {
                 path: "/".into(),
                 request_headers: vec![],
                 request_body: None,
+                request_body_note: None,
                 status: Some(status),
                 response_headers: vec![],
                 response_body: body.map(|b| b.to_string()),
+                response_body_note: None,
                 duration_ms: 1,
                 request_size: 0,
                 response_size: 0,
@@ -898,9 +1252,11 @@ mod tests {
             path: "/x".into(),
             request_headers: vec![("Authorization".into(), "Bea***lue".into())],
             request_body: Some("{}".into()),
+            request_body_note: None,
             status: Some(201),
             response_headers: vec![("Content-Type".into(), "application/json".into())],
             response_body: Some(r#"{"ok":1}"#.into()),
+            response_body_note: None,
             duration_ms: 42,
             request_size: 2,
             response_size: 8,
@@ -955,5 +1311,131 @@ mod tests {
         assert_eq!(s, "\"captured_not_decrypted\"");
         let back: DecryptStatus = serde_json::from_str(&s).unwrap();
         assert_eq!(back, DecryptStatus::CapturedNotDecrypted);
+    }
+
+    // ---- Body 解码（返工 R1：乱码根因回归）----
+
+    fn hl(pairs: &[(&str, &str)]) -> HeaderList {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn chunked解码_基本与增量() {
+        // 基本：两块 + 终止块
+        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(dechunk(wire).unwrap(), b"hello world");
+
+        // 增量推进（模拟代理逐次读到部分字节）
+        let mut d = ChunkedDecoder::new();
+        d.advance(b"5\r\nhel");
+        assert!(!d.is_finished());
+        assert!(d.payload().is_none());
+        d.advance(b"5\r\nhello\r\n6\r\n world\r\n0\r\n");
+        assert!(!d.is_finished()); // 缺最终 CRLF
+        d.advance(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        assert!(d.is_finished());
+        assert_eq!(d.payload().unwrap(), b"hello world");
+
+        // chunk-ext 忽略 + trailer 行
+        let wire2 = b"3;ext=1\r\nabc\r\n0\r\nX-Trailer: v\r\n\r\n";
+        assert_eq!(dechunk(wire2).unwrap(), b"abc");
+
+        // 十六进制大写块长
+        assert_eq!(dechunk(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(), b"0123456789");
+
+        // 非法块长 → malformed（不产出载荷）
+        let mut bad = ChunkedDecoder::new();
+        bad.advance(b"zz\r\nabc\r\n0\r\n\r\n");
+        assert!(bad.is_finished());
+        assert!(bad.payload().is_none());
+    }
+
+    #[test]
+    fn chunked解码_体内含伪终止序列不误判() {
+        // 回归：旧字节模式扫描会被 body 中的 "\r\n0\r\n\r\n" 误判提前截断；
+        // 帧解析按块长驱动，内容不影响判定
+        let payload = b"line1\r\n0\r\n\r\nline2";
+        let mut wire = format!("{:X}\r\n", payload.len()).into_bytes();
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(dechunk(&wire).unwrap(), payload);
+    }
+
+    #[test]
+    fn body解码_gzip解压() {
+        use std::io::Write as _;
+        let text = r#"{"code":0,"msg":"成功","data":[1,2,3]}"#;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(text.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let headers = hl(&[
+            ("Content-Type", "application/json"),
+            ("Content-Encoding", "gzip"),
+        ]);
+        let d = decode_http_body(&headers, &gz);
+        assert_eq!(d.text.as_deref(), Some(text));
+        assert_eq!(d.raw_len, gz.len());
+        assert_eq!(d.decoded_len, text.len());
+
+        // chunked + gzip 组合（真实 App 常见形态）
+        let mut wire = format!("{:X}\r\n", gz.len()).into_bytes();
+        wire.extend_from_slice(&gz);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let headers2 = hl(&[
+            ("Content-Type", "application/json"),
+            ("Content-Encoding", "gzip"),
+            ("Transfer-Encoding", "chunked"),
+        ]);
+        let d2 = decode_http_body(&headers2, &wire);
+        assert_eq!(d2.text.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn body解码_charset_gbk回退() {
+        // GBK 编码中文（「你好，世界」）
+        let (gbk, _, _) = encoding_rs::GBK.encode("你好，世界");
+        // 显式声明 charset=GBK
+        let headers = hl(&[("Content-Type", "text/html; charset=GBK")]);
+        let d = decode_http_body(&headers, &gbk);
+        assert_eq!(d.text.as_deref(), Some("你好，世界"));
+        // 未声明 charset 的 GBK 字节 → UTF-8 失败后 GBK 回退
+        let headers2 = hl(&[("Content-Type", "text/html")]);
+        let d2 = decode_http_body(&headers2, &gbk);
+        assert_eq!(d2.text.as_deref(), Some("你好，世界"));
+        assert!(d2.note.as_deref().unwrap().contains("GBK"));
+    }
+
+    #[test]
+    fn body解码_二进制诚实标注() {
+        // PNG 魔数 + 随机二进制：text=None，note 说明字节数（不伪装明文）
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0u8, 255u8, 1u8, 254u8][..]);
+        let headers = hl(&[("Content-Type", "image/png")]);
+        let d = decode_http_body(&headers, &png);
+        assert!(d.text.is_none());
+        let note = d.note.unwrap();
+        assert!(note.contains("二进制"), "note={note}");
+        assert!(note.contains("image/png"), "note={note}");
+
+        // Brotli 不支持：如实标注（不显示压缩乱码）
+        let headers_br = hl(&[
+            ("Content-Type", "text/html"),
+            ("Content-Encoding", "br"),
+        ]);
+        let d_br = decode_http_body(&headers_br, b"compressed-bytes");
+        assert!(d_br.text.is_none());
+        assert!(d_br.note.unwrap().contains("Brotli"));
+    }
+
+    #[test]
+    fn body解码_普通utf8透传() {
+        let headers = hl(&[("Content-Type", "application/json; charset=utf-8")]);
+        let d = decode_http_body(&headers, r#"{"中文":"值"}"#.as_bytes());
+        assert_eq!(d.text.as_deref(), Some(r#"{"中文":"值"}"#));
+        assert!(d.note.is_none()); // 常规路径无说明
     }
 }
