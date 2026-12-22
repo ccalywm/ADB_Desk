@@ -61,7 +61,13 @@ ADB_Desk/
             │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
             │   ├── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
             │   ├── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
-            │   └── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ ChunkedDecoder/decode_http_body（chunked/gzip/charset 解码，返工 R1）+ decode_url_for_display/split_query_params（URL 显示解码，返工 R2）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
+            │   ├── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ ChunkedDecoder/decode_http_body（chunked/gzip/charset 解码，返工 R1）+ decode_url_for_display/split_query_params（URL 显示解码，返工 R2）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
+            │   ├── pcap.rs          # pcap 流增量解析（大小端 magic/Ethernet/RawIP/SLL/Null 链路层/IPv4/TCP 段；污染流如实计数，M4）
+            │   ├── tcp_stream.rs    # TCP 流重组（五元组 FlowKey 规范化/中途接入任意基准 seq/乱序缓存连锁冲刷/重传去重/seq 回绕/方向判定 SYN 权威+首见载荷启发/有界，M4）
+            │   ├── mqtt.rs          # MQTT 14 类报文增量解析（粘包/分片/remaining length 变长/中途接入重同步/CONNECT 凭据字段刻意不落记录，M3）
+            │   ├── http_stream.rs   # 被动方向 HTTP 流解析（上行请求/下行响应/keep-alive/EOF 界定 finish 冲刷/中途接入特征扫描重同步，M4）
+            │   ├── tls_hello.rs     # TLS ClientHello 明文探测（SNI/ALPN；TLS 流只记元数据不解密，M4）
+            │   └── root_capture.rs  # RootCapturePipeline：pcap→流重组→协议分派（MQTT 端口/TLS 特征/HTTP）→CaptureRecord(Tcpdump)；请求响应顺序配对/孤立响应如实标注/统计可观测（M4）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
@@ -620,6 +626,79 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
   脱敏存储（与第十阶段同规则）。
 
+### 3.4i Root tcpdump 被动抓包数据流（network_monitor_service.rs + domain 六模块，第十一阶段 M4+M3）
+
+```
+启动监控（Root 模式，D-033 被动抓包，零防火墙改动）：
+  能力前置检查（su -c id / which tcpdump，缺失则中文报错拒绝启动）
+  → 接口选择：`ip -o -4 addr show` 只取有 IPv4 的数据接口（parse_interfaces
+    过滤 lo/127.；真机踩坑修复——`ip -o link show` 下 dummy0 排 eth0 前
+    被误选抓到零流量）；接口名字符集校验（防注入）
+  → cleanup_stale_pidfile（回收上次崩溃遗留的孤儿 tcpdump，按 pidfile 精确 kill）
+  → 快照设备端已有 tcpdump PID（preexisting，停止时差集兜底用）
+  → spawn_streaming：`adb -s <serial> exec-out su -c 'echo $$ > <pidfile>;
+    exec tcpdump -i <iface> -U -w - -s 0 "tcp and not port 5555" 2>/dev/null'`
+    · exec 换进程 PID 不变 → pidfile 精确记录 tcpdump PID（真机验证一致）
+    · BPF `not port 5555` 排除 adb 无线调试反馈环（真机 0 条 5555 流量）
+    · **设备端 2>/dev/null 必须**：tcpdump 的 stderr 提示文本会污染 stdout
+      二进制流（真机踩坑，pcap 解析器 malformed 检测拒收污染流）
+  → 消费任务（gpui task，代际号防竞态）：StreamChunk::Stdout(pcap 字节块)
+    → RootCapturePipeline.feed（4KB 块增量）→ CaptureRecord 入有界缓存
+
+RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
+  PcapStreamParser（pcap.rs：增量解帧，大小端 magic/Ethernet/IPv4/TCP，
+    任意边界切分，异常 incl_len 如实计数）
+  → IpPacket（protocol!=6 跳过：UDP SIP 等非 HTTP/MQTT 范围外）
+  → parse_tcp → TcpFlowTable（tcp_stream.rs：五元组 FlowKey 规范化双向同键、
+    **中途接入**任意基准 seq（真机取证：tcpdump 启动时连接早已建立）、
+    乱序缓存连锁冲刷/重传去重/seq 回绕、方向判定 SYN 权威+首见载荷启发、
+    每方向有界 512 段/2MB 超限丢最旧+计数）
+  → 每流协议分派（首见判定 + 流状态）：
+     · MQTT 端口（用户配置+标准 1883）→ MqttStreamParser（mqtt.rs：14 类
+       报文/粘包/分片/remaining 变长/中途接入重同步；CONNECT 凭据字段
+       刻意不解析不落记录）→ MqttCapture
+     · TLS（looks_like_tls 首段上行）→ probe_client_hello（tls_hello.rs：
+       SNI/ALPN）→ TlsMeta（decrypt=NotViaProxy，**只记元数据不解密**，
+       红线「加密数据不伪装明文」）；后续字节忽略
+     · 其余 → HttpStreamParser（http_stream.rs：上行请求/下行响应，
+       keep-alive 顺序配对、中途接入特征扫描重同步、EOF 界定 finish 冲刷、
+       204/304 无体）→ 请求响应配对 → HttpCapture（CaptureMode::Tcpdump，
+       body 经 decode_http_payload 解 gzip/charset——复用返工 R1 解码链）
+  → 流关闭（FIN/RST+缓存空）冲刷 EOF 响应+未配对请求，清理该流解析器；
+    抓包停止 finish_all 冲刷全部流（最后一批不丢）
+
+停止/退出清理（D-035 pidfile 三重保险）：
+  正常停止/进程退出：kill 本地 adb + 设备端 cleanup_tcpdump
+    （pidfile 精确 kill+删文件，差集兜底 pidfile 缺失场景）
+  应用崩溃（Drop 不执行/异常退出）：下次启动 cleanup_stale_pidfile 回收孤儿
+  Drop 兜底：sync_kill_tcpdump_by_pidfile（std Command 同步有界，try_wait
+    轮询 3 秒上限防卡退出）
+  真机三场景验证：正常停止/WM_CLOSE 抓包中退出 → 设备端 0 残留；
+  taskkill /F 崩溃 → 孤儿残留 + 重启 stale 回收成功（日志「已清理上次
+  抓包残留进程：[25986]」）
+```
+
+- **真机实证杀本地 adb 不杀设备端 tcpdump**（su -c 派生进程脱离 adb 会话；
+  `-w -` 写 stdout 时本地管道关闭 tcpdump 也不因 SIGPIPE 退出）——这是
+  pidfile 精确清理的根本原因（差集在「启动后其它工具又起 tcpdump」时会
+  误杀，pidfile 无此问题）。
+- 与代理模式记录并入统一 CaptureRecord 模型（CaptureMode::Tcpdump 区分
+  来源），UI 列表/详情/过滤/导出**不分裂**（总指令 5.7）；MQTT 详情面板
+  （Broker/ClientID/方向/报文类型/Topic/QoS/Retain/DUP/Payload 美化+复制）、
+  列表行（报文类型+方向箭头/Topic/耗时）由本阶段实装数据源。
+- 能力边界横幅常驻页面顶部（总指令 5.3）：全局代理 ≠ 全部流量；原生
+  socket/直连 TCP 不经代理；Android 7+ 应用默认不信任用户 CA；Pinning/
+  HTTP3/QUIC 无法捕获。**真机诊断实证（返工 R2）**：目标医护 App
+  （com.itc.medicalcare）并发持有 MQTT 1883、绕过全局代理的直连明文
+  HTTP :80、UDP SIP 5060 三类连接——前两类是「大部分接口抓不到」的
+  结构性来源，**已由 M4 Root tcpdump 被动抓包覆盖**（真机验证 MQTT 全
+  报文 + 直连 HTTP 请求响应完整捕获）；UDP SIP 语音非 HTTP/MQTT，本工具
+  范围外。Root 模式覆盖代理模式看不见的直连 HTTP/明文 MQTT，代理模式
+  覆盖可解密 HTTPS——两模式互补，用户按场景选择。
+- CA 私钥仅本机（config 目录，不上传不导出——「导出 CA 证书」只含公钥
+  证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
+  脱敏存储（与第十阶段同规则）。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -813,8 +892,11 @@ NetworkMonitorView(实体页) ──► NetworkMonitorService(Entity, Root 长�
         ├──► CertAuthority(rcgen CA 生成/持久化/按 SNI 签发叶子)
         ├──► ProxyServer(独立 std 阻塞线程代理：明文 HTTP + CONNECT MITM，
         │    rustls；有界 async-channel 记录回传服务消费任务)
-        └──► AdbService(settings put/get global http_proxy 设置/恢复设备代理
-             + probe_capability 能力探测，M4 前置)
+        ├──► AdbService(settings put/get global http_proxy 设置/恢复设备代理
+        │    + probe_capability 能力探测 + exec-out 流式 tcpdump，M4)
+        └──► RootCapturePipeline(M4 被动抓包管线，domain 纯函数：
+             pcap 解帧 → TcpFlowTable 流重组 → MQTT/HTTP/TLS ClientHello
+             协议分派 → CaptureRecord(Tcpdump) 统一模型)
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，
@@ -860,8 +942,11 @@ NetworkMonitorView(实体页) ──► NetworkMonitorService(Entity, Root 长�
 - NetworkMonitorService 由 Root 长驻持有（Entity，阶段十一）：**监控会话
   跨页面存活**（与 TransferCenter/ScrcpyService 同语义，区别于 Logcat
   的会话随页面激活——代理中断会丢流量）；记录缓存有界 5000、channel
-  有界 512（背压）；设备代理设置/恢复经 AdbService（原值保存、空值归一
-  `:0`、异常退出 Drop 兜底）；设备断开由 Root observe 回调联动
+  有界 512（背压）；**双模式互斥**（Standard 代理 / Root tcpdump，同一
+  时刻只运行一种）：代理模式设备代理设置/恢复经 AdbService（原值保存、
+  空值归一 `:0`、异常退出 Drop 兜底），Root 模式 spawn_streaming 拉起
+  `adb exec-out su -c tcpdump` 流式 pcap → RootCapturePipeline 解析入库
+  （pidfile 三重清理，D-035）；设备断开由 Root observe 回调联动
   on_device_disconnected 停止；NetworkMonitorView 是其唯一订阅者
-  （Changed 事件驱动）。见 3.4h。
+  （Changed 事件驱动）。见 3.4h（代理）/ 3.4i（Root 抓包）。
 - 模块间通过服务接口交互，禁止页面直接互相持有状态。

@@ -439,6 +439,12 @@ impl ChunkedDecoder {
             None
         }
     }
+
+    /// 已消费的 wire 字节数（帧完整时 = 终止块后的位置；流解析器用它
+    /// 精确定位 pipelined 后续报文的起点，不能拿整个缓冲当消费长度）。
+    pub fn consumed_len(&self) -> usize {
+        self.pos
+    }
 }
 
 /// 一次性解 chunked 帧（完整且合法返回载荷；不完整/非法返回 None）。
@@ -475,6 +481,7 @@ pub struct DecodedBody {
 /// 解码 HTTP Body 用于记录展示：解 chunked 帧 → 解压 Content-Encoding →
 /// charset/UTF-8/GBK 解码 → 二进制诚实标注。
 /// **只影响捕获记录，不影响转发**——代理回写客户端/上游的仍是原始字节。
+/// 入参 wire 为原始 body 字节（可能含 chunked 帧）。
 pub fn decode_http_body(headers: &HeaderList, wire: &[u8]) -> DecodedBody {
     if wire.is_empty() {
         return DecodedBody::default();
@@ -499,8 +506,30 @@ pub fn decode_http_body(headers: &HeaderList, wire: &[u8]) -> DecodedBody {
             None => notes.push("chunked 分帧不完整，按原始字节解码".to_string()),
         }
     }
+    let raw_len = wire.len();
+    decode_http_payload_inner(headers, &payload, raw_len, notes)
+}
 
+/// 解码**已解帧**的 HTTP body 载荷（被动抓包路径用：http_stream 已完成
+/// chunked 解帧，此处只做解压+charset+二进制判定）。raw_len 为原始 wire
+/// 字节数（统计展示用；被动路径传解帧前的重组字节数）。
+pub fn decode_http_payload(headers: &HeaderList, payload: &[u8], raw_len: usize) -> DecodedBody {
+    if payload.is_empty() {
+        return DecodedBody::default();
+    }
+    decode_http_payload_inner(headers, payload, raw_len, Vec::new())
+}
+
+/// 解码主体（解压 → 二进制判定 → 文本解码），decode_http_body 与
+/// decode_http_payload 共用（单一实现）。
+fn decode_http_payload_inner(
+    headers: &HeaderList,
+    payload_in: &[u8],
+    raw_len: usize,
+    mut notes: Vec<String>,
+) -> DecodedBody {
     // 2) Content-Encoding 解压
+    let mut payload: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(payload_in);
     let ce = header_get(headers, "content-encoding")
         .unwrap_or("")
         .trim()
@@ -513,7 +542,7 @@ pub fn decode_http_body(headers: &HeaderList, wire: &[u8]) -> DecodedBody {
                     "响应为 Brotli 压缩，本版本暂不支持解码（压缩体 {} 字节）",
                     payload.len()
                 )),
-                raw_len: wire.len(),
+                raw_len,
                 decoded_len: payload.len(),
             };
         }
@@ -543,7 +572,7 @@ pub fn decode_http_body(headers: &HeaderList, wire: &[u8]) -> DecodedBody {
             !c.is_empty() && !c.contains("octet-stream")
         })
         .unwrap_or(false);
-    let sizes = (wire.len(), payload.len());
+    let sizes = (raw_len, payload.len());
     if declared_binary {
         notes.push(format!(
             "二进制内容（{}），{} 字节，不以文本展示",

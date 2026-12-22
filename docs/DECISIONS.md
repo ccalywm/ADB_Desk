@@ -735,3 +735,36 @@
   request/response_body_note 字段，serde default 兼容旧导出）；
   转发 chunked 请求体解帧后以 Content-Length 重发（Transfer-Encoding
   是逐跳头不转发，旧实现直接透传解码文本会损坏压缩/二进制请求体）。
+
+## D-035 M4 Root tcpdump 被动抓包：进程生命周期与 pidfile 精确清理
+
+- **日期：** 2026-12-22（第十一阶段 M4，用户 MQTT 无法监听反馈驱动）
+- **问题：** Root 模式 `adb exec-out su -c 'tcpdump -w -'` 长驻抓包的设备端
+  进程如何可靠清理。**真机实验实证**（非推测）：① 杀本地 adb 客户端
+  **不会**杀设备端 tcpdump（su -c 派生进程脱离 adb 会话）；② `-w -` 写
+  stdout 时本地管道关闭，tcpdump 也**不因 SIGPIPE 退出**（实测杀本地 adb
+  5 秒后设备端 PID 仍在）；③ 应用异常退出（taskkill /F）必然遗留设备端
+  孤儿。若不清理 → 违反总指令「无僵尸进程/退出释放」与验收标准「代理
+  配置与防火墙规则恢复零残留」。
+- **备选方案：** 1) PID 差集（启动前快照 pidof tcpdump，停止时只杀新增）；
+  2) **pidfile**（`echo $$ > /data/local/tmp/adbdesk_tcpdump_<serial>.pid;
+  exec tcpdump ...`——exec 换进程 PID 不变，文件精确记录自建进程 PID）；
+  3) killall tcpdump（否决：误杀其它工具的抓包进程，违反「只删自建」）。
+- **决定：** pidfile 为主 + 差集兜底 + stale 回收三重保险：
+  - 正常停止/抓包进程退出：按 pidfile 精确 kill + 删文件；差集兜底
+    （pidfile 写入失败时，如 su 拒写 /data/local/tmp）；
+  - 应用崩溃（Drop 不执行或异常退出）：下次启动 `cleanup_stale_pidfile`
+    按上次遗留的 pidfile 回收孤儿（真机验证：taskkill /F 后重启，日志
+    「已清理上次抓包残留进程：[25986]」）；
+  - Drop 兜底：同步有界清理（std::process::Command 直发单条 adb shell，
+    try_wait 轮询上限 3 秒防卡退出，与 save_on_close 同步保存同性质）。
+  - pidfile 按设备序列号命名（多设备并行监控不互相覆盖）。
+- **原因：** pidfile 是「只删自建」的最强保证（精确到单个 PID）；差集在
+  「启动后其它工具又起了 tcpdump」时会误杀，pidfile 无此问题；stale 回收
+  覆盖崩溃场景。零新增依赖、零防火墙改动（D-033 被动抓包纪律不变）。
+- **影响：** network_monitor_service.rs：TcpdumpSession 增 pidfile 字段；
+  start_tcpdump 启动前 cleanup_stale_pidfile + 设备端命令 `echo $$ > pidfile;
+  exec tcpdump ...`；cleanup_tcpdump（pidfile 精确 + 差集兜底）；
+  sync_kill_tcpdump_by_pidfile（Drop 同步清理）。真机验证三场景：正常停止
+  （设备端 0 残留）、WM_CLOSE 抓包中退出（0 残留）、taskkill /F 崩溃后
+  重启（stale 回收成功）。

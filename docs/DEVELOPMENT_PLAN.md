@@ -359,7 +359,7 @@ cURL 导入导出、WS/SSE。
 1280×800 布局回归；WM_CLOSE 零残留；126/126 测试、双构建零警告；
 详见 PROGRESS.md 第十阶段实测记录。）
 
-### 第十一阶段：外部网络请求监控（规划已确认 2026-12-19；M1+M2 编码与真机实测完成 2026-12-21，待用户验收）
+### 第十一阶段：外部网络请求监控（规划已确认 2026-12-19；M1+M2 完成 2026-12-21、返工 R1/R2 完成 2026-12-22、M4+M3 完成 2026-12-22，全部待用户验收）
 
 > **里程碑拆分（用户确认 2026-12-21）：** M1=Standard 明文 HTTP 代理、
 > M2=HTTPS CONNECT MITM（本次一起实施验收）；M3=MQTT 代理与报文解析、
@@ -482,6 +482,32 @@ HTTPS 经 MITM 解密，Body 中文正常；doubao App 拒绝代理 CA → 证�
 M4 Root tcpdump 被动抓包一并解决（设备 su ✓ + tcpdump ✓），且 M4 的
 TCP 重组流正是 M3 MQTT 解析的数据来源；原顺序 M3 先行会处于「无数据
 来源、无法真机验收」状态。157/157 测试。
+
+**M4+M3 实际完成范围（2026-12-22，用户「MQTT 无法监听（明文）」反馈
+驱动，按上述建议顺序实施，零新增依赖，详见 PROGRESS.md 第十一阶段
+M4+M3 记录）：** Root tcpdump 被动抓包全链路——domain 六个纯函数模块
+（pcap 增量解帧 / tcp_stream 五元组流重组含中途接入 / mqtt 14 类报文 /
+http_stream 被动方向请求响应配对 / tls_hello ClientHello SNI 探测 /
+root_capture 管线编排）+ 服务层 Root 模式（能力前置检查、接口自动选择
+`ip -o -4 addr show`、BPF 排除 adb 5555 反馈环、exec-out 流式 spawn、
+消费任务）+ UI（模式下拉/MQTT 端口输入/MQTT 详情面板）。
+**设备端进程清理三重保险（D-035，真机实验实证「杀本地 adb 不杀设备端
+tcpdump、SIGPIPE 也不触发」）：** pidfile（`echo $$ > file; exec tcpdump`）
+精确 kill + 差集兜底 + Drop 同步有界清理 + 下次启动 stale 回收崩溃孤儿。
+与代理记录并入统一 CaptureRecord（CaptureMode::Tcpdump），UI 不分裂。
+TLS 流只记 ClientHello 元数据（SNI/ALPN，decrypt=NotViaProxy）不解密
+（红线「加密数据不伪装明文」）。
+（实测：**实际发布管线跑真机 37KB pcap** → MQTT 24 条（心跳）+ 直连
+HTTP 11 条（getIcuVisitHistory→200、getSickbedDayVolumeConfig→500/1803B
+体完整，client=设备真实 IP）+ 103 TCP 段、0 malformed；早期真机 pcap
+另捕获 MQTT CONNECT/PUBLISH/SUBSCRIBE/SUBACK 全报文 + 直连 HTTP
+accessToken 请求响应；UI 端到端模式下拉→抓包启动（设备端仅 1 个
+`-i eth0` tcpdump、pidfile 一致）→MQTT 列表/详情→共 101 条；**零残留
+三场景**：正常停止/WM_CLOSE 抓包中退出 → 设备端 0 残留，taskkill /F
+崩溃 → 孤儿残留+重启 stale 回收成功「已清理上次抓包残留进程：[25986]」；
+接口选择回归（dummy0→eth0）；1280×800 布局；211/211 测试、零警告。）
+**M5 未实施项：** 导出选中记录/时间范围过滤、pcap 文件回放、MQTT over
+TLS 代理解密评估、非 Root MQTT TCP 代理（需 App 显式连代理，适用面窄）。
 
 ### 第十二阶段：功能整合与稳定性优化（第十、十一阶段完成后）
 

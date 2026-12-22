@@ -1787,6 +1787,118 @@ ACTIONCODE）；Body 回显仍为原始编码（转发未被显示层改动，�
 - 佐证：R2 诊断时该 App 的直连 :80 连接（inode 26291433）与 MQTT
   1883（inode 26270436）即已存在，与本次 ss/tcpdump 结果一致。
 
+## 第十一阶段 M4+M3 已完成任务（2026-12-22，Root tcpdump 被动抓包 +
+MQTT 报文解析——用户「MQTT 无法监听（未加密）」反馈驱动，里程碑顺序
+调整为 M4→M3（R2 诊断结论：两类覆盖面缺口都由 M4 解决，M3 消费 M4
+的重组流），零新增依赖）
+
+- [x] 11.8 `domain/pcap.rs`（纯函数+单测 8 个）：PcapStreamParser 增量
+      解析经典 pcap 字节流（真机 tcpdump 实测形态：magic d4c3b2a1、
+      DLT=1 Ethernet；大小端 magic 均支持）→ IpPacket（IPv4 头+载荷）；
+      链路层 Ethernet/RawIP/LinuxSLL/Null；TCP 段解析（选项头跳过）；
+      异常 incl_len 清空缓冲如实计数（污染流不静默）
+- [x] 11.9 `domain/tcp_stream.rs`（单测 9 个）：TcpFlowTable 五元组流
+      重组——**中途接入**（真机取证核心场景：tcpdump 启动时连接早已
+      建立，首见 seq 任意值即基准）、乱序缓存+连锁冲刷、重传/重叠去重、
+      seq u32 回绕 wrapping 算术、方向判定（SYN 权威/首见载荷段启发）、
+      双向独立、有界（段数 512/字节 2MB 每方向，超限丢最旧+计数）；
+      **单测抓到真 bug**：FlowKey 规范化交换分支端口写错（双向流会哈希
+      到不同 key）
+- [x] 11.10 `domain/mqtt.rs`（单测 10 个）：MqttStreamParser 14 类报文
+      解析（CONNECT/CONNACK/PUBLISH/PUBACK/PUBREC/PUBREL/PUBCOMP/
+      SUBSCRIBE/SUBACK/UNSUBSCRIBE/UNSUBACK/PINGREQ/PINGRESP/DISCONNECT
+      +Unknown 宽容）；粘包（一次多报文）/分片（逐字节喂入）；
+      remaining length 变长解码+32MB 上限；中途接入垃圾前缀逐字节
+      重同步（malformed_skips 如实计数）；CONNECT 的 will/username/
+      password 刻意不解析不落记录（凭据红线同敏感头脱敏原则）；
+      CONNACK 返回码/SUBACK 结果中文化
+- [x] 11.11 `domain/http_stream.rs`（单测 9 个）：HttpStreamParser 被动
+      方向增量解析（上行=请求/下行=响应，keep-alive 多报文+分片+
+      **中途接入重同步**：扫描方法前缀/"HTTP/1." 特征）；EOF 界定响应
+      finish() 冲刷；204/304/1xx 无体；复用 net_capture 的 httparse 头
+      解析与 ChunkedDecoder（单一实现）；chunked 消费用精确 consumed_len
+      （pipelined 报文不被吞，回归测试）
+- [x] 11.12 `domain/tls_hello.rs`（单测 3 个）：ClientHello 明文握手探测
+      ——SNI/ALPN 解析（TLS 流只记元数据 decrypt=NotViaProxy，不解密，
+      红线「加密数据不伪装明文」；直连 HTTPS 是代理模式看不见的部分，
+      Root 模式下如实可见）
+- [x] 11.13 `domain/root_capture.rs`（单测 11 个）：RootCapturePipeline
+      字节→记录管线（pcap→流重组→按流协议分派：MQTT 端口→MqttParser、
+      TLS 特征→ClientHello 元数据、其余→HTTP 流解析请求响应顺序配对）；
+      CaptureMode::Tcpdump 统一模型（UI 不分裂，总指令 5.7）；孤立响应
+      （中途接入只抓到半边）如实标注；统计（ip/tcp/mqtt/http/tls/
+      malformed/重同步字节/活跃流/丢段）
+- [x] 11.14 服务层 Root 模式（network_monitor_service.rs）：
+      start(serial, **mode**) 双模式分派；能力前置检查（su/tcpdump 现场
+      探测）；接口自动选择 `ip -o -4 addr show`（**只取有 IPv4 的数据
+      接口**——实测踩坑修复：link show 下 dummy0 排 eth0 前被误选抓到
+      零流量）；BPF `tcp and not port 5555`（adb 反馈环排除，真机验证
+      0 条 5555 流量）；spawn_streaming `adb exec-out su -c 'tcpdump -U
+      -w - -s 0 ... 2>/dev/null'`（**设备端 2>/dev/null 必须**——实测
+      stderr 文本污染 stdout 二进制流，pcap 解析器拒收）；消费任务
+      （代际号+pcap 损坏提示）；MQTT 自定义端口（set_mqtt_ports，
+      1883 恒在判定集）；**pidfile 三重清理**（D-035）：正常停止按
+      pidfile 精确 kill+差集兜底、Drop 同步有界清理（3 秒上限）、
+      下次启动 cleanup_stale_pidfile 回收崩溃孤儿
+- [x] 11.15 UI：工具栏监控模式下拉（代理 Standard/抓包 Root，运行中
+      锁定）+ MQTT 端口输入（Root 模式显示）；CA 按钮仅代理模式显示
+      （抓包不做 MITM，1280 宽度工具栏不溢出）；MQTT 详情面板
+      （Broker/ClientID/方向/报文类型/Topic/QoS/Retain/DUP/Payload
+      美化+复制）与列表行（报文类型+方向箭头/Topic/耗时）此前已就位，
+      本轮实装数据源
+- [x] 11.16 DECISIONS：D-035（pidfile 清理三重保险，真机实验实证
+      杀本地 adb 不杀设备端 tcpdump、SIGPIPE 不触发）
+
+## 第十一阶段 M4+M3 真机实测记录（2026-12-22，Windows，debug 构建，
+真机 172.16.14.9:5555（rk3568/Magisk root/tcpdump 4.9.2），前台 App
+com.itc.visitationsystem（探视系统）与 com.itc.medicalcare（医护），
+KI-011 纪律全程零 panic；测试实例独立 target-dir 构建+PID 锁定，
+用户实例全程未受影响）
+
+1. **管线级验证（实际发布代码跑真实字节流）**：设备端 tcpdump 抓 20 秒
+   （37KB pcap）喂 RootCapturePipeline → **MQTT 24 条**（Pingreq/Pingresp
+   心跳，「明文 TCP 被动捕获」）+ **直连 HTTP 11 条**（`GET http://
+   172.16.13.28/api/v2/kin/getIcuVisitHistory?...` → 200、
+   `getSickbedDayVolumeConfig` → 500/1803B 体完整）+ 103 TCP 段、
+   0 malformed、0 重同步、0 丢段——**R2 诊断「代理模式结构性抓不到」
+   的两类流量全部捕获**。
+2. **早期真机 pcap 全链路**（开发中期验证）：CONNECT（协议 MQTT v4/
+   keepalive 10s/CleanSession）、CONNACK（连接已接受）、PUBLISH（主题
+   /device/icu_sickbed/42-4C-45-cf-e7-89/set/config，427B 载荷）、
+   SUBSCRIBE（QoS2）、SUBACK、PINGREQ/PINGRESP；直连 HTTP
+   accessToken/getIcuDeviceInfoByMac 请求行+200/505 响应。
+3. **UI 端到端**：模式下拉（代理/抓包切换，Root 模式 MQTT 端口输入与
+   CA 按钮隐藏）→ 开始监控 → 状态栏「Root 抓包中：172.16.14.9:5555
+   接口 eth0（被动捕获，不改防火墙；MQTT 端口 1883）」→ 设备端确认
+   **仅 1 个** tcpdump（`-i eth0` 正确接口）且 pidfile PID 一致 →
+   MQTT 记录实时进列表（PINGREQ/PINGRESP 行）→ 详情面板（Broker
+   172.16.13.28:1883/报文类型/QoS/Retain-DUP/Payload/「明文 TCP 被动
+   捕获」说明）→ 共 101 条缓存。
+4. **零残留三场景（D-035 验证）**：① 正常停止 → 设备端 tcpdump 0、
+   pidfile 已删、.9 代理保持 `:0`（抓包模式不碰代理设置）；
+   ② WM_CLOSE 抓包中退出 → Drop 同步清理，设备端 0 残留、本地
+   exec-out adb 0 残留；③ taskkill /F 模拟崩溃 → 孤儿 tcpdump 25986
+   残留（崩溃无法清理，如实）+ pidfile 保留 → **重启应用再启动抓包 →
+   日志「已清理上次抓包残留进程：[25986]」stale 回收成功**，新会话
+   pidfile 换新 PID。
+5. **接口选择回归**：修复前 dummy0 被误选（抓零流量）；修复后
+   `ip -o -4 addr show` 解析出 eth0（172.16.14.9）/wlan0，自动选 eth0
+   抓到真实流量（单测+真机双验证）。
+6. **反馈环排除**：BPF `not port 5555` 真机验证——45 秒抓包 0 条
+   adb 流量；抓包期间 adb 命令（pidof/settings）不受影响。
+7. 1280×800 布局回归（KI-025）：Root 模式工具栏（模式下拉+MQTT 端口
+   输入+开始/停止+导出/清空+探测）无塌缩无溢出。
+8. 测试 211/211 通过（M4+M3 新增 50：pcap 8 + tcp_stream 9 + mqtt 10 +
+   http_stream 9 + tls_hello 3 + root_capture 11）；debug 构建零警告；
+   测试产物清理（shots/m4test 目录/pcap 文件/实验孤儿进程/配置还原，
+   设备端 tcpdump 与 pidfile 0 残留）。
+
+M4+M3 未实现项（M5 范围）：导出选中记录/时间范围过滤、pcap 文件回放、
+MQTT over TLS 代理解密评估、非 Root MQTT TCP 代理（需 App 显式连代理，
+适用面窄）。已知边界（UI 已明示）：被动抓包不改任何设备配置，但
+UDP（SIP 语音等）与 TLS 内容仍不解密不展示（只记元数据）。
+macOS 验证待用户具备条件后合并执行。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1797,26 +1909,18 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 
 ## 下一步（唯一）
 
-**第十一阶段 M1+M2 + 返工 R1/R2 已完成真机实测，等待用户验收**。
+**第十一阶段 M1+M2+M4+M3 与返工 R1/R2 全部完成真机实测，等待用户验收**。
 
-验收通过后建议**调整里程碑顺序为 M4 → M3 → M5**（返工 R2 诊断结论，
-待用户确认）：R2 真机诊断（inode 级归属确认）证实目标 App 存在两类
-代理模式结构上无法覆盖的流量——MQTT（`172.16.14.170:1883`）与绕过全局
-代理的直连明文 HTTP（`172.16.14.170:80`），另有 UDP SIP 5060（医护对讲
-语音，本工具范围外）。这两类缺口都能由 M4 Root tcpdump 被动抓包一并
-解决（设备 su ✓ + tcpdump ✓，D-033 前置条件已具备），且 M4 抓到 MQTT
-字节流后正好由 M3 解析——若按原顺序 M3 先行，MQTT 解析将处于「无数据
-来源、无法真机验收」状态。
-
-- **M4**：tcpdump 流式 pcap 捕获 + TCP 流重组 + 明文 HTTP 解析；
-  被动抓包不改防火墙（D-033）；与代理模式记录并入统一模型
-  （CaptureMode::Tcpdump 区分来源）。
-- **M3**：MQTT 14 类报文解析（模型/枚举已就位），消费 M4 的重组流；
-  非 Root 场景另评估可配置 MQTT TCP 代理（独立于 HTTP 代理）。
-- **M5**：过滤/导出打磨（选中记录、时间范围导出）与第十二阶段整合。
+- 用户反馈「MQTT 无法监听（明文）」→ M4 Root tcpdump 被动抓包 +
+  M3 MQTT 14 类报文解析已实装并真机验证：用户设备上探视/医护 App 的
+  明文 MQTT（CONNECT/PUBLISH/SUBSCRIBE/心跳全解析）与绕过代理的直连
+  HTTP（请求+响应完整捕获）全部可见；零残留三重保险（pidfile 精确
+  清理/Drop 同步兜底/崩溃后 stale 回收）真机三场景验证。
+- 验收通过后剩余 **M5**：导出选中记录/时间范围过滤、pcap 文件回放、
+  与第十二阶段整合（API 调试与网络监控共享基础设施检查）。
 
 红线全程有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密
-数据不伪装明文；停止恢复设备原代理；防火墙规则（如确需）带独立标识、
-只删自建、不能保证安全恢复则不执行。macOS 跨平台验证（第八/九/十阶段
+数据不伪装明文；停止恢复设备原代理；被动抓包零防火墙改动（D-033）、
+设备端进程只删自建（D-035 pidfile）。macOS 跨平台验证（第八/九/十阶段
 遗留）待用户具备条件后合并执行。串行执行，未经用户确认不得跳过/合并阶段。
 

@@ -37,7 +37,7 @@ use crate::domain::net_capture::{
     decode_url_for_display, header_get, now_unix_secs, CaptureFilter, CaptureKind, CaptureRecord,
     DecryptStatus,
 };
-use crate::services::network_monitor_service::{MonitorEvent, NetworkMonitorService};
+use crate::services::network_monitor_service::{MonitorEvent, MonitorMode, NetworkMonitorService};
 
 /// 行高（虚拟列表统一行高，与其他页面一致）。
 const ROW_HEIGHT: f32 = 26.0;
@@ -58,6 +58,11 @@ pub struct NetworkMonitorView {
     serial: Option<String>,
     /// 默认导出目录（导出诊断文件/HAR 落地；None 回退下载/文档目录）
     export_dir: Option<String>,
+
+    /// 监控模式选择（M4：代理 Standard / 抓包 Root；启动前可选，运行中锁定）
+    mode: MonitorMode,
+    /// MQTT 自定义端口输入（Root 模式判定端口集；标准 1883 恒在集内）
+    mqtt_port_input: Entity<InputState>,
 
     /// 过滤输入（URL/Host 子串；渲染时应用到服务缓存）
     filter_input: Entity<InputState>,
@@ -94,10 +99,15 @@ impl NetworkMonitorView {
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("过滤 URL / Host / Topic / 关键词…")
         });
+        let mqtt_port_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("MQTT 端口（可选，默认 1883）")
+        });
         let mut view = Self {
             service,
             serial,
             export_dir,
+            mode: MonitorMode::default(),
+            mqtt_port_input,
             filter_input: filter_input.clone(),
             kind_filter: None,
             decrypt_filter: None,
@@ -186,7 +196,22 @@ impl NetworkMonitorView {
             crate::services::operation_log::notify_warn(window, cx, "没有可用的在线设备");
             return;
         };
-        self.service.update(cx, |svc, cx| svc.start(serial, cx));
+        // MQTT 自定义端口（Root 模式用；解析失败静默忽略保持默认）
+        let ports: Vec<u16> = self
+            .mqtt_port_input
+            .read(cx)
+            .value()
+            .split([',', '，', ' '])
+            .filter_map(|tok| tok.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .collect();
+        let mode = self.mode;
+        self.service.update(cx, |svc, cx| {
+            if !ports.is_empty() {
+                svc.set_mqtt_ports(ports, cx);
+            }
+            svc.start(serial, mode, cx)
+        });
     }
 
     fn stop_monitor(&mut self, cx: &mut Context<Self>) {
@@ -361,6 +386,8 @@ impl Render for NetworkMonitorView {
         let weak_export = weak.clone();
         let weak_clear = weak.clone();
         let weak_probe = weak.clone();
+        let weak_mode = weak.clone();
+        let mode = self.mode;
 
         let toolbar = h_flex()
             .w_full()
@@ -370,6 +397,49 @@ impl Render for NetworkMonitorView {
             .items_center()
             .border_b_1()
             .border_color(border)
+            // 监控模式选择（M4：代理 / 抓包；运行中锁定不可切换）
+            .child(
+                Button::new("netmon-mode")
+                    .ghost()
+                    .small()
+                    .label(mode.label())
+                    .disabled(running)
+                    .dropdown_caret(true)
+                    .tooltip("代理（Standard）：ADB 全局代理 + 桌面 MITM，可解密 HTTPS（需装 CA）；\n抓包（Root）：tcpdump 被动捕获，覆盖不遵循代理的直连 HTTP 与明文 MQTT（需 root）")
+                    .dropdown_menu(move |menu: gpui_kit::component::menu::PopupMenu, _, _| {
+                        let options = [
+                            (MonitorMode::Proxy, "代理（Standard）"),
+                            (MonitorMode::Tcpdump, "抓包（Root）"),
+                        ];
+                        let mut menu = menu.min_w(px(190.));
+                        for (value, label) in options {
+                            let weak = weak_mode.clone();
+                            let is_current = mode == value;
+                            menu = menu.item(
+                                gpui_kit::component::menu::PopupMenuItem::new(format!(
+                                    "{}{label}",
+                                    if is_current { "✓ " } else { "" }
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.mode = value;
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            // Root 模式：MQTT 自定义端口（标准 1883 恒在判定集）
+            .when(mode == MonitorMode::Tcpdump, |this| {
+                this.child(
+                    div()
+                        .w(px(170.))
+                        .flex_none()
+                        .child(Input::new(&self.mqtt_port_input).small()),
+                )
+            })
             .child(
                 Button::new("netmon-start")
                     .primary()
@@ -377,7 +447,11 @@ impl Render for NetworkMonitorView {
                     .icon(IconName::Play)
                     .label("开始监控")
                     .disabled(running || no_device)
-                    .tooltip("启动桌面代理并把当前设备的全局 HTTP 代理指向它（停止时自动恢复）")
+                    .tooltip(if mode == MonitorMode::Tcpdump {
+                        "启动设备端 tcpdump 被动抓包（不改防火墙；需 su+tcpdump，可先「探测 Root 能力」）"
+                    } else {
+                        "启动桌面代理并把当前设备的全局 HTTP 代理指向它（停止时自动恢复）"
+                    })
                     .on_click(move |_, window, cx| {
                         let _ = weak_start.update(cx, |view, cx| view.start_monitor(window, cx));
                     }),
@@ -389,23 +463,31 @@ impl Render for NetworkMonitorView {
                     .icon(IconName::Square)
                     .label("停止")
                     .disabled(!running)
-                    .tooltip("停止代理并恢复设备原代理设置")
+                    .tooltip(if mode == MonitorMode::Tcpdump {
+                        "停止抓包并差集清理设备端 tcpdump 进程（只杀本工具启动的）"
+                    } else {
+                        "停止代理并恢复设备原代理设置"
+                    })
                     .on_click(move |_, _, cx| {
                         let _ = weak_stop.update(cx, |view, cx| view.stop_monitor(cx));
                     }),
             )
             .child(div().w(px(8.)))
-            .child(
-                Button::new("netmon-ca")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ShieldCheck)
-                    .label("CA 证书")
-                    .tooltip("HTTPS 解密前提：导出 CA 并按引导安装到设备")
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_ca.update(cx, |view, cx| view.show_ca_guide(window, cx));
-                    }),
-            )
+            // CA 引导只对代理模式有意义（被动抓包不做 MITM，Root 模式隐藏
+            // 且省出 1280 宽度下的工具栏空间，KI-025）
+            .when(mode == MonitorMode::Proxy, |this| {
+                this.child(
+                    Button::new("netmon-ca")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ShieldCheck)
+                        .label("CA 证书")
+                        .tooltip("HTTPS 解密前提：导出 CA 并按引导安装到设备")
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_ca.update(cx, |view, cx| view.show_ca_guide(window, cx));
+                        }),
+                )
+            })
             .child(
                 Button::new("netmon-export")
                     .ghost()

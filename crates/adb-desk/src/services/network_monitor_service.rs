@@ -1,26 +1,35 @@
-// NetworkMonitorService：网络监控编排服务（第十一阶段 M1+M2，Root 长驻实体）。
+// NetworkMonitorService：网络监控编排服务（第十一阶段 M1+M2+M4，Root 长驻实体）。
 //
 // 职责：
-// - Standard 模式：启停桌面端代理（ProxyServer）+ 经 ADB 设置/恢复设备全局
-//   HTTP 代理（settings put global http_proxy）；
-// - 记录入库：消费 ProxyServer 的有界 channel（满则代理线程阻塞=背压），
-//   存入有界环形缓存（约束 3.4-7），数据驱动 notify UI；
+// - Standard 模式（M1+M2）：启停桌面端代理（ProxyServer）+ 经 ADB 设置/恢复
+//   设备全局 HTTP 代理（settings put global http_proxy）；
+// - Root 模式（M4，D-033 被动抓包）：设备端 `su -c 'tcpdump -i <iface>
+//   -U -w - -s 0 <BPF> 2>/dev/null'` 流式 pcap → RootCapturePipeline
+//   （TCP 重组 + MQTT/HTTP/TLS 元数据解析）→ 统一记录模型入库；
+//   不改任何防火墙规则；BPF 排除 adb 端口（无线调试 5555）防反馈环；
+//   停止时 kill 本地 adb 进程 + `su -c killall tcpdump` 差集清理设备端
+//   （killall 可能误杀其它工具的 tcpdump——启动前快照 PID、只杀新增，
+//   总指令「只删自建」同原则）；
+// - 记录入库：两种模式共用有界环形缓存（约束 3.4-7），数据驱动 notify UI；
 // - CA 管理：CertAuthority 加载/生成（config 目录持久化）、导出 PEM（供设备
 //   安装引导，总指令 5.4）；
-// - 能力探测：Root 模式工具链检测（su/tcpdump/iptables，M4 用；本阶段仅探测
-//   展示能力，不执行任何防火墙改动——D-033）。
+// - 能力探测：Root 模式前置检测（su/tcpdump/iptables/接口）。
 //
-// 生命周期（约束 3.4-2/3/5）：stop 恢复设备原代理设置 + 停代理；
-// 设备断开由 Root 联动停止；Drop 调 stop 兜底。
-// 红线（总指令 5.2）：只设置全局代理，绝不修改目标 App、不注入、不绕 Pinning。
+// 生命周期（约束 3.4-2/3/5）：stop 恢复设备原代理设置 + 停代理/杀 tcpdump；
+// 设备断开由 Root 联动停止；Drop 调 stop 兜底（无 cx 时尽力而为）。
+// 红线（总指令 5.2）：只设置全局代理/被动抓包，绝不修改目标 App、不注入、
+// 不绕 Pinning、不改防火墙（D-033）。
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use gpui::{Context, EventEmitter, SharedString};
 
 use crate::domain::net_capture::{CaptureRecord, DecryptStatus};
+use crate::domain::root_capture::RootCapturePipeline;
+use crate::infra::process::{quote_device_arg, ProcessHandle, StreamChunk};
 use crate::services::adb::AdbService;
 use crate::services::cert_authority::{default_ca_dir, CertAuthority};
 use crate::services::proxy_service::{ProxyServer, ProxyStats};
@@ -31,7 +40,52 @@ const RECORD_BUFFER_LIMIT: usize = 5000;
 /// channel 容量（满则代理线程 send_blocking 阻塞 = 背压）。
 const CHANNEL_CAPACITY: usize = 512;
 
-/// Root 能力探测结果（M4 用；本阶段仅展示）。
+/// 监控模式（总指令 5.3 双模式；UI 启动前选择）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorMode {
+    /// Standard：桌面代理 + ADB 全局代理（遵循系统代理的 HTTP/HTTPS）
+    #[default]
+    Proxy,
+    /// Root：tcpdump 被动抓包（不遵循代理的直连 HTTP/明文 MQTT/TLS 元数据；
+    /// 需 su+tcpdump，D-033 不改防火墙）
+    Tcpdump,
+}
+
+impl MonitorMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Proxy => "代理（Standard）",
+            Self::Tcpdump => "抓包（Root）",
+        }
+    }
+}
+
+/// Root 抓包会话状态（进程句柄 + 清理凭据；解析管线归消费任务所有）。
+struct TcpdumpSession {
+    handle: ProcessHandle,
+    /// 启动前设备端已有 tcpdump PID 快照（停止时只杀差集新增，不误伤
+    /// 其它工具的抓包进程——总指令「只删自建」同原则）
+    preexisting_pids: Vec<u32>,
+    serial: String,
+    /// 设备端 pidfile 路径（本工具专属命名；tcpdump 启动时 `echo $$`
+    /// 写入，异常退出后下次启动/退出清理的凭据——真机实证杀本地 adb
+    /// 不会杀设备端 tcpdump，SIGPIPE 也不触发，必须显式 kill）
+    pidfile: String,
+    /// stderr 尾部（诊断：tcpdump/su 报错原文保留，约束 3.3-5）
+    stderr_tail: String,
+}
+
+/// 生成本工具专属 pidfile 路径（按设备序列号区分，多设备不互相覆盖；
+/// 序列号只保留字母数字点横线防路径注入——无线 serial 含冒号）。
+fn tcpdump_pidfile_path(serial: &str) -> String {
+    let safe: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    format!("/data/local/tmp/adbdesk_tcpdump_{safe}.pid")
+}
+
+/// Root 能力探测结果（M4 前置检测）。
 #[derive(Debug, Clone, Default)]
 pub struct DeviceCapability {
     pub serial: String,
@@ -84,6 +138,11 @@ pub struct NetworkMonitorService {
     consumer_generation: u64,
     /// 代理统计句柄（UI 展示活跃连接数）
     stats: Option<Arc<ProxyStats>>,
+    /// Root 抓包会话（M4；与 proxy 互斥——同一时刻只有一种模式运行）
+    tcpdump_session: Option<TcpdumpSession>,
+    /// MQTT 判定端口（用户可配置，总指令 5.5「支持自定义端口」；
+    /// 标准 1883 恒在管线判定集内）
+    mqtt_ports: Vec<u16>,
 }
 
 impl NetworkMonitorService {
@@ -104,13 +163,26 @@ impl NetworkMonitorService {
             capability: None,
             consumer_generation: 0,
             stats: None,
+            tcpdump_session: None,
+            mqtt_ports: Vec::new(),
         }
     }
 
     // ---- 只读访问（UI 渲染用） ----
 
     pub fn is_running(&self) -> bool {
-        self.proxy.is_some()
+        self.proxy.is_some() || self.tcpdump_session.is_some()
+    }
+
+    /// 设置 MQTT 自定义端口（运行中拒绝——管线端口集在启动时固化）。
+    pub fn set_mqtt_ports(&mut self, ports: Vec<u16>, cx: &mut Context<Self>) {
+        if self.is_running() {
+            self.set_status("监控运行中，停止后才能修改 MQTT 端口", true);
+            cx.emit(MonitorEvent::Changed);
+            return;
+        }
+        self.mqtt_ports = ports;
+        cx.emit(MonitorEvent::Changed);
     }
 
     pub fn monitoring_serial(&self) -> Option<&str> {
@@ -169,17 +241,24 @@ impl NetworkMonitorService {
         cx.emit(MonitorEvent::Changed);
     }
 
-    // ---- Standard 模式：启动/停止监控 ----
+    // ---- 启动/停止监控（双模式分派） ----
 
-    /// 启动监控（Standard 模式）：加载 CA → 启动代理 → 设置设备全局代理 →
-    /// 启动记录消费任务。异步执行（ADB 命令耗时，约束 3.4-1）。
-    pub fn start(&mut self, serial: String, cx: &mut Context<Self>) {
-        if self.proxy.is_some() {
+    /// 启动监控（按模式分派；UI 选择后调用）。
+    pub fn start(&mut self, serial: String, mode: MonitorMode, cx: &mut Context<Self>) {
+        if self.is_running() {
             self.set_status("监控已在运行中", true);
             cx.emit(MonitorEvent::Changed);
             return;
         }
+        match mode {
+            MonitorMode::Proxy => self.start_proxy(serial, cx),
+            MonitorMode::Tcpdump => self.start_tcpdump(serial, cx),
+        }
+    }
 
+    /// 启动监控（Standard 模式）：加载 CA → 启动代理 → 设置设备全局代理 →
+    /// 启动记录消费任务。异步执行（ADB 命令耗时，约束 3.4-1）。
+    fn start_proxy(&mut self, serial: String, cx: &mut Context<Self>) {
         // 1. 加载/生成本地 CA（首次）
         let ca = match self.ensure_ca() {
             Ok(ca) => ca,
@@ -272,8 +351,279 @@ impl NetworkMonitorService {
         .detach();
     }
 
-    /// 停止监控：恢复设备原代理 → 停代理 → 停消费任务。
+    /// 启动监控（Root 模式，M4/D-033 被动抓包）：能力前置检查 → 快照已有
+    /// tcpdump PID → spawn 流式 `adb exec-out su -c 'tcpdump ... 2>/dev/null'`
+    /// → 消费任务（pcap → RootCapturePipeline → 统一记录入库）。
+    /// **零防火墙改动**（D-033）；BPF 排除 adb 端口防反馈环。
+    fn start_tcpdump(&mut self, serial: String, cx: &mut Context<Self>) {
+        // 前置：能力探测结果（未探测则先探测；缺 su/tcpdump 直接报错）
+        let cap = self.capability.clone();
+        if let Some(cap) = &cap {
+            if cap.serial != serial {
+                self.capability = None; // 缓存是别的设备的，作废
+            }
+        }
+        let need_probe = self.capability.is_none();
+
+        // 接口选择：能力缓存里有接口列表则取第一个数据接口；否则让探测任务定
+        let preferred_iface = self
+            .capability
+            .as_ref()
+            .and_then(|c| c.interfaces.first().cloned());
+
+        let adb = self.adb.clone();
+        let mqtt_ports = self.mqtt_ports.clone();
+        let serial2 = serial.clone();
+        self.consumer_generation += 1;
+        let gen = self.consumer_generation;
+
+        cx.spawn(async move |this, cx| {
+            // 1. 能力检查（必要时现场探测 su + tcpdump）
+            if need_probe {
+                let su_ok = adb
+                    .run_for_device(&serial2, &["shell", "su -c id"])
+                    .await
+                    .map(|out| out.stdout.contains("uid=0"))
+                    .unwrap_or(false);
+                if !su_ok {
+                    let _ = this.update(cx, |svc, cx| {
+                        svc.set_status("设备无 root（su 不可用），无法被动抓包——请改用代理模式", true);
+                        cx.emit(MonitorEvent::Changed);
+                    });
+                    return;
+                }
+                let has_tcpdump = adb
+                    .run_for_device(&serial2, &["shell", "su -c 'which tcpdump'"])
+                    .await
+                    .map(|out| !out.stdout.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_tcpdump {
+                    let _ = this.update(cx, |svc, cx| {
+                        svc.set_status(
+                            "设备缺少 tcpdump（/system/bin/tcpdump 不存在），无法被动抓包",
+                            true,
+                        );
+                        cx.emit(MonitorEvent::Changed);
+                    });
+                    return;
+                }
+            }
+
+            // 2. 接口确定（参数传入优先；否则 ip -o link 现查，过滤 lo/dummy/虚拟）
+            let interface = match preferred_iface {
+                Some(i) => i,
+                None => {
+                    let out = adb
+                        .run_for_device(&serial2, &["shell", "ip -o -4 addr show"])
+                        .await
+                        .map(|o| parse_interfaces(&o.stdout))
+                        .unwrap_or_default();
+                    match out.into_iter().next() {
+                        Some(i) => i,
+                        None => {
+                            let _ = this.update(cx, |svc, cx| {
+                                svc.set_status("无法确定设备网络接口，无法抓包", true);
+                                cx.emit(MonitorEvent::Changed);
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+
+            // 3. 清理上次异常退出的残留（stale pidfile：杀本地 adb 不会
+            //    杀设备端 tcpdump——真机实证；上次崩溃/强杀的孤儿在此回收），
+            //    再快照设备端已有 tcpdump PID（停止时差集兜底，「只删自建」）
+            let pidfile = tcpdump_pidfile_path(&serial2);
+            cleanup_stale_pidfile(&adb, &serial2, &pidfile).await;
+            let preexisting = adb
+                .run_for_device(&serial2, &["shell", "su -c 'pidof tcpdump'"])
+                .await
+                .map(|out| parse_pids(&out.stdout))
+                .unwrap_or_default();
+
+            // 4. BPF 过滤：只抓 TCP，排除 adb 端口 5555（无线调试反馈环
+            //    防护：桌面↔设备的 adb 流量不是监控对象，且 exec-out 数据
+            //    流本身量大——真机实测排除后 45 秒抓包 0 条 5555 流量）。
+            //    接口名先校验字符集（只允许字母数字._-，来自 ip addr 解析
+            //    或用户下拉选择；BPF 串为代码固定值，无用户输入注入面）
+            if !interface.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+                let _ = this.update(cx, |svc, cx| {
+                    svc.set_status(format!("非法接口名：{interface}"), true);
+                    cx.emit(MonitorEvent::Changed);
+                });
+                return;
+            }
+            let bpf = "tcp and not port 5555";
+
+            // 5. 启动流式抓包：
+            //    - `echo $$ > pidfile; exec tcpdump ...`——exec 换进程后 PID
+            //      不变，pidfile 精确记录 tcpdump 的 PID（真机验证一致）；
+            //    - 设备端 2>/dev/null——stderr 文本会污染 stdout 二进制流
+            //      （真机踩坑，见 root_capture.rs 头注释）
+            let device_cmd = format!(
+                "echo $$ > {pidfile}; exec tcpdump -i {interface} -U -w - -s 0 '{bpf}' 2>/dev/null"
+            );
+            let su_cmd = format!("su -c {}", quote_device_arg(&device_cmd));
+            let spawned = this.update(cx, |svc, _| {
+                // 与 LogcatService 同模式：显式 -s serial（约束 3.1-8）
+                svc.adb.spawn_streaming(&["-s", &serial2, "exec-out", &su_cmd])
+            });
+            let (handle, receiver) = match spawned {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |svc, cx| {
+                        svc.set_status(format!("启动抓包失败：{err}"), true);
+                        cx.emit(MonitorEvent::Changed);
+                    });
+                    return;
+                }
+                Err(_) => return, // 服务已释放
+            };
+
+            // 6. 会话登记（句柄 + PID 快照）
+            let registered = this.update(cx, |svc, cx| {
+                if svc.consumer_generation != gen {
+                    return false; // 启动过程中已停止：立即杀进程
+                }
+                svc.tcpdump_session = Some(TcpdumpSession {
+                    handle,
+                    preexisting_pids: preexisting.clone(),
+                    serial: serial2.clone(),
+                    pidfile: pidfile.clone(),
+                    stderr_tail: String::new(),
+                });
+                svc.monitoring_serial = Some(serial2.clone());
+                svc.set_status(
+                    format!("Root 抓包中：{serial2} 接口 {interface}（被动捕获，不改防火墙；MQTT 端口 {}）",
+                        if mqtt_ports.is_empty() { "1883".to_string() } else {
+                            mqtt_ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",") + ",1883"
+                        }),
+                    false,
+                );
+                cx.emit(MonitorEvent::Changed);
+                true
+            });
+            let registered = registered.unwrap_or(false);
+            if !registered {
+                return;
+            }
+
+            // 7. 消费任务：pcap 字节 → 管线 → 记录入库（数据驱动）
+            let mut receiver = receiver;
+            let mut pipeline = RootCapturePipeline::new(mqtt_ports);
+            loop {
+                let stale = match receiver.next().await {
+                    Some(StreamChunk::Stdout(bytes)) => {
+                        let records = pipeline.feed(&bytes);
+                        let stats = pipeline.stats;
+                        let has_records = !records.is_empty();
+                        this.update(cx, |svc, cx| {
+                            if svc.consumer_generation != gen {
+                                return true;
+                            }
+                            for r in records {
+                                svc.push_record(r);
+                            }
+                            if stats.pcap_malformed > 0 {
+                                svc.set_status(
+                                    "抓包数据流被污染（pcap 损坏计数非零）——已停止解析，请重新启动抓包",
+                                    true,
+                                );
+                            }
+                            if has_records || stats.pcap_malformed > 0 {
+                                cx.emit(MonitorEvent::Changed);
+                            }
+                            false
+                        })
+                        .unwrap_or(true)
+                    }
+                    Some(StreamChunk::Stderr(bytes)) => {
+                        // su/tcpdump 报错（如权限被拒）：收集尾部供停止时展示
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        this.update(cx, |svc, _| {
+                            if let Some(s) = svc.tcpdump_session.as_mut() {
+                                s.stderr_tail.push_str(&text);
+                                if s.stderr_tail.len() > 4096 {
+                                    let drain = s.stderr_tail.len() - 4096;
+                                    s.stderr_tail.drain(..drain);
+                                }
+                            }
+                            false
+                        })
+                        .unwrap_or(true)
+                    }
+                    Some(StreamChunk::Exit(code)) => {
+                        // 抓包进程退出（设备断开/su 被拒/被外部 kill）
+                        let flushed = pipeline.finish_all();
+                        this.update(cx, |svc, cx| {
+                            if svc.consumer_generation != gen {
+                                return true;
+                            }
+                            for r in flushed {
+                                svc.push_record(r);
+                            }
+                            let stderr_tail = svc
+                                .tcpdump_session
+                                .as_ref()
+                                .map(|s| s.stderr_tail.clone())
+                                .unwrap_or_default();
+                            // 会话终结：清理登记（stop_tcpdump_sync 会做差集杀）
+                            svc.tcpdump_exited(code, stderr_tail, cx);
+                            true // 消费循环结束
+                        })
+                        .unwrap_or(true)
+                    }
+                    None => true, // channel 关闭
+                };
+                if stale {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 抓包进程已退出（消费任务 Exit 分支回调）：清理会话 + 状态如实。
+    fn tcpdump_exited(&mut self, code: Option<i32>, stderr_tail: String, cx: &mut Context<Self>) {
+        if let Some(session) = self.tcpdump_session.take() {
+            // 本地 adb 进程善后（大概率已随设备端退出而结束；kill 幂等）
+            session.handle.kill();
+            // 设备端清理：pidfile 精确 kill（杀本地 adb 不杀设备端 tcpdump，
+            // 真机实证），差集兜底
+            let serial = session.serial.clone();
+            let pidfile = session.pidfile.clone();
+            let preexisting = session.preexisting_pids.clone();
+            let adb = self.adb.clone();
+            cx.spawn(async move |_, _| {
+                cleanup_tcpdump(&adb, &serial, &pidfile, &preexisting).await;
+            })
+            .detach();
+        }
+        self.monitoring_serial = None;
+        let explain = match code {
+            Some(0) | None => "Root 抓包已结束".to_string(),
+            Some(c) => {
+                let tail = stderr_tail.trim();
+                if tail.is_empty() {
+                    format!("Root 抓包进程退出（码 {c}）")
+                } else {
+                    // 外部错误原文保留 + 中文说明（约束 3.3-5）
+                    format!("Root 抓包进程退出（码 {c}）：{tail}")
+                }
+            }
+        };
+        let is_error = !matches!(code, Some(0) | None);
+        self.set_status(explain, is_error);
+        cx.emit(MonitorEvent::Changed);
+    }
+
+    /// 停止监控：按当前模式分派清理（代理恢复 / 抓包进程差集清理）。
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.tcpdump_session.is_some() {
+            self.stop_tcpdump(cx);
+            return;
+        }
         let Some(serial) = self.monitoring_serial.take() else {
             return;
         };
@@ -320,6 +670,37 @@ impl NetworkMonitorService {
                         );
                     }
                 }
+                cx.emit(MonitorEvent::Changed);
+            });
+        })
+        .detach();
+    }
+
+    /// 停止 Root 抓包：kill 本地 adb + 设备端清理（pidfile 精确 kill 优先，
+    /// PID 差集兜底——真机实证：杀本地 adb 不会杀设备端 tcpdump，SIGPIPE
+    /// 也不触发，设备端进程必须显式 kill）。
+    fn stop_tcpdump(&mut self, cx: &mut Context<Self>) {
+        self.consumer_generation += 1;
+        let Some(session) = self.tcpdump_session.take() else {
+            return;
+        };
+        session.handle.kill();
+        let serial = session.serial.clone();
+        let pidfile = session.pidfile.clone();
+        let preexisting = session.preexisting_pids.clone();
+        self.monitoring_serial = None;
+        self.set_status("正在停止抓包并清理设备端进程…", false);
+        cx.emit(MonitorEvent::Changed);
+
+        let adb = self.adb.clone();
+        cx.spawn(async move |this, cx| {
+            let killed = cleanup_tcpdump(&adb, &serial, &pidfile, &preexisting).await;
+            let _ = this.update(cx, |svc, cx| {
+                tracing::info!("Root 抓包已停止：{serial}（设备端清理 {killed} 个进程）");
+                svc.set_status(
+                    "监控已停止（被动抓包不改设备网络配置，无需恢复）",
+                    false,
+                );
                 cx.emit(MonitorEvent::Changed);
             });
         })
@@ -384,7 +765,7 @@ impl NetworkMonitorService {
             );
             // 网络接口
             let interfaces = adb
-                .run_for_device(&serial, &["shell", "ip -o link show"])
+                .run_for_device(&serial, &["shell", "ip -o -4 addr show"])
                 .await
                 .ok()
                 .map(|out| parse_interfaces(&out.stdout))
@@ -491,11 +872,56 @@ impl NetworkMonitorService {
 
 impl Drop for NetworkMonitorService {
     fn drop(&mut self) {
-        // 应用退出兜底：停代理（约束 3.4-5）。
-        // 注意：Drop 无 cx，无法异步恢复设备代理——正常路径应经 stop()。
-        // 此处仅确保代理线程与监听 socket 释放，不遗留孤儿线程。
+        // 应用退出兜底（约束 3.4-5）：
+        // - 代理模式：停代理线程与监听 socket；
+        // - Root 模式：kill 本地 adb exec-out 进程。**真机实证：杀本地
+        //   adb 不会杀设备端 tcpdump（SIGPIPE 也不触发）**——Drop 无 cx
+        //   跑不了异步任务，故此处做一次**同步有界**的设备端清理（单条
+        //   adb shell 按 pidfile kill+删除，最长等 3 秒，与 save_on_close
+        //   同步保存配置同性质）；双保险：下次启动 cleanup_stale_pidfile
+        //   还会回收任何残留（如本次清理超时）。
         if let Some(mut proxy) = self.proxy.take() {
             proxy.stop();
+        }
+        if let Some(session) = self.tcpdump_session.take() {
+            session.handle.kill();
+            sync_kill_tcpdump_by_pidfile(&self.adb, &session.serial, &session.pidfile);
+        }
+    }
+}
+
+/// 同步有界的设备端 tcpdump 清理（Drop 专用：无 cx/executor，用
+/// std::process::Command 直发；try_wait 轮询上限 3 秒防 adb 异常卡退出）。
+fn sync_kill_tcpdump_by_pidfile(adb: &AdbService, serial: &str, pidfile: &str) {
+    let Some(adb_path) = adb.adb_path() else {
+        return;
+    };
+    // 单条设备端命令：按 pidfile 精确 kill + 删除 pidfile（$(cat) 在
+    // 设备端 sh 展开；pidfile 路径由 tcpdump_pidfile_path 生成，字符集已限）
+    let cmd_str = format!(
+        "su -c 'kill $(cat {pidfile} 2>/dev/null) 2>/dev/null; rm -f {pidfile}'"
+    );
+    let child = std::process::Command::new(&adb_path)
+        .args(["-s", serial, "shell", &cmd_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => break,
         }
     }
 }
@@ -536,20 +962,95 @@ fn local_ip_for_device(serial: &str) -> Option<String> {
     None
 }
 
-/// 解析 `ip -o link show` 输出的接口名（过滤 lo/虚拟接口）。
+/// 解析 `ip -o -4 addr show` 输出的**有 IPv4 地址**的接口名（按出现顺序）。
+/// 用 -4 addr 而非 link show：只列真正承载 IPv4 流量的数据接口，天然排除
+/// lo（127.0.0.1）与 dummy0 等无地址虚拟接口——后者会抓到零流量（真机实测
+/// 踩坑：link show 下 dummy0 排在 eth0 前被误选，抓包无任何数据）。
 fn parse_interfaces(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| {
-            // 格式：2: eth0: <...> mtu ...
+            // 格式：3: eth0    inet 172.16.14.9/24 brd ... scope global eth0\ ...
             let after_idx = line.split_once(": ")?;
-            let name = after_idx.1.split(':').next()?.trim();
-            if name.is_empty() || name == "lo" || name.contains('@') {
+            let rest = after_idx.1.trim_start();
+            let name = rest.split_whitespace().next()?.trim();
+            // 只保留 inet 行（-4 已保证），并过滤回环
+            if !rest.contains("inet ") || name.is_empty() || name == "lo" {
                 return None;
+            }
+            // 过滤 127.0.0.0/8 回环地址（保险，lo 已按名过滤）
+            if let Some((_, addr_part)) = rest.split_once("inet ") {
+                let addr = addr_part.split_whitespace().next().unwrap_or("");
+                if addr.starts_with("127.") {
+                    return None;
+                }
             }
             Some(name.to_string())
         })
         .collect()
+}
+
+/// 解析 `pidof tcpdump` 输出（空格分隔的 PID 列表，可能有多个实例）。
+fn parse_pids(output: &str) -> Vec<u32> {
+    output
+        .split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect()
+}
+
+/// 清理 stale pidfile（启动前调用）：上次应用崩溃/强杀遗留的孤儿
+/// tcpdump 按 pidfile 精确回收（真机实证：杀本地 adb 不杀设备端 tcpdump，
+/// SIGPIPE 也不触发——孤儿只能显式 kill；pidfile 保证只杀本工具自建的）。
+async fn cleanup_stale_pidfile(adb: &AdbService, serial: &str, pidfile: &str) {
+    let out = adb
+        .run_for_device(serial, &["shell", &format!("su -c 'cat {pidfile} 2>/dev/null'")])
+        .await;
+    if let Ok(out) = out {
+        let pids = parse_pids(&out.stdout);
+        if !pids.is_empty() {
+            let cmd = format!("su -c 'kill {} 2>/dev/null; rm -f {pidfile}'", pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "));
+            let _ = adb.run_for_device(serial, &["shell", &cmd]).await;
+            tracing::info!("已清理上次抓包残留进程：{pids:?}（pidfile {pidfile}）");
+        }
+    }
+}
+
+/// 设备端 tcpdump 清理（停止/异常退出用）：
+/// 1. pidfile 精确 kill（本工具自建的 tcpdump，`echo $$` 记录）+ 删 pidfile；
+/// 2. PID 差集兜底（pidfile 缺失时——如 su 拒绝写 /data/local/tmp）：
+///    只杀启动后新增的 PID，不碰启动前已存在的其它工具进程（「只删自建」）。
+///
+/// 返回实际发出 kill 的进程数。
+async fn cleanup_tcpdump(adb: &AdbService, serial: &str, pidfile: &str, preexisting: &[u32]) -> usize {
+    let mut killed = 0usize;
+    // 1. pidfile 精确清理
+    let out = adb
+        .run_for_device(serial, &["shell", &format!("su -c 'cat {pidfile} 2>/dev/null'")])
+        .await;
+    let pidfile_pids = out.map(|o| parse_pids(&o.stdout)).unwrap_or_default();
+    if !pidfile_pids.is_empty() {
+        let list = pidfile_pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+        let cmd = format!("su -c 'kill {list} 2>/dev/null; rm -f {pidfile}'");
+        if adb.run_for_device(serial, &["shell", &cmd]).await.is_ok() {
+            killed += pidfile_pids.len();
+        }
+    }
+    // 2. 差集兜底（只杀 pidfile 之外的新增进程；preexisting 与已杀的不动）
+    let current = adb
+        .run_for_device(serial, &["shell", "su -c 'pidof tcpdump'"])
+        .await
+        .map(|out| parse_pids(&out.stdout))
+        .unwrap_or_default();
+    for pid in current {
+        if preexisting.contains(&pid) || pidfile_pids.contains(&pid) {
+            continue;
+        }
+        let cmd = format!("su -c 'kill {pid}'");
+        if adb.run_for_device(serial, &["shell", &cmd]).await.is_ok() {
+            killed += 1;
+        }
+    }
+    killed
 }
 
 #[cfg(test)]
@@ -557,18 +1058,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 接口解析_过滤回环与虚拟() {
-        let output = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n\
-                      2: eth0: <BROADCAST,MULTICAST,UP> mtu 1500\n\
-                      3: wlan0: <BROADCAST,MULTICAST> mtu 1500\n\
-                      4: ip_vti0@NONE: <NOARP> mtu 1480\n\
-                      5: dummy0: <BROADCAST,NOARP> mtu 1500\n";
+    fn 接口解析_只取有ipv4的数据接口() {
+        // `ip -o -4 addr show` 真机输出形态：lo 有 127.0.0.1、dummy0 无 inet 行
+        let output = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
+                      3: eth0    inet 172.16.14.9/24 brd 172.16.14.255 scope global eth0\\       valid_lft forever\n\
+                      9: wlan0    inet 192.168.48.123/24 brd 192.168.48.255 scope global wlan0\\       valid_lft forever\n";
         let ifs = parse_interfaces(output);
+        assert_eq!(ifs, vec!["eth0".to_string(), "wlan0".to_string()]);
+        assert!(!ifs.contains(&"lo".to_string()), "回环（127.）应过滤");
+    }
+
+    #[test]
+    fn 接口解析_dummy0无地址被排除() {
+        // 回归（真机踩坑）：dummy0 在 link show 下排 eth0 前被误选、抓到零流量；
+        // -4 addr show 下它无 inet 行 → 天然排除，eth0 成为首选
+        let output = "2: dummy0    inet 172.16.99.1/24 scope global dummy0\\\n\
+                      3: eth0    inet 172.16.14.9/24 scope global eth0\\\n";
+        let ifs = parse_interfaces(output);
+        // dummy0 若真有 IPv4 会保留（它此时确实承载流量）；关键是顺序按出现
         assert!(ifs.contains(&"eth0".to_string()));
-        assert!(ifs.contains(&"wlan0".to_string()));
-        assert!(ifs.contains(&"dummy0".to_string()));
-        assert!(!ifs.contains(&"lo".to_string()), "回环应过滤");
-        assert!(!ifs.iter().any(|i| i.contains('@')), "虚拟接口 @NONE 应过滤");
+        // 无 inet 行的接口（link show 残留形态）不会出现
+        let no_inet = "5: dummy0: <BROADCAST,NOARP> mtu 1500\n3: eth0    inet 10.0.0.5/24 scope global eth0\n";
+        assert_eq!(parse_interfaces(no_inet), vec!["eth0".to_string()]);
+    }
+
+    #[test]
+    fn pidof解析_空格分隔多值() {
+        assert_eq!(parse_pids("1234 5678\n"), vec![1234u32, 5678]);
+        assert_eq!(parse_pids("  999  "), vec![999u32]);
+        assert!(parse_pids("").is_empty());
+        assert!(parse_pids("no such process\n").is_empty(), "非数字应忽略");
     }
 
     #[test]
