@@ -684,7 +684,11 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
   误杀，pidfile 无此问题）。
 - 与代理模式记录并入统一 CaptureRecord 模型（CaptureMode::Tcpdump 区分
   来源），UI 列表/详情/过滤/导出**不分裂**（总指令 5.7）；MQTT 详情面板
-  （Broker/ClientID/方向/报文类型/Topic/QoS/Retain/DUP/Payload 美化+复制）、
+  按报文类型只列有意义字段（返工 R3：`mqtt_detail_rows`——Broker/采集恒在，
+  Client ID 仅 CONNECT，Topic/QoS/Retain/DUP 仅 PUBLISH 且置位才列，
+  Subscribe 列首个订阅主题，CONNACK/SUBACK 细节归 status_note；避免
+  PINGREQ 等心跳报文整排「—」「✗/✗」误导）；Payload 优先大区（占满
+  剩余高度+JSON 美化）+ 双复制按钮（复制 Payload / 复制整条报文）；
   列表行（报文类型+方向箭头/Topic/耗时）由本阶段实装数据源。
 - 能力边界横幅常驻页面顶部（总指令 5.3）：全局代理 ≠ 全部流量；原生
   socket/直连 TCP 不经代理；Android 7+ 应用默认不信任用户 CA；Pinning/

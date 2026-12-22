@@ -1899,6 +1899,56 @@ MQTT over TLS 代理解密评估、非 Root MQTT TCP 代理（需 App 显式连�
 UDP（SIP 语音等）与 TLS 内容仍不解密不展示（只记元数据）。
 macOS 验证待用户具备条件后合并执行。
 
+## 第十一阶段返工 R3（2026-12-22，用户真机使用 M4 抓包后反馈三点）
+
+**反馈 1：MQTT 详情 Client ID/Topic/QoS 显示「—」、Retain/DUP 显示「✗/✗」、
+无复制按钮。** 定性：不是解析缺失——PINGREQ/PINGRESP/CONNACK 等报文
+**本就没有**这些字段（协议如此），旧 UI 把所有字段无差别铺出来，导致
+心跳报文详情整排「—」与「✗/✗」，是**误导而非缺数据**。修复：
+- 新增 `mqtt_detail_rows`（ui/pages/network_monitor.rs）按报文类型只列
+  有意义的字段：Broker/采集恒在；Client ID 仅 CONNECT；Topic/QoS/
+  Retain/DUP 仅 PUBLISH（且 Retain/DUP 只在置位时列——✗ 无信息量）；
+  Subscribe/Unsubscribe 列首个订阅/退订主题；CONNACK/SUBACK 等细节全在
+  status_note（返回码中文/包 ID）；4 个单测锁定过滤行为
+- 详情改为概要（类型+方向大字）+ Payload 优先大区 + 字段表（按类型过滤后）
+
+**反馈 2：Payload 太靠下、太小、无复制按钮。** 修复：Payload 提到概要
+正下方成为**占满剩余高度的优先大区**（min_h 120，muted 底色代码块，
+等宽字体，JSON 自动美化）；新增两个复制按钮——Payload 行内「复制 Payload」
++ 详情右上角「复制整条报文」（类型+方向+字段+Payload 全文）；Payload
+标题带字节数。
+
+**反馈 3：顶部端口输入提示文本显示不全。** 定性：旧版把整句
+「MQTT 端口（可选，默认 1883）」塞进 170px 输入框的 placeholder，必然
+截断。修复：改为**固定标签「MQTT 端口」（Label，始终完整可见）+ 输入框
+短占位「默认 1883」**（h_flex 组合，输入框 110px）；标签不随输入消失。
+
+**连带修复（真机复验时发现）：** copy_text 构造重复了 Broker（硬编码一行
++ mqtt_detail_rows 又返回一行）→ 去掉硬编码，Broker 只由 rows 提供；
+剪贴板实证「复制整条报文」输出 Broker 恰好 1 次。
+
+**R3 真机复验（2026-12-22，debug 构建，真机 172.16.14.9:5555，
+Magisk+tcpdump 4.9.2，KI-011/KI-027 纪律，测试实例独立 target-dir +
+PID 锁定，用户实例全程未受影响）：**
+1. Root 抓包启动（设备端仅 1 个 `-i eth0` tcpdump，pidfile 一致）→
+   探视/医护 App 明文 MQTT 心跳实时进列表（PINGREQ/PINGRESP）。
+2. **PINGRESP 详情**：概要「PINGRESP 接收 ←」+ Payload 大区（无载荷
+   显示「（无 Payload）」）+ 字段表仅 Broker/采集/说明——**无 Topic/QoS/
+   Retain/DUP 的「—」「✗/✗」排**（反馈 1 达成）。
+3. **双复制按钮剪贴板实证**：「复制整条报文」→ `PINGRESP 接收 ←\n
+   Broker: 172.16.13.28:1883\n采集: 抓包\n说明: 明文 TCP 被动捕获`
+   （Broker 仅 1 次，去重修复生效）；「复制 Payload」→ `（无 Payload）`
+   （PINGRESP 无载荷，正确）。PUBLISH 分支（Topic/QoS/Retain 显示、
+   DUP=false 不列）由单测覆盖。
+4. **端口标签**：Root 模式工具栏「MQTT 端口」标签 + 短占位「默认 1883」
+   完整可见（反馈 3 达成）。
+5. 1280×800 布局回归（KI-025）：Root 模式工具栏（模式下拉+端口标签
+   输入+开始/停止+导出/清空+探测）无塌缩无溢出。
+6. 零残留：停止抓包 → 设备端 tcpdump 0、pidfile 已删、.9/.18 代理均
+   `:0`（抓包模式不碰代理）；WM_CLOSE 退出 → 本地 exec-out adb 0 残留；
+   215/215 测试（R3 新增 4 个 mqtt_detail_rows 单测）；debug 构建零警告；
+   测试产物清理（shots/r3test/配置窗口坐标还原，设备端零残留）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

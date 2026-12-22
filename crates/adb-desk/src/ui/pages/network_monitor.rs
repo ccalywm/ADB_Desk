@@ -100,7 +100,7 @@ impl NetworkMonitorView {
             InputState::new(window, cx).placeholder("过滤 URL / Host / Topic / 关键词…")
         });
         let mqtt_port_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("MQTT 端口（可选，默认 1883）")
+            InputState::new(window, cx).placeholder("默认 1883")
         });
         let mut view = Self {
             service,
@@ -431,13 +431,27 @@ impl Render for NetworkMonitorView {
                         menu
                     }),
             )
-            // Root 模式：MQTT 自定义端口（标准 1883 恒在判定集）
+            // Root 模式：MQTT 自定义端口（标准 1883 恒在判定集）。
+            // 返工 R3：固定标签「MQTT 端口」始终完整可见，输入框只放短占位
+            // （旧版把整句说明塞进 placeholder，170px 框内显示不全）
             .when(mode == MonitorMode::Tcpdump, |this| {
                 this.child(
-                    div()
-                        .w(px(170.))
+                    h_flex()
+                        .gap_1()
+                        .items_center()
                         .flex_none()
-                        .child(Input::new(&self.mqtt_port_input).small()),
+                        .child(
+                            Label::new("MQTT 端口")
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .flex_none()
+                                .child(Input::new(&self.mqtt_port_input).small()),
+                        ),
                 )
             })
             .child(
@@ -971,6 +985,59 @@ fn yn(v: bool) -> &'static str {
     }
 }
 
+/// MQTT 详情字段行（返工 R3：按报文类型只列有意义的字段——
+/// PINGREQ/PINGRESP/DISCONNECT 无 Topic/QoS/ClientID，CONNACK/SUBACK 无
+/// Topic；避免整排「—」与「✗/✗」误导。Broker/采集方式恒在）。
+fn mqtt_detail_rows(m: &crate::domain::net_capture::MqttCapture) -> Vec<(String, String)> {
+    use crate::domain::net_capture::MqttPacketType as T;
+    let mut rows: Vec<(String, String)> = Vec::new();
+    rows.push(("Broker".to_string(), m.broker.clone()));
+    if let Some(cid) = &m.client_id {
+        // Client ID 只有 CONNECT 携带（管线会沿流标注到后续报文，
+        // 但只对 CONNECT 展示——其余报文的标注是推断值）
+        if matches!(m.packet_type, T::Connect) {
+            rows.push(("Client ID".to_string(), cid.clone()));
+        }
+    }
+    match m.packet_type {
+        T::Publish => {
+            if let Some(t) = &m.topic {
+                rows.push(("Topic".to_string(), t.clone()));
+            }
+            if let Some(q) = m.qos {
+                rows.push(("QoS".to_string(), q.to_string()));
+            }
+            // Retain/DUP 只对 PUBLISH 有意义，且只列置位的（✗/✗ 无信息量）
+            if m.retain {
+                rows.push(("Retain".to_string(), "是".to_string()));
+            }
+            if m.dup {
+                rows.push(("DUP".to_string(), "是（重发）".to_string()));
+            }
+        }
+        T::Subscribe | T::Unsubscribe => {
+            if let Some(t) = &m.topic {
+                rows.push((
+                    if matches!(m.packet_type, T::Subscribe) {
+                        "首个订阅".to_string()
+                    } else {
+                        "首个退订".to_string()
+                    },
+                    t.clone(),
+                ));
+            }
+        }
+        // CONNACK/SUBACK/UNSUBACK/PUBACK 等：细节全在 status_note
+        // （返回码中文/订阅列表/包 ID），无独立字段可列
+        _ => {}
+    }
+    rows.push(("采集".to_string(), m.mode.label().to_string()));
+    if !m.status_note.is_empty() {
+        rows.push(("说明".to_string(), m.status_note.clone()));
+    }
+    rows
+}
+
 impl NetworkMonitorView {
     /// 详情面板（右栏固定 420px，KI-025：不与左栏争弹性空间）。
     fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1417,52 +1484,128 @@ impl NetworkMonitorView {
                     .into_any_element()
             }
             Some(CaptureRecord::Mqtt(m)) => {
-                let rows: Vec<(String, String)> = vec![
-                    ("Broker".to_string(), m.broker.clone()),
-                    (
-                        "Client ID".to_string(),
-                        m.client_id.clone().unwrap_or_else(|| "—".into()),
-                    ),
-                    (
-                        "方向".to_string(),
-                        if m.outgoing { "发送 →" } else { "接收 ←" }.to_string(),
-                    ),
-                    ("报文类型".to_string(), m.packet_type.label()),
-                    (
-                        "Topic".to_string(),
-                        m.topic.clone().unwrap_or_else(|| "—".into()),
-                    ),
-                    (
-                        "QoS".to_string(),
-                        m.qos.map(|q| q.to_string()).unwrap_or_else(|| "—".into()),
-                    ),
-                    (
-                        "Retain/DUP".to_string(),
-                        format!("{}/{}", yn(m.retain), yn(m.dup)),
-                    ),
-                    ("采集".to_string(), format!("{} ｜ {}", m.mode.label(), m.status_note)),
-                ];
-                let payload = m.payload.clone().unwrap_or_else(|| "（无 Payload）".into());
+                // 按报文类型只列有意义的字段（返工 R3：PINGREQ/PINGRESP 等
+                // 本无 Topic/QoS/ClientID，整排「—」与「✗/✗」是误导）
+                let rows = mqtt_detail_rows(m);
+                let payload_raw = m.payload.clone().unwrap_or_else(|| "（无 Payload）".into());
                 let payload_display = if m.payload_is_text {
-                    format_json(&payload).unwrap_or(payload)
+                    format_json(&payload_raw).unwrap_or_else(|| payload_raw.clone())
                 } else {
-                    payload
+                    payload_raw.clone()
                 };
+                let payload_len = m.payload.as_ref().map(|p| p.len()).unwrap_or(0);
+
+                // 复制内容：报文全文（字段 + Payload）
+                // 复制内容：报文全文（类型+方向 抬头，其余字段来自 rows——
+                // 不在这里重复 Broker，mqtt_detail_rows 已含，否则复制出现两行）
+                let mut copy_text = format!(
+                    "{} {}\n",
+                    m.packet_type.label(),
+                    if m.outgoing { "发送 →" } else { "接收 ←" },
+                );
+                for (k, v) in &rows {
+                    copy_text.push_str(&format!("{k}: {v}\n"));
+                }
+                if m.payload.is_some() {
+                    copy_text.push_str(&format!("\nPayload:\n{payload_raw}"));
+                }
+
+                let weak_copy = weak.clone();
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
+                    .relative()
+                    // ---- 概要（类型 + 方向，大字）----
                     .child(
-                        Label::new("MQTT 消息")
-                            .text_sm()
-                            .font_semibold(),
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(m.packet_type.label())
+                                    .text_sm()
+                                    .font_semibold(),
+                            )
+                            .child(
+                                Label::new(if m.outgoing {
+                                    "发送 →".to_string()
+                                } else {
+                                    "接收 ←".to_string()
+                                })
+                                .text_xs()
+                                .text_color(muted_fg),
+                            ),
+                    )
+                    // ---- Payload 优先大区（返工 R3：用户最关心）----
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(if payload_len > 0 {
+                                    format!("Payload（{payload_len} 字节）")
+                                } else {
+                                    "Payload".to_string()
+                                })
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .font_semibold()
+                                .flex_none(),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("netmon-mqtt-copy-payload")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .flex_none()
+                                    .tooltip("复制 Payload")
+                                    .on_click({
+                                        let payload_raw = payload_raw.clone();
+                                        move |_, window, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(payload_raw.clone()),
+                                            );
+                                            crate::services::operation_log::notify_info(
+                                                window,
+                                                cx,
+                                                "Payload 已复制",
+                                            );
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         div()
                             .w_full()
+                            .flex_1()
+                            .min_h(px(120.))
+                            .mx_2()
+                            .mb_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(cx.theme().muted)
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .child(payload_display),
+                            ),
+                    )
+                    // ---- 字段表（按类型过滤后；整块可滚动）----
+                    .child(
+                        div()
+                            .w_full()
+                            .max_h(px(220.))
+                            .px_2()
+                            .pb_1()
                             .overflow_y_scrollbar()
                             .child(v_flex().w_full().gap_1().children(rows.into_iter().map(
                                 |(k, v)| {
@@ -1478,36 +1621,37 @@ impl NetworkMonitorView {
                                                 .flex_none(),
                                         )
                                         .child(
-                                            Label::new(v)
-                                                .text_xs()
+                                            div()
                                                 .flex_1()
-                                                .min_w_0(),
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .child(v),
                                         )
                                         .into_any_element()
                                 },
                             ))),
                     )
+                    // ---- 右上角：复制整条报文 ----
                     .child(
-                        Label::new("Payload")
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .font_semibold(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(60.))
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().muted)
-                            .overflow_y_scrollbar()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(mono_font.clone())
-                                    .child(payload_display),
-                            ),
+                        div().absolute().top_1().right_2().child(
+                            Button::new("netmon-mqtt-copy-all")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .tooltip("复制整条报文（字段 + Payload）")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    crate::services::operation_log::notify_info(
+                                        window,
+                                        cx,
+                                        "MQTT 报文已复制",
+                                    );
+                                    let _ = weak_copy.update(cx, |_view, _cx| {});
+                                }),
+                        ),
                     )
                     .into_any_element()
             }
@@ -1572,4 +1716,91 @@ pub fn default_start_dir() -> std::path::PathBuf {
                 .map(|p| p.to_path_buf())
         })
         .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mqtt_detail_rows;
+    use crate::domain::net_capture::{CaptureMode, MqttCapture, MqttPacketType};
+
+    fn mqtt(packet_type: MqttPacketType, topic: Option<&str>, qos: Option<u8>, retain: bool, dup: bool, client_id: Option<&str>, note: &str) -> MqttCapture {
+        MqttCapture {
+            timestamp_unix: 1,
+            broker: "172.16.13.28:1883".to_string(),
+            client_id: client_id.map(|s| s.to_string()),
+            outgoing: true,
+            packet_type,
+            topic: topic.map(|s| s.to_string()),
+            qos,
+            retain,
+            dup,
+            payload: None,
+            payload_is_text: true,
+            mode: CaptureMode::Tcpdump,
+            status_note: note.to_string(),
+        }
+    }
+
+    fn has_key(rows: &[(String, String)], key: &str) -> bool {
+        rows.iter().any(|(k, _)| k == key)
+    }
+
+    #[test]
+    fn mqtt详情_pingreq无topic_qos() {
+        // 返工 R3 核心：心跳报文不该显示 Topic/QoS/Retain/DUP（整排 —/✗✗ 误导）
+        let rows = mqtt_detail_rows(&mqtt(MqttPacketType::Pingreq, None, None, false, false, None, ""));
+        assert!(has_key(&rows, "Broker"), "Broker 恒在");
+        assert!(!has_key(&rows, "Topic"), "PINGREQ 无 Topic");
+        assert!(!has_key(&rows, "QoS"), "PINGREQ 无 QoS");
+        assert!(!has_key(&rows, "Retain") && !has_key(&rows, "DUP"));
+        assert!(!has_key(&rows, "Client ID"), "非 CONNECT 不显示推断的 ClientID");
+    }
+
+    #[test]
+    fn mqtt详情_publish完整字段() {
+        let rows = mqtt_detail_rows(&mqtt(
+            MqttPacketType::Publish,
+            Some("device/x/set"),
+            Some(1),
+            true,
+            false,
+            None,
+            "",
+        ));
+        assert!(has_key(&rows, "Topic"));
+        assert!(has_key(&rows, "QoS"));
+        assert!(has_key(&rows, "Retain"), "retain=true 应列");
+        assert!(!has_key(&rows, "DUP"), "dup=false 不列（✗ 无信息量）");
+    }
+
+    #[test]
+    fn mqtt详情_connect显示clientid() {
+        let rows = mqtt_detail_rows(&mqtt(
+            MqttPacketType::Connect,
+            None,
+            None,
+            false,
+            false,
+            Some("TH-3100R"),
+            "协议 MQTT v4 ｜ keepalive 10s",
+        ));
+        assert!(has_key(&rows, "Client ID"), "CONNECT 应显示 ClientID");
+        assert!(rows.iter().any(|(k, v)| k == "Client ID" && v == "TH-3100R"));
+        assert!(has_key(&rows, "说明"), "status_note 进「说明」行");
+    }
+
+    #[test]
+    fn mqtt详情_connack无topic有说明() {
+        let rows = mqtt_detail_rows(&mqtt(
+            MqttPacketType::Connack,
+            None,
+            None,
+            false,
+            false,
+            None,
+            "返回码 0（连接已接受）",
+        ));
+        assert!(!has_key(&rows, "Topic"));
+        assert!(rows.iter().any(|(k, v)| k == "说明" && v.contains("连接已接受")));
+    }
 }
