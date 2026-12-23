@@ -431,6 +431,18 @@ pub fn quote_device_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// 构造设备端 root 命令（`su 0 sh -c '<cmd>'`）。
+///
+/// **为什么不用 Magisk 的 `su -c`（返工 R4，D-036）**：AOSP 简单 su
+/// （/system/xbin/su，setuid root）把 `-c` 当成目标 uid 解析，报
+/// `su: invalid uid/gid '-c'`——真机 172.16.14.18 即此类，导致 root
+/// 探测/提权全失败。`su 0 sh -c` 显式指定目标 uid=0 + 内层 sh 执行，
+/// 真机双验证 Magisk 与 AOSP su 都返回 uid=0，一套语法通吃。
+/// 内层命令经 quote_device_arg 单引号引用（约束 3.1-7）。
+pub fn su_root_cmd(cmd: &str) -> String {
+    format!("su 0 sh -c {}", quote_device_arg(cmd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +456,20 @@ mod tests {
         assert_eq!(
             quote_device_arg("x; rm -rf /"),
             "'x; rm -rf /'"
+        );
+    }
+
+    #[test]
+    fn root命令统一su形态() {
+        // D-036：su 0 sh -c 通吃 Magisk/AOSP，内层命令单引号引用
+        assert_eq!(su_root_cmd("id"), "su 0 sh -c 'id'");
+        assert_eq!(su_root_cmd("which tcpdump"), "su 0 sh -c 'which tcpdump'");
+        // 内层含单引号时正确转义
+        assert_eq!(su_root_cmd("echo a'b"), "su 0 sh -c 'echo a'\\''b'");
+        // 复合命令（管道/重定向）整体被单引号包裹，由内层 sh 执行
+        assert_eq!(
+            su_root_cmd("echo $$ > /x.pid; exec tcpdump"),
+            "su 0 sh -c 'echo $$ > /x.pid; exec tcpdump'"
         );
     }
 }

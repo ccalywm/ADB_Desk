@@ -50,6 +50,59 @@ enum DetailTab {
     Response,
 }
 
+/// 列表列宽（返工 R4：表头分隔条可拖拽调整；URL/Topic 列 flex_1 占余量
+/// 不可调。会话内生效，跨重启持久化列入 M5）。
+#[derive(Debug, Clone, Copy)]
+struct ColWidths {
+    /// 方法+状态列
+    method: f32,
+    /// 耗时列
+    duration: f32,
+    /// 大小/解密状态列
+    size: f32,
+}
+
+impl Default for ColWidths {
+    fn default() -> Self {
+        Self {
+            method: 96.0,
+            duration: 64.0,
+            size: 72.0,
+        }
+    }
+}
+
+impl ColWidths {
+    /// 钳制到合理范围（防拖没或拖爆）。
+    fn clamped(self) -> Self {
+        Self {
+            method: self.method.clamp(60.0, 300.0),
+            duration: self.duration.clamp(48.0, 160.0),
+            size: self.size.clamp(56.0, 200.0),
+        }
+    }
+}
+
+/// 列宽拖拽进行中的状态（on_drag ghost 构造时记录起点——构造回调
+/// 携带拖拽起始 Point；on_drag_move 用 当前x-起点x 算增量）。
+/// 拖拽结束（松手）后此状态残留无害：gpui 的 on_drag_move 仅在
+/// active_drag 存在时触发，且下次 on_drag 起始会覆盖它，不需 on_drag_end
+/// 清理（gpui 也未提供该回调）。
+#[derive(Debug, Clone, Copy)]
+struct ColResizeDragState {
+    kind: ColResizeKind,
+    start_x: f32,
+    start_w: f32,
+}
+
+/// 哪一列在调整（分隔条身份）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColResizeKind {
+    Method,
+    Duration,
+    Size,
+}
+
 /// 页面实体：网络监控。
 pub struct NetworkMonitorView {
     /// 监控服务（Root 长驻）
@@ -73,14 +126,19 @@ pub struct NetworkMonitorView {
 
     /// 列表虚拟滚动状态
     list_state: ListState,
-    /// 过滤后的可见记录快照（渲染时重建；详情/选中按此下标）
-    visible: Vec<CaptureRecord>,
-    /// 选中记录下标（visible 内）
-    selected: Option<usize>,
+    /// 过滤后的可见记录快照（seq + 记录；渲染时重建）
+    visible: Vec<(u64, CaptureRecord)>,
+    /// 选中记录的 seq（返工 R4：按身份锚定而非下标——新记录到达时
+    /// 列表整体前移，按下标选中会「内容漂移」成别的记录）
+    selected_seq: Option<u64>,
     /// 详情面板 Tab
     detail_tab: DetailTab,
     /// 详情 Headers 是否展开（返工 R2：默认折叠，Body 优先）
     headers_expanded: bool,
+    /// 列表列宽（返工 R4：可拖拽调整）
+    col_widths: ColWidths,
+    /// 列宽拖拽进行中状态（None = 未拖拽）
+    col_resize: Option<ColResizeDragState>,
 
     _subs: Vec<Subscription>,
 }
@@ -113,9 +171,11 @@ impl NetworkMonitorView {
             decrypt_filter: None,
             list_state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
             visible: Vec::new(),
-            selected: None,
+            selected_seq: None,
             detail_tab: DetailTab::default(),
             headers_expanded: false,
+            col_widths: ColWidths::default(),
+            col_resize: None,
             _subs: Vec::new(),
         };
         // 过滤输入 → 重建可见列表
@@ -166,19 +226,20 @@ impl NetworkMonitorView {
     /// 重建可见记录快照（过滤在服务缓存上应用；渲染与行闭包共用下标）。
     fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
         let filter = self.current_filter(cx);
-        let records: Vec<CaptureRecord> = {
+        let records: Vec<(u64, CaptureRecord)> = {
             let svc = self.service.read(cx);
             svc.records()
                 .iter()
-                .filter(|r| filter.matches(r))
+                .filter(|(_, r)| filter.matches(r))
                 .cloned()
                 .collect()
         };
 
-        // 选中下标越界时清除
-        if let Some(sel) = self.selected {
-            if sel >= records.len() {
-                self.selected = None;
+        // 选中按 seq 身份校验（返工 R4）：该记录被过滤掉或溢出缓存后才清除；
+        // 新记录到达只是让列表前移，选中 seq 不变 → 详情内容不漂移
+        if let Some(seq) = self.selected_seq {
+            if !records.iter().any(|(s, _)| *s == seq) {
+                self.selected_seq = None;
             }
         }
         self.visible = records;
@@ -187,6 +248,15 @@ impl NetworkMonitorView {
                 .reset_with_uniform_height(self.visible.len(), px(ROW_HEIGHT));
         }
         cx.notify();
+    }
+
+    /// 当前选中记录（按 seq 在 visible 中定位；返工 R4）。
+    fn selected_record(&self) -> Option<CaptureRecord> {
+        let seq = self.selected_seq?;
+        self.visible
+            .iter()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, r)| r.clone())
     }
 
     // ---- 控制动作 ----
@@ -268,7 +338,7 @@ impl NetworkMonitorView {
             crate::services::operation_log::notify_warn(window, cx, "没有可导出的记录");
             return;
         }
-        let refs: Vec<&CaptureRecord> = self.visible.iter().collect();
+        let refs: Vec<&CaptureRecord> = self.visible.iter().map(|(_, r)| r).collect();
         let json = crate::domain::net_capture::export_json_diagnostic(&refs);
         let har = crate::domain::net_capture::export_capture_har(&refs);
         // 起始目录：已设默认导出目录优先，否则回退下载/文档
@@ -335,8 +405,8 @@ impl NetworkMonitorView {
             .update(cx, |svc, cx| svc.probe_capability(serial, cx));
     }
 
-    fn row_click(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.selected = Some(ix);
+    fn row_click(&mut self, seq: u64, cx: &mut Context<Self>) {
+        self.selected_seq = Some(seq);
         self.detail_tab = DetailTab::default();
         // 换记录时 Headers 回到默认折叠（返工 R2）
         self.headers_expanded = false;
@@ -526,7 +596,7 @@ impl Render for NetworkMonitorView {
                     .on_click(move |_, _, cx| {
                         let _ = weak_clear.update(cx, |view, cx| {
                             view.service.update(cx, |svc, cx| svc.clear_records(cx));
-                            view.selected = None;
+                            view.selected_seq = None;
                             view.rebuild_visible(cx);
                         });
                     }),
@@ -687,16 +757,18 @@ impl Render for NetworkMonitorView {
                 .text_color(muted_fg),
             );
 
-        // ---------- 列表（虚拟滚动） ----------
+        // ---------- 列表（虚拟滚动；返工 R4：seq 锚定选中 + 列宽可调） ----------
         let weak_row = weak.clone();
         let rows = self.visible.clone();
-        let selected_ix = self.selected;
+        let selected_seq = self.selected_seq;
+        let cw = self.col_widths;
         let row_list = list(self.list_state.clone(), move |ix, _window, cx| {
-            let Some(record) = rows.get(ix) else {
+            let Some((seq, record)) = rows.get(ix) else {
                 return div().into_any_element();
             };
+            let seq = *seq;
             let muted = cx.theme().muted_foreground;
-            let is_selected = selected_ix == Some(ix);
+            let is_selected = selected_seq == Some(seq);
             let weak_click = weak_row.clone();
 
             let (icon, icon_color, col1, col2, col3, col4) = record_row_cells(record, cx);
@@ -717,13 +789,13 @@ impl Render for NetworkMonitorView {
                     gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone()).build(_window, cx)
                 })
                 .on_click(move |_, _, cx| {
-                    let _ = weak_click.update(cx, |view, cx| view.row_click(ix, cx));
+                    let _ = weak_click.update(cx, |view, cx| view.row_click(seq, cx));
                 })
                 .child(Icon::new(icon).small().text_color(icon_color).flex_none())
                 .child(
                     Label::new(col1)
                         .text_xs()
-                        .w(px(210.))
+                        .w(px(cw.method))
                         .flex_none()
                         .truncate(),
                 )
@@ -739,7 +811,7 @@ impl Render for NetworkMonitorView {
                     Label::new(col3)
                         .text_xs()
                         .text_color(muted)
-                        .w(px(70.))
+                        .w(px(cw.duration))
                         .flex_none()
                         .truncate(),
                 )
@@ -747,12 +819,35 @@ impl Render for NetworkMonitorView {
                     Label::new(col4)
                         .text_xs()
                         .text_color(muted)
-                        .w(px(64.))
+                        .w(px(cw.size))
                         .flex_none()
                         .truncate(),
                 )
                 .into_any_element()
         });
+
+        // 表头（与行同列结构；分隔条可拖拽调整列宽，返工 R4）
+        let weak_m = weak.clone();
+        let weak_d = weak.clone();
+        let weak_s = weak.clone();
+        let list_header = h_flex()
+            .w_full()
+            .h(px(26.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .flex_none()
+            .border_b_1()
+            .border_color(border)
+            .bg(cx.theme().muted)
+            .child(div().w(px(16.)).flex_none()) // 图标占位
+            .child(Label::new("方法/状态").text_xs().text_color(muted_fg).w(px(cw.method)).flex_none().truncate())
+            .child(col_resize_handle("netmon-rs-method", weak_m, ColResizeKind::Method, cw.method))
+            .child(Label::new("URL / Host / Topic").text_xs().text_color(muted_fg).flex_1().min_w(px(80.)).truncate())
+            .child(Label::new("耗时").text_xs().text_color(muted_fg).w(px(cw.duration)).flex_none().truncate())
+            .child(col_resize_handle("netmon-rs-duration", weak_d, ColResizeKind::Duration, cw.duration))
+            .child(Label::new("大小/状态").text_xs().text_color(muted_fg).w(px(cw.size)).flex_none().truncate())
+            .child(col_resize_handle("netmon-rs-size", weak_s, ColResizeKind::Size, cw.size));
 
         let list_pane = v_flex()
             .flex_1()
@@ -765,6 +860,7 @@ impl Render for NetworkMonitorView {
             .rounded_lg()
             .overflow_hidden()
             .bg(theme_bg)
+            .child(list_header)
             .child(
                 div()
                     .flex_1()
@@ -985,6 +1081,78 @@ fn yn(v: bool) -> &'static str {
     }
 }
 
+/// 列宽拖拽负载（on_drag 类型标记；起点/列身份记在 view.col_resize，
+/// on_drag_move 闭包直接捕获 kind，payload 本身不携带数据）。
+#[derive(Clone, Copy)]
+struct ColResizeDrag;
+
+/// 拖拽 ghost（gpui on_drag 要求 Render 实体；画一条主题色竖线）。
+struct ColResizeGhost;
+
+impl Render for ColResizeGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(2.))
+            .h(px(24.))
+            .bg(cx.theme().primary)
+    }
+}
+
+/// 表头列宽分隔条（4px 宽热区，col-resize 光标；按住拖动调整左侧列宽，
+/// 返工 R4）。起点在 on_drag 构造回调记录（含拖拽起始 Point）；
+/// on_drag_move 按 gpui 语义「拖拽从本元素发起后，鼠标无论移到哪都触发」，
+/// 增量 = 当前 x − 起点 x（起点固定，手柄随列宽移动无累积漂移）。
+fn col_resize_handle(
+    id: &'static str,
+    weak: gpui::WeakEntity<NetworkMonitorView>,
+    kind: ColResizeKind,
+    start_w: f32,
+) -> gpui::AnyElement {
+    let payload = ColResizeDrag;
+    let weak_start = weak.clone();
+    let weak_move = weak.clone();
+    div()
+        .id(SharedString::from(id))
+        .w(px(4.))
+        .h_full()
+        .mx(px(-2.)) // 热区居中在列边界上，不吃相邻列点击
+        .flex_none()
+        .cursor_col_resize()
+        .on_drag(payload, move |_value, point, _window, cx| {
+            // 拖拽起始：记录起点 x 与起始列宽到 view 状态
+            let _ = weak_start.update(cx, |view, cx| {
+                view.col_resize = Some(ColResizeDragState {
+                    kind,
+                    start_x: f32::from(point.x),
+                    start_w,
+                });
+                cx.notify();
+            });
+            cx.new(|_| ColResizeGhost)
+        })
+        .on_drag_move::<ColResizeDrag>(move |event, _window, cx| {
+            let mouse_x = f32::from(event.event.position.x);
+            let _ = weak_move.update(cx, |view, cx| {
+                let Some(state) = view.col_resize else {
+                    return;
+                };
+                if state.kind != kind {
+                    return; // 不是本列的拖拽
+                }
+                let new_w = state.start_w + (mouse_x - state.start_x);
+                let mut cw = view.col_widths;
+                match state.kind {
+                    ColResizeKind::Method => cw.method = new_w,
+                    ColResizeKind::Duration => cw.duration = new_w,
+                    ColResizeKind::Size => cw.size = new_w,
+                }
+                view.col_widths = cw.clamped();
+                cx.notify();
+            });
+        })
+        .into_any_element()
+}
+
 /// MQTT 详情字段行（返工 R3：按报文类型只列有意义的字段——
 /// PINGREQ/PINGRESP/DISCONNECT 无 Topic/QoS/ClientID，CONNACK/SUBACK 无
 /// Topic；避免整排「—」与「✗/✗」误导。Broker/采集方式恒在）。
@@ -1047,7 +1215,7 @@ impl NetworkMonitorView {
         let mono_font = cx.theme().mono_font_family.clone();
         let weak = cx.weak_entity();
 
-        let selected_record = self.selected.and_then(|ix| self.visible.get(ix).cloned());
+        let selected_record = self.selected_record();
 
         let body: gpui::AnyElement = match &selected_record {
             Some(CaptureRecord::Http(h)) => {

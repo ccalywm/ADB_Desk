@@ -768,3 +768,32 @@
   sync_kill_tcpdump_by_pidfile（Drop 同步清理）。真机验证三场景：正常停止
   （设备端 0 残留）、WM_CLOSE 抓包中退出（0 残留）、taskkill /F 崩溃后
   重启（stale 回收成功）。
+
+## D-036 设备端 root 命令统一用 `su 0 sh -c`（返工 R4）
+
+- **日期：** 2026-12-23（第十一阶段返工 R4，用户反馈「部分设备有 root 但
+  探测失败启动不了抓包」）
+- **问题：** M4 实现的探测/抓包/清理全链路写死 Magisk 语法 `su -c '<cmd>'`。
+  真机实测设备 172.16.14.18（rk3568，AOSP 简单 su，`/system/xbin/su`，
+  setuid root）不支持该语法：`su -c id` 报 `su: invalid uid/gid '-c'`
+  （它把 `-c` 当成目标 uid 解析）→ 探测 su_available=false → UI 拒绝
+  启动抓包 → 用户「有 root 却只能用代理模式」。
+- **备选方案：** 1) 运行时探测 su 形态（先试 `su -c` 失败再试 `su 0 sh -c`），
+  按设备缓存选定形态；2) **统一改用 `su 0 sh -c '<cmd>'`**（显式目标
+  uid=0 + 内层 sh 执行命令）；3) 让用户手动配置 su 命令模板。
+- **决定：** 方案 2。**真机双验证**：`su 0 sh -c 'id'` 在 Magisk 设备
+  （172.16.14.9，`context=u:r:magisk:s0`）与 AOSP su 设备（172.16.14.18，
+  `context=u:r:su:s0`）上都正确返回 uid=0——Magisk su 与 AOSP su 都把首参
+  `0` 解析为目标 uid，再由内层 `sh -c` 执行命令串，语义一致。
+  统一形态后无需分设备探测/缓存/配置（方案 1/3 的复杂度全省），
+  单点函数 `su_root_cmd(cmd)` 收口。
+- **原因：** 一套语法通吃两类 su（覆盖项目实测过的全部设备）；`su 0` 的
+  uid 语义是 AOSP su 的原生接口，Magisk 为兼容性保留；内层 `sh -c` 保证
+  复合命令（管道/重定向/`echo $$`/`$(cat ...)`）在 root shell 中执行。
+  `$$` 由内层 sh 展开（单引号包裹防外层 adb shell 提前展开），pidfile
+  记录 exec 后的 tcpdump PID（真机验证一致）。
+- **影响：** network_monitor_service.rs 新增 `su_root_cmd()`，替换全部
+  6 处设备端 root 命令（能力探测 su/which、启动前 stale 清理、pidof 快照、
+  tcpdump 启动、停止清理、Drop 同步清理）。真机验证：172.16.14.18
+  探测 su✓ tcpdump✓、抓包启动成功（设备端 1 个 `-i eth0` tcpdump +
+  pidfile 一致）、捕获 107 条记录（直连 HTTP + MQTT）、停止/退出零残留。

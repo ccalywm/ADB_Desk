@@ -1949,6 +1949,67 @@ PID 锁定，用户实例全程未受影响）：**
    215/215 测试（R3 新增 4 个 mqtt_detail_rows 单测）；debug 构建零警告；
    测试产物清理（shots/r3test/配置窗口坐标还原，设备端零残留）。
 
+## 第十一阶段返工 R4（2026-12-23，用户真机使用反馈三点）
+
+**反馈 1：选中的记录会「内容漂移」**——选中第一条后新记录持续涌入，
+列表整体前移，详情面板跟着变成别的记录。根因：选中按 visible 下标存储
+（`selected: Option<usize>`），而新记录 push_front 使同一下标指向不同
+记录。修复（seq 身份锚定）：
+- 服务层：记录缓存改 `VecDeque<(u64, CaptureRecord)>`，入库分配单调
+  递增 seq（清空记录不回绕，防旧选中误匹配）；
+- UI 层：`selected: Option<usize>` → `selected_seq: Option<u64>`；
+  rebuild_visible 时按 seq 存在性校验（被过滤/溢出缓存才清除选中）；
+  行点击/高亮/详情全部按 seq 定位。新记录到达只让列表前移，详情
+  内容不再漂移。
+
+**反馈 2：记录列不能左右拖拽调整大小。** 修复：
+- 列表新增表头行（26px：图标占位/方法/状态/URL/耗时/大小 六列标题，
+  与数据行同列结构同宽度状态）；
+- 三条可调列（方法/耗时/大小）的表头右缘挂 4px 分隔条热区
+  （col-resize 光标，`mx(-2)` 居中在列边界不吃相邻点击）；
+  on_drag 起点记录（构造回调携带起始 Point + 起始列宽入
+  view.col_resize），on_drag_move 按「当前 x − 起点 x」算增量
+  （gpui 语义：拖拽自本元素发起后鼠标移出仍触发；起点固定无累积
+  漂移）；钳制范围 method 60~300 / duration 48~160 / size 56~200；
+- URL/Topic 列 flex_1 占余量（不可调，随其它列此消彼长）；
+  列宽会话内生效，跨重启持久化列入 M5。
+
+**反馈 3：部分设备有 root 但探测失败、启动不了抓包（172.16.14.18）。**
+根因（真机取证）：该设备是 **AOSP 简单 su**（/system/xbin/su），
+不认 Magisk 语法 `su -c id`（报 `invalid uid/gid '-c'`——把 -c 当 uid
+解析）；M4 全链路写死 `su -c` 故探测/启动全失败。修复（D-036）：
+统一改 **`su 0 sh -c '<cmd>'`**（显式目标 uid=0 + 内层 sh 执行）——
+真机双验证 Magisk（.9）与 AOSP su（.18）都返回 uid=0，一套语法通吃，
+无需分设备探测形态。收口到 `infra::process::su_root_cmd()` 单一实现
+（+单测），替换网络监控全部 6 处设备端 root 命令（探测 su/which
+tcpdump、stale pidfile 清理、pidof 快照、tcpdump 启动、停止清理、
+Drop 同步清理）。**同源修复**：第三阶段文件管理器的 root 回退
+（file_service.rs 的 su_available 探测与 run_shell 提权重试，D-016）
+也写死 `su -c`——在 .18 这类设备上同样静默失效（root 探测 false，
+访问 /sdcard/Android/data 等目录失败）。属同根因最小修复（非重写
+已验收功能），一并改用 su_root_cmd（Magisk 设备行为不变）。
+
+**R4 真机复验（2026-12-23，Windows debug 构建，真机 172.16.14.18:5555
+——正是反馈中探测失败的 AOSP su 设备，KI-011/KI-027 纪律，PID 锁定）：**
+1. **③ 最强验证**：.18 探测显示 su✓ tcpdump✓（此前 su✗）；抓包模式
+   启动成功——设备端仅 1 个 `-i eth0` tcpdump、pidfile PID 一致、
+   状态栏「Root 抓包中：172.16.14.18:5555 接口 eth0」；**捕获 107 条
+   记录**（直连 HTTP GET + MQTT PINGREQ/PINGRESP 实时进列表）。
+2. **① 选中锚定**：点开一条 PINGRESP 记录后等 12 秒（记录 99→107，
+   8 条新记录涌入列表前移）→ 详情面板仍是同一条 PINGRESP
+   （Broker 172.16.13.28:1883），未漂移到新记录。
+3. **② 列宽拖拽**：合成拖拽（PostMessage 按下→8 步移动→抬起）方法列
+   分隔条 → URL/Host/TOPIC 表头 x 从 382 右移至 586、大小列 1239→1275，
+   数据行对齐无错位（合成拖拽像素增量与真实鼠标非严格 1:1，方向与
+   生效确认）。
+4. 1280×800 布局回归：新增表头行后工具栏/过滤行/列表/详情无塌缩溢出。
+5. 零残留：停止抓包 → .18 设备端 tcpdump 0、pidfile 删除、.9/.18 代理
+   均 `:0`；WM_CLOSE 退出正常；216/216 测试（R4 新增 su_root_cmd 单测）；
+   debug/release 双构建零警告、改动文件 clippy 清零；测试产物清理
+   （shots 删除、配置窗口坐标还原）。
+6. file_service 同源修复真机验证：.18 上 `su 0 sh -c 'id'` 返回 uid=0、
+   `ls /data/data` 正常（旧形态 `su -c id` 同机报 invalid uid/gid）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -1956,10 +2017,13 @@ KI-012（主线程栈溢出）/ KI-013（h_flex 高度塌缩）为第三阶段�
 重要踩坑，规则已固化到 AGENTS.md 第 4 节第 5/6 条。
 KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返工实测发现，
 对话框一律在同步事件回调中打开。
+KI-028（设备端 su 语法不统一：Magisk `su -c` 在 AOSP 简单 su 上静默失效）
+为返工 R4 用户反馈实测发现，规则：设备端 root 命令一律经
+`infra::process::su_root_cmd()`（`su 0 sh -c`），禁止手写 su 形态（D-036）。
 
 ## 下一步（唯一）
 
-**第十一阶段 M1+M2+M4+M3 与返工 R1/R2 全部完成真机实测，等待用户验收**。
+**第十一阶段 M1+M2+M4+M3 与返工 R1/R2/R3/R4 全部完成真机实测，等待用户验收**。
 
 - 用户反馈「MQTT 无法监听（明文）」→ M4 Root tcpdump 被动抓包 +
   M3 MQTT 14 类报文解析已实装并真机验证：用户设备上探视/医护 App 的

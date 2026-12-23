@@ -2,7 +2,7 @@
 // Domain 层：纯字节变换，零 gpui 依赖，可独立单测（服务层只管进程生命周期）。
 //
 // 数据流（总指令 5.7 统一模型，被动捕获与代理记录同构）：
-//   adb exec-out su -c 'tcpdump -i <iface> -U -w - -s 0 <BPF> 2>/dev/null'
+//   adb exec-out su 0 sh -c 'tcpdump -i <iface> -U -w - -s 0 <BPF> 2>/dev/null'
 //   → PcapStreamParser（增量解帧，Ethernet/IPv4/TCP）
 //   → TcpFlowTable（五元组流重组：中途接入/乱序/重传安全）
 //   → 每流协议判定与解析：

@@ -222,10 +222,13 @@ walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超
   FileBrowser `subscribe_in` 该事件——上传成功且序列号匹配 → `reload_device`，
   下载成功 → `reload_local`。取代原先"拖拽下载后 1.5s 定时刷新"的猜测方案
   （定时方案无法覆盖大文件与非拖拽入口，且上传方向完全漏刷）。
-- **root(su) 权限回退（D-016）**：所有设备端 shell 命令统一经
-  `FileManagerService::run_shell`；permission denied 时探测一次 `su -c id`
-  （按设备缓存于 `Arc<Mutex<HashMap>>`，随 Clone 共享），可用则以 `su -c '<原命令>'`
-  重试。仅覆盖 shell 命令；adb push/pull 不经 shell，其权限失败如实报错。
+- **root(su) 权限回退（D-016，返工 R4 更新 su 形态 D-036）**：所有设备端
+  shell 命令统一经 `FileManagerService::run_shell`；permission denied 时
+  探测一次 `su 0 sh -c 'id'`（按设备缓存于 `Arc<Mutex<HashMap>>`，随 Clone
+  共享），可用则以 `su 0 sh -c '<原命令>'` 重试（infra::process::su_root_cmd
+  单一实现，通吃 Magisk 与 AOSP 简单 su——AOSP su 不认 Magisk 的 `su -c`，
+  真机 172.16.14.18 实证）。仅覆盖 shell 命令；adb push/pull 不经 shell，
+  其权限失败如实报错。
 
 
 ### 3.4 Logcat 数据流（第四阶段已实现，与先行约定一致）
@@ -594,7 +597,7 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
   设备断开 → Root observe 回调检查在线 → on_device_disconnected 联动停止；
   应用退出 → 服务 Drop → 代理 stop（WM_CLOSE 零残留实测两轮验证）。
 
-探测 Root 能力（M4 前置，一次性命令非轮询）：su -c id / which tcpdump,
+探测 Root 能力（M4 前置，一次性命令非轮询）：su 0 sh -c id / which tcpdump,
   iptables,ip6tables,nft / ip -o link show → DeviceCapability{su_available,
   tcpdump, iptables, ip6tables, nft, interfaces}（过滤 lo/@ 虚拟接口）；
   D-033：真机探测发现设备 iptables 已有 AFWall+ 类规则链（oem_nat_pre/
@@ -630,13 +633,14 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
 
 ```
 启动监控（Root 模式，D-033 被动抓包，零防火墙改动）：
-  能力前置检查（su -c id / which tcpdump，缺失则中文报错拒绝启动）
+  能力前置检查（su 0 sh -c id / which tcpdump，D-036 通吃 Magisk/AOSP su，
+    缺失则中文报错拒绝启动）
   → 接口选择：`ip -o -4 addr show` 只取有 IPv4 的数据接口（parse_interfaces
     过滤 lo/127.；真机踩坑修复——`ip -o link show` 下 dummy0 排 eth0 前
     被误选抓到零流量）；接口名字符集校验（防注入）
   → cleanup_stale_pidfile（回收上次崩溃遗留的孤儿 tcpdump，按 pidfile 精确 kill）
   → 快照设备端已有 tcpdump PID（preexisting，停止时差集兜底用）
-  → spawn_streaming：`adb -s <serial> exec-out su -c 'echo $$ > <pidfile>;
+  → spawn_streaming：`adb -s <serial> exec-out su 0 sh -c 'echo $$ > <pidfile>;
     exec tcpdump -i <iface> -U -w - -s 0 "tcp and not port 5555" 2>/dev/null'`
     · exec 换进程 PID 不变 → pidfile 精确记录 tcpdump PID（真机验证一致）
     · BPF `not port 5555` 排除 adb 无线调试反馈环（真机 0 条 5555 流量）
@@ -678,7 +682,7 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
   抓包残留进程：[25986]」）
 ```
 
-- **真机实证杀本地 adb 不杀设备端 tcpdump**（su -c 派生进程脱离 adb 会话；
+- **真机实证杀本地 adb 不杀设备端 tcpdump**（su 派生进程脱离 adb 会话；
   `-w -` 写 stdout 时本地管道关闭 tcpdump 也不因 SIGPIPE 退出）——这是
   pidfile 精确清理的根本原因（差集在「启动后其它工具又起 tcpdump」时会
   误杀，pidfile 无此问题）。
@@ -949,7 +953,7 @@ NetworkMonitorView(实体页) ──► NetworkMonitorService(Entity, Root 长�
   有界 512（背压）；**双模式互斥**（Standard 代理 / Root tcpdump，同一
   时刻只运行一种）：代理模式设备代理设置/恢复经 AdbService（原值保存、
   空值归一 `:0`、异常退出 Drop 兜底），Root 模式 spawn_streaming 拉起
-  `adb exec-out su -c tcpdump` 流式 pcap → RootCapturePipeline 解析入库
+  `adb exec-out su 0 sh -c tcpdump` 流式 pcap → RootCapturePipeline 解析入库
   （pidfile 三重清理，D-035）；设备断开由 Root observe 回调联动
   on_device_disconnected 停止；NetworkMonitorView 是其唯一订阅者
   （Changed 事件驱动）。见 3.4h（代理）/ 3.4i（Root 抓包）。

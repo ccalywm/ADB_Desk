@@ -537,3 +537,22 @@
   4. 截图分析前先 OCR 确认画面里有目标应用内容（如「ADBDesk」标题），
      防止分析别人窗口的画面（KI-011 教训「死后截图」的同族问题：
      「错窗截图」）。
+
+## KI-028 设备端 su 语法不统一：Magisk `su -c` 在 AOSP 简单 su 上失效
+
+- **记录日期：** 2026-12-23（第十一阶段返工 R4，用户反馈真机 172.16.14.18
+  有 root 但探测失败）
+- **问题描述：** Android 设备 su 实现分两类：Magisk su 支持 `su -c '<cmd>'`；
+  AOSP 简单 su（/system/xbin/su，setuid root）把 `-c` 当目标 uid 解析，
+  报 `su: invalid uid/gid '-c'`。项目早期（第三阶段文件管理 root 回退、
+  第十一阶段 M4 抓包）都写死 `su -c`，在 AOSP su 设备上**静默失败**
+  （探测返回无 root → 功能被拒或降级，无报错提示）。
+- **复现条件：** 设备使用 AOSP 简单 su（非 Magisk 系）。
+- **影响范围：** 一切设备端 root 命令（文件管理 root 回退、网络监控
+  tcpdump 抓包/pidfile 清理、能力探测）。
+- **当前状态：** 已修复（D-036）。
+- **解决方案（纪律）：** 设备端 root 命令**一律**经
+  `infra::process::su_root_cmd()`（`su 0 sh -c '<cmd>'`，真机双验证
+  Magisk/AOSP 通吃：首参 0 是两类 su 共同的目标 uid 语义，内层 sh -c
+  执行复合命令）。**禁止**在服务层手写 `su -c` 或裸 `su` 字符串；
+  新增 root 能力时复用该单点函数。

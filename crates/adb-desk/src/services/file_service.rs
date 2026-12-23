@@ -14,7 +14,7 @@ use crate::domain::file::{
     DeviceFileErrorKind, FileEntry, LocalEntry, classify_device_error, device_path_join,
     device_path_parent, is_valid_local_path, normalize_device_path, parse_ls_output,
 };
-use crate::infra::process::{CommandOutput, quote_device_arg};
+use crate::infra::process::{quote_device_arg, su_root_cmd, CommandOutput};
 use crate::services::adb::{AdbError, AdbService};
 
 /// 文件操作错误（用户可见，中文提示 + 保留原始输出）。
@@ -79,16 +79,17 @@ impl FileManagerService {
         }
     }
 
-    /// 探测设备 root（su -c）是否可用。Android 11+ 限制 shell 用户访问
+    /// 探测设备 root（su）是否可用。Android 11+ 限制 shell 用户访问
     /// /sdcard/Android/data 等目录（真机实测 permission denied），
-    /// 已 root 设备（如 Magisk）可用 su 绕过。结果按设备缓存。
+    /// 已 root 设备可用 su 绕过。结果按设备缓存。
+    /// 用 `su 0 sh -c` 通吃 Magisk/AOSP su（D-036，返工 R4）。
     async fn su_available(&self, serial: &str) -> bool {
         if let Some(available) = self.su_state.lock().unwrap().get(serial).copied() {
             return available;
         }
         let probe = self
             .adb
-            .run_with(Some(serial), &["shell", "su -c id"], Duration::from_secs(10))
+            .run_with(Some(serial), &["shell", &su_root_cmd("id")], Duration::from_secs(10))
             .await;
         let available = matches!(&probe, Ok(out) if out.stdout.contains("uid=0"));
         tracing::info!("设备 {serial} root(su) 可用性探测：{available}");
@@ -99,7 +100,8 @@ impl FileManagerService {
         available
     }
 
-    /// 执行设备 shell 命令；权限拒绝且设备可用 root 时自动用 `su -c` 重试一次。
+    /// 执行设备 shell 命令；权限拒绝且设备可用 root 时自动用
+    /// `su 0 sh -c` 重试一次（D-036，通吃 Magisk/AOSP su）。
     async fn run_shell(
         &self,
         serial: &str,
@@ -116,7 +118,7 @@ impl FileManagerService {
                 if raw.to_lowercase().contains("permission denied") =>
             {
                 if self.su_available(serial).await {
-                    let su_command = format!("su -c {}", quote_device_arg(command));
+                    let su_command = su_root_cmd(command);
                     let out = self
                         .adb
                         .run_with(Some(serial), &["shell", &su_command], timeout)
@@ -148,7 +150,7 @@ impl FileManagerService {
         };
         let command = format!("ls -la {}", quote_device_arg(&ls_target));
         // Android 11+ 限制 shell 用户读取 /sdcard/Android/data 等目录，
-        // run_shell 在权限拒绝时自动以 su -c 回退（设备已 root 才生效）
+        // run_shell 在权限拒绝时自动以 su 0 sh -c 回退（设备已 root 才生效，D-036）
         let output = self
             .run_shell(serial, &command, Duration::from_secs(15))
             .await?;

@@ -3,13 +3,13 @@
 // 职责：
 // - Standard 模式（M1+M2）：启停桌面端代理（ProxyServer）+ 经 ADB 设置/恢复
 //   设备全局 HTTP 代理（settings put global http_proxy）；
-// - Root 模式（M4，D-033 被动抓包）：设备端 `su -c 'tcpdump -i <iface>
+// - Root 模式（M4，D-033 被动抓包）：设备端 `su 0 sh -c 'tcpdump -i <iface>
 //   -U -w - -s 0 <BPF> 2>/dev/null'` 流式 pcap → RootCapturePipeline
 //   （TCP 重组 + MQTT/HTTP/TLS 元数据解析）→ 统一记录模型入库；
 //   不改任何防火墙规则；BPF 排除 adb 端口（无线调试 5555）防反馈环；
-//   停止时 kill 本地 adb 进程 + `su -c killall tcpdump` 差集清理设备端
-//   （killall 可能误杀其它工具的 tcpdump——启动前快照 PID、只杀新增，
-//   总指令「只删自建」同原则）；
+//   **su 用 `su 0 sh -c` 通吃 Magisk 与 AOSP 简单 su**（返工 R4：AOSP
+//   su 不认 Magisk 的 `su -c`，报 invalid uid/gid）；停止时 kill 本地 adb
+//   + pidfile 精确清理设备端 tcpdump（D-035 三重保险，只删自建）；
 // - 记录入库：两种模式共用有界环形缓存（约束 3.4-7），数据驱动 notify UI；
 // - CA 管理：CertAuthority 加载/生成（config 目录持久化）、导出 PEM（供设备
 //   安装引导，总指令 5.4）；
@@ -29,7 +29,7 @@ use gpui::{Context, EventEmitter, SharedString};
 
 use crate::domain::net_capture::{CaptureRecord, DecryptStatus};
 use crate::domain::root_capture::RootCapturePipeline;
-use crate::infra::process::{quote_device_arg, ProcessHandle, StreamChunk};
+use crate::infra::process::{su_root_cmd, ProcessHandle, StreamChunk};
 use crate::services::adb::AdbService;
 use crate::services::cert_authority::{default_ca_dir, CertAuthority};
 use crate::services::proxy_service::{ProxyServer, ProxyStats};
@@ -119,8 +119,11 @@ pub struct NetworkMonitorService {
     monitoring_serial: Option<String>,
     /// 启动监控前设备的原代理值（停止时恢复；None = 原本无代理 ":0"）
     saved_proxy: Option<String>,
-    /// 记录缓存（新在前，有界）
-    records: VecDeque<CaptureRecord>,
+    /// 记录缓存（新在前，有界；每条带单调递增 seq——返工 R4：UI 选中
+    /// 按 seq 锚定身份，新记录到达不再让选中内容漂移）
+    records: VecDeque<(u64, CaptureRecord)>,
+    /// 下一条记录的 seq（单调递增，清空记录也不回绕，防旧选中误匹配）
+    next_seq: u64,
     /// 累计计数（含被丢弃的，UI 显示「共 N，缓存 M」）
     total_count: u64,
     /// 溢出丢弃计数
@@ -154,6 +157,7 @@ impl NetworkMonitorService {
             monitoring_serial: None,
             saved_proxy: None,
             records: VecDeque::new(),
+            next_seq: 1,
             total_count: 0,
             dropped_count: 0,
             https_decrypted: 0,
@@ -189,7 +193,8 @@ impl NetworkMonitorService {
         self.monitoring_serial.as_deref()
     }
 
-    pub fn records(&self) -> &VecDeque<CaptureRecord> {
+    /// 记录缓存（seq + 记录；seq 单调递增，UI 选中锚定用，返工 R4）。
+    pub fn records(&self) -> &VecDeque<(u64, CaptureRecord)> {
         &self.records
     }
 
@@ -352,7 +357,7 @@ impl NetworkMonitorService {
     }
 
     /// 启动监控（Root 模式，M4/D-033 被动抓包）：能力前置检查 → 快照已有
-    /// tcpdump PID → spawn 流式 `adb exec-out su -c 'tcpdump ... 2>/dev/null'`
+    /// tcpdump PID → spawn 流式 `adb exec-out su 0 sh -c 'tcpdump ... 2>/dev/null'`
     /// → 消费任务（pcap → RootCapturePipeline → 统一记录入库）。
     /// **零防火墙改动**（D-033）；BPF 排除 adb 端口防反馈环。
     fn start_tcpdump(&mut self, serial: String, cx: &mut Context<Self>) {
@@ -381,7 +386,7 @@ impl NetworkMonitorService {
             // 1. 能力检查（必要时现场探测 su + tcpdump）
             if need_probe {
                 let su_ok = adb
-                    .run_for_device(&serial2, &["shell", "su -c id"])
+                    .run_for_device(&serial2, &["shell", &su_root_cmd("id")])
                     .await
                     .map(|out| out.stdout.contains("uid=0"))
                     .unwrap_or(false);
@@ -393,7 +398,7 @@ impl NetworkMonitorService {
                     return;
                 }
                 let has_tcpdump = adb
-                    .run_for_device(&serial2, &["shell", "su -c 'which tcpdump'"])
+                    .run_for_device(&serial2, &["shell", &su_root_cmd("which tcpdump")])
                     .await
                     .map(|out| !out.stdout.trim().is_empty())
                     .unwrap_or(false);
@@ -437,7 +442,7 @@ impl NetworkMonitorService {
             let pidfile = tcpdump_pidfile_path(&serial2);
             cleanup_stale_pidfile(&adb, &serial2, &pidfile).await;
             let preexisting = adb
-                .run_for_device(&serial2, &["shell", "su -c 'pidof tcpdump'"])
+                .run_for_device(&serial2, &["shell", &su_root_cmd("pidof tcpdump")])
                 .await
                 .map(|out| parse_pids(&out.stdout))
                 .unwrap_or_default();
@@ -464,7 +469,9 @@ impl NetworkMonitorService {
             let device_cmd = format!(
                 "echo $$ > {pidfile}; exec tcpdump -i {interface} -U -w - -s 0 '{bpf}' 2>/dev/null"
             );
-            let su_cmd = format!("su -c {}", quote_device_arg(&device_cmd));
+            // su_root_cmd 用单引号包裹 → `$$` 由内层 sh -c 展开为 sh 自身 PID
+            // （exec 后不变 = tcpdump PID），不被 adb 外层 shell 提前展开
+            let su_cmd = su_root_cmd(&device_cmd);
             let spawned = this.update(cx, |svc, _| {
                 // 与 LogcatService 同模式：显式 -s serial（约束 3.1-8）
                 svc.adb.spawn_streaming(&["-s", &serial2, "exec-out", &su_cmd])
@@ -740,9 +747,9 @@ impl NetworkMonitorService {
     pub fn probe_capability(&mut self, serial: String, cx: &mut Context<Self>) {
         let adb = self.adb.clone();
         cx.spawn(async move |this, cx| {
-            // su 可用性
+            // su 可用性（su 0 sh -c 通吃 Magisk/AOSP，返工 R4）
             let su = adb
-                .run_for_device(&serial, &["shell", "su -c id"])
+                .run_for_device(&serial, &["shell", &su_root_cmd("id")])
                 .await
                 .map(|out| out.stdout.contains("uid=0"))
                 .unwrap_or(false);
@@ -856,7 +863,9 @@ impl NetworkMonitorService {
             }
             CaptureRecord::Mqtt(_) => {}
         }
-        self.records.push_front(record);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.records.push_front((seq, record));
         self.total_count += 1;
         while self.records.len() > RECORD_BUFFER_LIMIT {
             self.records.pop_back();
@@ -896,11 +905,10 @@ fn sync_kill_tcpdump_by_pidfile(adb: &AdbService, serial: &str, pidfile: &str) {
     let Some(adb_path) = adb.adb_path() else {
         return;
     };
-    // 单条设备端命令：按 pidfile 精确 kill + 删除 pidfile（$(cat) 在
-    // 设备端 sh 展开；pidfile 路径由 tcpdump_pidfile_path 生成，字符集已限）
-    let cmd_str = format!(
-        "su -c 'kill $(cat {pidfile} 2>/dev/null) 2>/dev/null; rm -f {pidfile}'"
-    );
+    // 单条设备端命令：按 pidfile 精确 kill + 删除 pidfile（$(cat) 由内层
+    // sh -c 展开；pidfile 路径由 tcpdump_pidfile_path 生成，字符集已限）
+    let inner = format!("kill $(cat {pidfile} 2>/dev/null) 2>/dev/null; rm -f {pidfile}");
+    let cmd_str = su_root_cmd(&inner);
     let child = std::process::Command::new(&adb_path)
         .args(["-s", serial, "shell", &cmd_str])
         .stdin(std::process::Stdio::null())
@@ -1003,12 +1011,16 @@ fn parse_pids(output: &str) -> Vec<u32> {
 /// SIGPIPE 也不触发——孤儿只能显式 kill；pidfile 保证只杀本工具自建的）。
 async fn cleanup_stale_pidfile(adb: &AdbService, serial: &str, pidfile: &str) {
     let out = adb
-        .run_for_device(serial, &["shell", &format!("su -c 'cat {pidfile} 2>/dev/null'")])
+        .run_for_device(serial, &["shell", &su_root_cmd(&format!("cat {pidfile} 2>/dev/null"))])
         .await;
     if let Ok(out) = out {
         let pids = parse_pids(&out.stdout);
         if !pids.is_empty() {
-            let cmd = format!("su -c 'kill {} 2>/dev/null; rm -f {pidfile}'", pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "));
+            let inner = format!(
+                "kill {} 2>/dev/null; rm -f {pidfile}",
+                pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")
+            );
+            let cmd = su_root_cmd(&inner);
             let _ = adb.run_for_device(serial, &["shell", &cmd]).await;
             tracing::info!("已清理上次抓包残留进程：{pids:?}（pidfile {pidfile}）");
         }
@@ -1025,19 +1037,19 @@ async fn cleanup_tcpdump(adb: &AdbService, serial: &str, pidfile: &str, preexist
     let mut killed = 0usize;
     // 1. pidfile 精确清理
     let out = adb
-        .run_for_device(serial, &["shell", &format!("su -c 'cat {pidfile} 2>/dev/null'")])
+        .run_for_device(serial, &["shell", &su_root_cmd(&format!("cat {pidfile} 2>/dev/null"))])
         .await;
     let pidfile_pids = out.map(|o| parse_pids(&o.stdout)).unwrap_or_default();
     if !pidfile_pids.is_empty() {
         let list = pidfile_pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
-        let cmd = format!("su -c 'kill {list} 2>/dev/null; rm -f {pidfile}'");
+        let cmd = su_root_cmd(&format!("kill {list} 2>/dev/null; rm -f {pidfile}"));
         if adb.run_for_device(serial, &["shell", &cmd]).await.is_ok() {
             killed += pidfile_pids.len();
         }
     }
     // 2. 差集兜底（只杀 pidfile 之外的新增进程；preexisting 与已杀的不动）
     let current = adb
-        .run_for_device(serial, &["shell", "su -c 'pidof tcpdump'"])
+        .run_for_device(serial, &["shell", &su_root_cmd("pidof tcpdump")])
         .await
         .map(|out| parse_pids(&out.stdout))
         .unwrap_or_default();
@@ -1045,7 +1057,7 @@ async fn cleanup_tcpdump(adb: &AdbService, serial: &str, pidfile: &str, preexist
         if preexisting.contains(&pid) || pidfile_pids.contains(&pid) {
             continue;
         }
-        let cmd = format!("su -c 'kill {pid}'");
+        let cmd = su_root_cmd(&format!("kill {pid}"));
         if adb.run_for_device(serial, &["shell", &cmd]).await.is_ok() {
             killed += 1;
         }
