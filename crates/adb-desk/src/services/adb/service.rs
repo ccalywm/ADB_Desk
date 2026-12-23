@@ -258,9 +258,7 @@ impl AdbService {
             .await
     }
 
-    /// `adb disconnect [HOST:PORT]`：断开无线连接。
-    /// 设备页「断开」操作将在无线设备卡片完善时接入。
-    #[allow(dead_code)]
+    /// `adb disconnect [HOST:PORT]`：断开无线连接（返工 R5 接入设备页「断开」按钮）。
     pub async fn disconnect(&self, host_port: Option<&str>) -> Result<CommandOutput, AdbError> {
         match host_port {
             Some(hp) => self.run(&["disconnect", hp]).await,

@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,6 +41,7 @@ use crate::domain::api_debug::{
 };
 use crate::domain::file::human_size;
 use crate::services::api_debug_service::{ApiDebugEvent, ApiDebugService};
+use crate::ui::root::Root;
 
 /// Body 形态选项（下拉展示顺序，与 BodyKind 映射）。
 const BODY_OPTIONS: [&str; 5] = ["无", "JSON", "Raw Text", "x-www-form-urlencoded", "multipart/form-data"];
@@ -66,6 +67,11 @@ struct MultipartRow {
 pub struct ApiDebugView {
     /// API 调试服务（Root 长驻：历史/收藏/环境/Cookie 持久化在服务里）
     service: Entity<ApiDebugService>,
+    /// Root 弱引用（返工 R5：导出 HAR 经自绘 DirPicker 时需 Root 打开浮层；
+    /// 仅事件回调/异步任务中 update，KI-011）
+    root: WeakEntity<Root>,
+    /// 默认导出目录（None = 导出时弹自绘 DirPicker，返工 R5）
+    export_dir: Option<String>,
 
     // ---- 输入编辑器 ----
     url_input: Entity<InputState>,
@@ -110,6 +116,8 @@ impl ApiDebugView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         service: Entity<ApiDebugService>,
+        root: WeakEntity<Root>,
+        export_dir: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,6 +151,8 @@ impl ApiDebugView {
 
         let mut view = Self {
             service: service.clone(),
+            root,
+            export_dir,
             url_input,
             body_json,
             body_raw,
@@ -601,43 +611,83 @@ impl ApiDebugView {
         });
     }
 
-    /// 导出历史为 HAR 文件（系统保存对话框，同 Logcat 导出模式）。
-    fn export_har(&mut self, cx: &mut Context<Self>) {
+    /// 导出历史为 HAR 文件（返工 R5 统一导出模式：已设默认导出目录直接
+    /// 落地，未设弹自绘 DirPicker 可记住默认——不再用系统保存对话框）。
+    fn export_har(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<u64> = {
             let svc = self.service.read(cx);
             svc.history().iter().map(|r| r.id).collect()
         };
         if ids.is_empty() {
+            crate::services::operation_log::notify_warn(window, cx, "没有可导出的历史记录");
             return;
         }
         let Some(har) = self.service.read(cx).export_har_of(&ids) else {
             return;
         };
-        let start_dir = default_start_dir();
         let suggested = format!(
             "api_debug_{}.har",
             crate::domain::capture::compact_stamp(unix_now_secs())
         );
-        let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        let root = self.root.clone();
+        let export_dir = self.export_dir.clone();
+        crate::ui::export_flow::resolve_export_dir(
+            self,
+            root,
+            export_dir,
+            "选择 HAR 导出目录".into(),
+            cx,
+            move |view, dir, cx| {
+                view.write_har(dir, suggested, har, cx);
+            },
+        );
+    }
+
+    /// 写盘 HAR（后台执行器；成功/失败弹通知）。
+    fn write_har(
+        &mut self,
+        dir: PathBuf,
+        suggested: String,
+        har: String,
+        cx: &mut Context<Self>,
+    ) {
+        let path = dir.join(suggested);
+        let write_path = path.clone();
         cx.spawn(async move |this, cx| {
-            let path = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                _ => return,
-            };
-            let write_path = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { std::fs::write(&write_path, har.as_bytes()) })
+                .spawn(async move {
+                    if let Some(parent) = write_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&write_path, har.as_bytes())
+                })
                 .await;
-            let _ = this.update(cx, |_view, cx| {
-                match result {
-                    Ok(()) => tracing::info!("HAR 已导出：{}", path.display()),
-                    Err(err) => tracing::error!("导出 HAR 失败：{err}"),
+            let _ = this.update_in(cx, |_view, window, cx| match result {
+                Ok(()) => {
+                    tracing::info!("HAR 已导出：{}", path.display());
+                    crate::services::operation_log::notify_success(
+                        window,
+                        cx,
+                        format!("HAR 已导出：{}", path.display()),
+                    );
                 }
-                cx.notify();
+                Err(err) => {
+                    tracing::error!("导出 HAR 失败：{err}");
+                    crate::services::operation_log::notify_error(
+                        window,
+                        cx,
+                        format!("导出 HAR 失败：{err}"),
+                    );
+                }
             });
         })
         .detach();
+    }
+
+    /// 默认导出目录同步（Root::set_export_dir 联动，返工 R5）。
+    pub fn sync_export_dir(&mut self, dir: Option<String>) {
+        self.export_dir = dir;
     }
 }
 
@@ -668,16 +718,6 @@ fn content_kind_label(kind: ContentKind) -> &'static str {
         ContentKind::Text => "文本",
         ContentKind::Binary => "二进制",
     }
-}
-
-fn default_start_dir() -> PathBuf {
-    directories::UserDirs::new()
-        .and_then(|dirs| {
-            dirs.download_dir()
-                .or_else(|| dirs.document_dir())
-                .map(|p| p.to_path_buf())
-        })
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 impl ApiDebugView {
@@ -1931,9 +1971,9 @@ impl ApiDebugView {
                                 .icon(IconName::Download)
                                 .label("导出 HAR")
                                 .tooltip("导出全部历史为 HAR 1.2 诊断文件（Header 已脱敏）")
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let _ = weak_export.update(cx, |view, cx| {
-                                        view.export_har(cx);
+                                        view.export_har(window, cx);
                                     });
                                 }),
                         )

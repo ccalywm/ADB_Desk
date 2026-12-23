@@ -582,3 +582,49 @@
   （该路径的窗口映射有效，页面既有先例）。写回调时对
   `weak.update/update_in` 的 Err 分支至少 `tracing::warn`，不得裸 `let _ =`
   吞掉（本 KI 排查因此多耗一轮）。
+
+## KI-030 配置放程序运行目录后，exe 在只读位置会保存失败（D-038 边界）
+
+- **记录日期：** 2026-12-23（返工 R5，D-038 配置便携化迁移）
+- **问题描述：** 配置从用户目录（`%APPDATA%\adb-desk\config`）迁到
+  **exe 所在目录/config/**（便携化）。若 exe 被放在
+  `C:\Program Files\` 等受 UAC 保护的目录，普通权限进程无法在其下创建/
+  写入 config 目录，`AppConfig::save()`、CA 证书持久化、api_debug.json
+  都会写盘失败。
+- **复现条件：** 应用安装在需要管理员权限写入的目录（Program Files 等），
+  以普通权限运行。
+- **影响范围：** 配置不落盘（主题/窗口位置/设备别名/默认导出目录/CA 证书
+  等重启后丢失；HTTPS 解密每次生成新 CA 需设备重装）。功能仍可用，
+  只是不持久化。
+- **当前状态：** 已规避（接受为便携化方案的固有边界）。`save()` 写失败
+  只记 `tracing::error` 中文日志、不崩溃、不阻断 UI（既有健壮行为）。
+  便携化方案的预期使用形态是解压到用户可写目录（如 `D:\adb-desk\`），
+  此时无任何问题。
+- **后续可选缓解（暂不实现，避免过度设计）：** 启动时探测 config 目录
+  可写性，不可写则中文提示「当前目录无写入权限，配置不会保存，建议将
+  应用移动到用户可写目录或以管理员运行」；或回退到用户目录。待用户实际
+  遇到再评估。
+
+## KI-031 页面实体 Context 内经 WeakEntity 再 update 同一实体 = 重入闪退
+
+- **记录日期：** 2026-12-23（返工 R5，共享导出辅助 export_flow 真机验证：
+  API 调试页点「导出 HAR」（export_dir 已设的直落分支）进程直接闪退，
+  无 panic 堆栈——GPUI 实体借用冲突的典型形态）
+- **问题描述：** 页面方法（已持有 `&mut Context<Self>`，实体被框架 lease）
+  内部再调 `this.update(cx, ...)`（this = 自身 WeakEntity）= 对同一实体
+  二次 lease → GPUI 检测借用冲突直接 abort。共享辅助函数若设计成
+  「一律经 WeakEntity 回调」，同步直落分支就会踩中此雷；而**延迟回调**
+  （DirPicker 确认等，调用栈已退出、lease 已释放）用 WeakEntity::update
+  是安全的——同一函数两分支必须区别对待。
+- **复现条件：** 在实体自身的事件回调/方法执行期间，对同一实体调
+  WeakEntity::update（含经共享 helper 间接调用）。
+- **影响范围：** 任何抽取「同步 + 异步回调」两态共享辅助的场景。
+- **当前状态：** 已修复（export_flow::resolve_export_dir 签名改收
+  `view: &mut T`——直落分支直接同步调用；仅 None 分支的 DirPicker 延迟
+  回调内用 `this.update`。三处调用点修正后真机复验通过）。
+- **解决方案（纪律）：** ① 页面方法内操作 self 直接用 `&mut self`
+  （已在 lease 中），**禁止**绕 WeakEntity 自更新；② 共享 helper 需要
+  双分支时签名同时收 `view: &mut T` 与 `this: WeakEntity<T>`，同步分支
+  用前者、延迟回调用后者；③ 与 KI-011（render 内禁 read_with/update
+  正在渲染的实体链）同源——GPUI 实体同一时刻只允许一个 lease，
+  「谁持有 lease 谁直接改，跨栈才走 weak」。

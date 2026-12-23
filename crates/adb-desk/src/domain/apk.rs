@@ -319,6 +319,58 @@ pub fn parse_launcher_component(output: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// 当前前台应用信息（返工 R5：应用管理页展示「当前前台 Activity」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundApp {
+    /// 包名（组件名 `/` 前段）
+    pub package: String,
+    /// 组件全名（`包名/Activity`；Activity 可能是相对类名 `.Xxx`）
+    pub component: String,
+    /// Activity 类名（相对类名已展开为全名）
+    pub activity: String,
+}
+
+/// 解析 `dumpsys activity activities`（设备端已 grep 过滤）输出，提取前台 Activity。
+///
+/// 真机采样（Android 11 rk3568 两台一致）：
+/// ```text
+/// mResumedActivity: ActivityRecord{3c4f5ae u0 com.itc.medicalcare/com.itc.nurse_auxiliary_terminal.ui.main.AuxMainActivity t2543}
+///   mFocusedApp=ActivityRecord{... 同形态}
+/// ```
+/// 优先取 mResumedActivity（前台可见），缺失时回退 mFocusedApp（窗口焦点）；
+/// 组件串在 `ActivityRecord{...}` 内，按空白切分后取含 `/` 的段。
+pub fn parse_foreground_activity(output: &str) -> Option<ForegroundApp> {
+    let pick = |marker: &str| -> Option<String> {
+        output
+            .lines()
+            .map(|line| line.trim().trim_end_matches('\r'))
+            .find(|line| line.contains(marker))?
+            .split("ActivityRecord{")
+            .nth(1)?
+            .split_whitespace()
+            .find(|tok| tok.contains('/'))
+            .map(|s| s.to_string())
+    };
+    let component = pick("mResumedActivity").or_else(|| pick("mFocusedApp"))?;
+    let (package, activity_rel) = component.split_once('/')?;
+    if package.is_empty() {
+        return None;
+    }
+    // 相对类名（.MainActivity / MainActivity）展开为全名
+    let activity = if activity_rel.starts_with('.') {
+        format!("{package}{activity_rel}")
+    } else if !activity_rel.contains('.') {
+        format!("{package}.{activity_rel}")
+    } else {
+        activity_rel.to_string()
+    };
+    Some(ForegroundApp {
+        package: package.to_string(),
+        component,
+        activity,
+    })
+}
+
 /// 解析 `dumpsys package <名>` + `pm path` 输出为 AppDetail。
 pub fn parse_dumpsys_package(dumpsys_text: &str, apk_paths: Vec<String>) -> AppDetail {
     let (requested_permissions, granted) = parse_dumpsys_permissions(dumpsys_text);
@@ -564,6 +616,43 @@ Packages:
         // 无 LAUNCHER 入口：只有摘要行
         assert_eq!(parse_launcher_component("priority=0 match=0x0\n"), None);
         assert_eq!(parse_launcher_component(""), None);
+    }
+
+    #[test]
+    fn 解析前台activity_真机形态() {
+        // 真机采样（172.16.14.9 / .18，Android 11 rk3568，grep 过滤后形态）
+        let output = "mResumedActivity: ActivityRecord{3c4f5ae u0 com.itc.medicalcare/com.itc.nurse_auxiliary_terminal.ui.main.AuxMainActivity t2543}\r\n\
+                      \u{20} mFocusedApp=ActivityRecord{3c4f5ae u0 com.itc.medicalcare/com.itc.nurse_auxiliary_terminal.ui.main.AuxMainActivity t2543}\r\n";
+        let fg = parse_foreground_activity(output).expect("应解析出前台应用");
+        assert_eq!(fg.package, "com.itc.medicalcare");
+        assert_eq!(
+            fg.component,
+            "com.itc.medicalcare/com.itc.nurse_auxiliary_terminal.ui.main.AuxMainActivity"
+        );
+        assert_eq!(
+            fg.activity,
+            "com.itc.nurse_auxiliary_terminal.ui.main.AuxMainActivity"
+        );
+    }
+
+    #[test]
+    fn 解析前台activity_回退与相对类名() {
+        // 只有 mFocusedApp（无 mResumedActivity）：回退取焦点应用
+        let only_focused = "  mFocusedApp=ActivityRecord{91478a9 u0 com.pkg/.Main t3631}";
+        let fg = parse_foreground_activity(only_focused).expect("应回退 mFocusedApp");
+        assert_eq!(fg.package, "com.pkg");
+        // 相对类名 .Main 展开为全名
+        assert_eq!(fg.activity, "com.pkg.Main");
+
+        // 裸类名（无点）也展开
+        let bare = "mResumedActivity: ActivityRecord{1 u0 com.x/Main t1}";
+        let fg2 = parse_foreground_activity(bare).unwrap();
+        assert_eq!(fg2.activity, "com.x.Main");
+
+        // 无标记行 / 无组件段 / 空输出 → None
+        assert_eq!(parse_foreground_activity("garbage\n"), None);
+        assert_eq!(parse_foreground_activity("mResumedActivity: nothing\n"), None);
+        assert_eq!(parse_foreground_activity(""), None);
     }
 
     #[test]

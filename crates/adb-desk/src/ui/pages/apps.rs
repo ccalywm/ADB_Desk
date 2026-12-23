@@ -39,7 +39,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::domain::apk::{humanize_apk_path, AppDetail, PackageInfo, PackageScope};
+use crate::domain::apk::{humanize_apk_path, AppDetail, ForegroundApp, PackageInfo, PackageScope};
 use crate::services::app_service::{is_apk_file, ApkManagerService};
 use crate::services::transfer::TransferCenter;
 use crate::ui::root::Root;
@@ -70,6 +70,9 @@ pub struct AppsView {
     list_state: ListState,
     /// 搜索框（包名子串过滤，渲染时应用，不重新查询设备）
     search: Entity<InputState>,
+
+    /// 当前前台 Activity（返工 R5：工具栏下方横幅展示；进页/刷新/切设备更新）
+    foreground: Option<ForegroundApp>,
 
     /// 选中包名
     selected: Option<String>,
@@ -114,6 +117,7 @@ impl AppsView {
             error: None,
             list_state: ListState::new(0, ListAlignment::Top, px(600.)),
             search: search.clone(),
+            foreground: None,
             selected: None,
             checked: std::collections::HashSet::new(),
             detail: None,
@@ -161,6 +165,7 @@ impl AppsView {
         let Some(serial) = self.serial.clone() else {
             self.error = Some("没有可用的在线设备，请先在设备管理页连接设备。".into());
             self.packages.clear();
+            self.foreground = None;
             self.sync_list_count(cx);
             return;
         };
@@ -169,6 +174,9 @@ impl AppsView {
         self.loading = true;
         self.error = None;
         cx.notify();
+
+        // 前台 Activity 与列表并行独立加载（互不阻塞；返工 R5）
+        self.load_foreground(cx);
 
         cx.spawn(async move |this, cx| {
             let mut packages = match service.list_packages(&serial, scope).await {
@@ -217,6 +225,25 @@ impl AppsView {
                 view.checked
                     .retain(|name| view.packages.iter().any(|p| &p.package == name));
                 view.sync_list_count(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 加载当前前台 Activity（返工 R5）。与列表加载并行、互不阻塞；
+    /// 失败仅清空展示不弹错误（前台信息是辅助展示，非关键路径）。
+    /// 按需加载不轮询：进页/点刷新/切设备时更新。
+    fn load_foreground(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            self.foreground = None;
+            return;
+        };
+        let service = self.service.clone();
+        cx.spawn(async move |this, cx| {
+            let fg = service.foreground_activity(&serial).await;
+            let _ = this.update(cx, |view, cx| {
+                view.foreground = fg;
+                cx.notify();
             });
         })
         .detach();
@@ -1456,11 +1483,70 @@ impl Render for AppsView {
             });
 
         // ---------- 主体 ----------
+        // 前台应用横幅（返工 R5）：展示当前前台 Activity 的包名/类名，
+        // 并提供「选中此应用」快捷入口（若在当前列表中）。渲染期只读自身字段。
+        let fg_snapshot = self.foreground.clone();
+        let fg_in_list = fg_snapshot
+            .as_ref()
+            .map(|f| self.packages.iter().any(|p| p.package == f.package))
+            .unwrap_or(false);
+        let weak_fg = weak.clone();
+        let foreground_bar = fg_snapshot.map(|f| {
+            let pkg = f.package.clone();
+            let weak_sel = weak_fg.clone();
+            let in_list = fg_in_list;
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .bg(gpui::hsla(0.58, 0.5, 0.5, 0.10))
+                .child(
+                    Icon::new(IconName::AppWindow)
+                        .small()
+                        .text_color(success)
+                        .flex_none(),
+                )
+                .child(Label::new("前台应用").text_xs().text_color(muted_fg).flex_none())
+                .child(
+                    Label::new(f.package.clone())
+                        .text_xs()
+                        .text_color(fg)
+                        .font_semibold()
+                        .flex_none(),
+                )
+                .child(
+                    Label::new(format!("· {}", f.activity))
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                // 在当前列表中时可一键选中查看详情
+                .when(in_list, |this| {
+                    this.child(
+                        Button::new("apps-fg-select")
+                            .ghost()
+                            .xsmall()
+                            .label("查看此应用")
+                            .on_click(move |_, _, cx| {
+                                let pkg = pkg.clone();
+                                let _ = weak_sel.update(cx, |view, cx| {
+                                    view.select_package(pkg, cx);
+                                });
+                            }),
+                    )
+                })
+        });
+
         // 目录选择器浮层由 Root 层渲染（共享 DirPickerView，整改 #6/#8）
         v_flex()
             .size_full()
             .bg(theme_bg)
             .child(toolbar)
+            .when_some(foreground_bar, |this, bar| this.child(bar))
             .child(
                 h_flex()
                     .flex_1()

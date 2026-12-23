@@ -12,12 +12,13 @@
 // 同步事件回调打开；v_flex/h_flex + items_stretch；列表 flex_1+min_h_0；
 // 固定宽度列 truncate；1280×800 下左栏 min_w(380px) 保底。
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment,
     ListState, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, list, px,
+    Styled as _, Subscription, WeakEntity, Window, div, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -38,6 +39,7 @@ use crate::domain::net_capture::{
     DecryptStatus,
 };
 use crate::services::network_monitor_service::{MonitorEvent, MonitorMode, NetworkMonitorService};
+use crate::ui::root::Root;
 
 /// 行高（虚拟列表统一行高，与其他页面一致）。
 const ROW_HEIGHT: f32 = 26.0;
@@ -158,13 +160,27 @@ impl ExportScope {
     }
 }
 
+/// 导出诊断文件的写盘载荷（返工 R5：打包多字段避免 write_diagnostic
+/// 参数过多——clippy too_many_arguments）。json/har 是已序列化的内容，
+/// file_stem 是不含扩展名的文件名主干（.json 与 .har 共用）。
+struct DiagnosticPayload {
+    file_stem: String,
+    json: String,
+    har: String,
+    scope_label: &'static str,
+    count: usize,
+}
+
 /// 页面实体：网络监控。
 pub struct NetworkMonitorView {
     /// 监控服务（Root 长驻）
     service: Entity<NetworkMonitorService>,
+    /// Root 弱引用（返工 R5：导出经自绘 DirPicker 时需 Root 打开浮层；
+    /// 仅事件回调/异步任务中 update，KI-011）
+    root: WeakEntity<Root>,
     /// 当前全局设备（监控目标）
     serial: Option<String>,
-    /// 默认导出目录（导出诊断文件/HAR 落地；None 回退下载/文档目录）
+    /// 默认导出目录（导出诊断文件/HAR 落地；None 弹自绘 DirPicker）
     export_dir: Option<String>,
 
     /// 监控模式选择（M4：代理 Standard / 抓包 Root；启动前可选，运行中锁定）
@@ -202,10 +218,12 @@ pub struct NetworkMonitorView {
 
 impl NetworkMonitorView {
     /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
-    /// 不需要 Root 反向引用：设备与导出目录由 Root 经 sync 推入（快照语义）；
-    /// 列宽初值同样由 Root 从配置读出后传入（M5 持久化）。
+    /// 设备与导出目录由 Root 经 sync 推入（快照语义）；root 弱引用供
+    /// 导出经自绘 DirPicker 时打开浮层（返工 R5 统一导出模式）；
+    /// 列宽初值由 Root 从配置读出后传入（M5 持久化）。
     pub fn new(
         service: Entity<NetworkMonitorService>,
+        root: WeakEntity<Root>,
         serial: Option<String>,
         export_dir: Option<String>,
         col_widths: ColWidths,
@@ -221,6 +239,7 @@ impl NetworkMonitorView {
         });
         let mut view = Self {
             service,
+            root,
             serial,
             export_dir,
             mode: MonitorMode::default(),
@@ -459,47 +478,68 @@ impl NetworkMonitorView {
         let scope_label = scope.label();
         let count = records.len();
         let refs: Vec<&CaptureRecord> = records.iter().collect();
-        let json = crate::domain::net_capture::export_json_diagnostic(&refs);
-        let har = crate::domain::net_capture::export_capture_har(&refs);
-        // 起始目录：已设默认导出目录优先，否则回退下载/文档
-        let start_dir = self
-            .export_dir
-            .as_ref()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(default_start_dir);
+        // 统一导出模式（返工 R5）：已设默认导出目录直接落地；未设弹自绘
+        // DirPicker（可勾选记住默认）。文件名固定 net_capture_<stamp>.json，
+        // 同目录同名 .har 一并导出。打包为 payload 传参（避免 write_diagnostic
+        // 参数过多——clippy too_many_arguments）
         let stamp = crate::domain::capture::compact_stamp(now_unix_secs());
-        let receiver = cx.prompt_for_new_path(&start_dir, Some(&format!("net_capture_{stamp}.json")));
+        let payload = DiagnosticPayload {
+            file_stem: format!("net_capture_{stamp}"),
+            json: crate::domain::net_capture::export_json_diagnostic(&refs),
+            har: crate::domain::net_capture::export_capture_har(&refs),
+            scope_label,
+            count,
+        };
+        let root = self.root.clone();
+        let export_dir = self.export_dir.clone();
+        crate::ui::export_flow::resolve_export_dir(
+            self,
+            root,
+            export_dir,
+            "选择诊断文件导出目录".into(),
+            cx,
+            move |view, dir, cx| {
+                view.write_diagnostic(dir, payload, cx);
+            },
+        );
+    }
+
+    /// 写盘诊断 JSON + 同名 HAR（后台执行器；成功/失败弹通知）。
+    fn write_diagnostic(
+        &mut self,
+        dir: PathBuf,
+        payload: DiagnosticPayload,
+        cx: &mut Context<Self>,
+    ) {
+        let DiagnosticPayload { file_stem, json, har, scope_label, count } = payload;
+        let path = dir.join(format!("{file_stem}.json"));
+        let har_path = path.with_extension("har");
+        let write_path = path.clone();
         cx.spawn(async move |this, cx| {
-            let path = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                _ => return,
-            };
-            // 同目录同名 .har 一并导出
-            let har_path = path.with_extension("har");
-            let write_path = path.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(parent) = write_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     std::fs::write(&write_path, json.as_bytes())?;
                     std::fs::write(&har_path, har.as_bytes())
                 })
                 .await;
-            let _ = this.update_in(cx, |_view, window, cx| {
-                match result {
-                    Ok(()) => crate::services::operation_log::notify_success(
-                        window,
-                        cx,
-                        format!(
-                            "已导出{scope_label} {count} 条 → {}（另含同名 .har；请检查敏感数据后再分享）",
-                            path.display()
-                        ),
+            let _ = this.update_in(cx, |_view, window, cx| match result {
+                Ok(()) => crate::services::operation_log::notify_success(
+                    window,
+                    cx,
+                    format!(
+                        "已导出{scope_label} {count} 条 → {}（另含同名 .har；请检查敏感数据后再分享）",
+                        path.display()
                     ),
-                    Err(err) => crate::services::operation_log::notify_error(
-                        window,
-                        cx,
-                        format!("导出诊断文件失败：{err}"),
-                    ),
-                }
+                ),
+                Err(err) => crate::services::operation_log::notify_error(
+                    window,
+                    cx,
+                    format!("导出诊断文件失败：{err}"),
+                ),
             });
         })
         .detach();

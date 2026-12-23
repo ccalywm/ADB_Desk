@@ -19,8 +19,9 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::domain::apk::{
-    parse_dumpsys_package, parse_launcher_component, parse_pm_list_packages, parse_pm_path,
-    parse_ps_app_pids, AppDetail, PackageInfo, PackageScope,
+    parse_dumpsys_package, parse_foreground_activity, parse_launcher_component,
+    parse_pm_list_packages, parse_pm_path, parse_ps_app_pids, AppDetail, ForegroundApp,
+    PackageInfo, PackageScope,
 };
 use crate::services::adb::{AdbError, AdbService};
 
@@ -150,6 +151,26 @@ impl ApkManagerService {
             .split_whitespace()
             .next()
             .and_then(|s| s.parse().ok())
+    }
+
+    /// 查询当前前台 Activity（返工 R5：应用管理页展示「当前前台应用」）。
+    /// `dumpsys activity activities` 设备端 grep 过滤（大输出不上桌面端，
+    /// device_info_service SurfaceFlinger 同先例）；解析在 domain::apk。
+    /// 查询失败或无前台（如锁屏）返回 None，调用方如实展示。
+    pub async fn foreground_activity(&self, serial: &str) -> Option<ForegroundApp> {
+        let output = self
+            .adb
+            .run_with(
+                Some(serial),
+                &[
+                    "shell",
+                    "dumpsys activity activities | grep -E 'mResumedActivity|mFocusedApp'",
+                ],
+                Duration::from_secs(15),
+            )
+            .await
+            .ok()?;
+        parse_foreground_activity(&output.stdout)
     }
 
     // ---- 操作 ----

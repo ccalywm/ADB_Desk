@@ -28,7 +28,8 @@ pub struct AdbLocator {
 impl AdbLocator {
     /// 同步收集候选路径（仅文件系统查询，无进程执行，可在 UI 线程调用）。
     ///
-    /// 顺序即优先级：配置覆盖 > PATH > ANDROID_HOME/ANDROID_SDK_ROOT > 各平台常见安装位置。
+    /// 顺序即优先级：配置覆盖 > PATH > ANDROID_HOME/ANDROID_SDK_ROOT >
+    /// 各平台常见安装位置 > 程序自带兜底（返工 R5，D-039：系统已装优先）。
     /// Windows 可执行文件名自动补 .exe。
     pub fn collect(configured_path: Option<&str>) -> Self {
         let mut seen = HashMap::new();
@@ -76,6 +77,13 @@ impl AdbLocator {
             push(adb_in_dir(&dir), "常见 SDK 位置");
         }
 
+        // 5. 程序自带 platform-tools（返工 R5，D-039）：构建时从 tools/ 解压到
+        //    exe 旁 tools/platform-tools/。**最后兜底**——系统已装的优先
+        //    （AGENTS 3.1-2：优先自动检测系统 ADB），仅当上述全部缺失时启用。
+        if let Some(dir) = bundled_platform_tools_dir() {
+            push(adb_in_dir(&dir), "程序自带");
+        }
+
         Self { candidates }
     }
 
@@ -83,6 +91,21 @@ impl AdbLocator {
     pub fn candidates(&self) -> &[AdbCandidate] {
         &self.candidates
     }
+}
+
+/// 程序自带的 platform-tools 目录（exe 旁 tools/platform-tools/）。
+/// current_exe 失败或目录不存在时返回 None（无自带兜底，不影响其它候选）。
+pub fn bundled_platform_tools_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("tools").join("platform-tools");
+    dir.is_dir().then_some(dir)
+}
+
+/// 程序自带的 scrcpy 目录（exe 旁 tools/scrcpy/）。scrcpy_locator 复用。
+pub fn bundled_scrcpy_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("tools").join("scrcpy");
+    dir.is_dir().then_some(dir)
 }
 
 /// 目录下拼接 adb 可执行文件名。
@@ -187,5 +210,34 @@ mod tests {
                 normalize_key(Path::new(r"c:/app/ADB.EXE"))
             );
         }
+    }
+
+    #[test]
+    fn 用户配置候选排首位() {
+        // 建临时假 adb 文件验证优先级第一位是「用户配置」
+        let dir = std::env::temp_dir().join(format!("adbdesk_loc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        std::fs::write(&fake, b"fake").unwrap();
+        let locator = AdbLocator::collect(Some(fake.to_str().unwrap()));
+        let cands = locator.candidates();
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].source, "用户配置");
+        assert_eq!(normalize_key(&cands[0].path), normalize_key(&fake));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 自带兜底在全部系统候选之后() {
+        // 若「程序自带」候选存在（构建产物 tools/ 就位），它必须排在所有
+        // 系统来源（PATH/SDK/常见位置）之后——系统已装优先（AGENTS 3.1-2）
+        let locator = AdbLocator::collect(None);
+        let cands = locator.candidates();
+        let bundled_ix = cands.iter().position(|c| c.source == "程序自带");
+        if let Some(bix) = bundled_ix {
+            assert!(cands[..bix].iter().all(|c| c.source != "程序自带"));
+            assert_eq!(bix, cands.len() - 1, "自带候选必须是最后一个");
+        }
+        // 不存在（cargo test 的 exe 在 deps/ 下无 tools/）也合法：跳过断言
     }
 }

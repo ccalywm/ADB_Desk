@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use gpui::{
     Context, Entity, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
     Window, div, img, px,
 };
 use gpui_kit::assets::IconName;
@@ -44,6 +44,7 @@ use crate::services::screen_capture_service::{
     reveal_in_file_manager, CaptureEvent, RecordPhase, ScreenCaptureService,
 };
 use crate::services::transfer::{TransferCenter, TransferDirection, TransferEvent};
+use crate::ui::root::Root;
 
 /// 截图历史上限（本次会话，有界缓存约束 3.4-7）。
 const HISTORY_LIMIT: usize = 20;
@@ -83,10 +84,13 @@ pub struct CaptureView {
     service: Entity<ScreenCaptureService>,
     /// 传输中心（录屏结束自动拉取走统一通道）
     transfers: Entity<TransferCenter>,
+    /// Root 弱引用（返工 R5：保存截图经自绘 DirPicker 时需 Root 打开浮层；
+    /// 仅事件回调/异步任务中 update，KI-011）
+    root: WeakEntity<Root>,
 
     /// 目标设备（跟随全局选择，D-015；录屏进行中服务拒绝切换）
     serial: Option<String>,
-    /// 默认导出目录（None = 保存时弹系统对话框）
+    /// 默认导出目录（None = 保存时弹自绘 DirPicker，返工 R5）
     export_dir: Option<String>,
 
     /// 截图预览
@@ -114,6 +118,7 @@ impl CaptureView {
     pub fn new(
         service: Entity<ScreenCaptureService>,
         transfers: Entity<TransferCenter>,
+        root: WeakEntity<Root>,
         serial: Option<String>,
         export_dir: Option<String>,
         window: &mut Window,
@@ -123,6 +128,7 @@ impl CaptureView {
         let mut view = Self {
             service: service.clone(),
             transfers: transfers.clone(),
+            root,
             serial,
             export_dir,
             preview: PreviewState::None,
@@ -249,99 +255,70 @@ impl CaptureView {
                 return;
             }
         };
-        if let Some(dir) = self.export_dir.clone() {
-            let target = PathBuf::from(&dir).join(&suggested);
-            self.saving = true;
-            cx.notify();
-            let write_target = target.clone();
-            let write_png = png.clone();
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        if let Some(parent) = write_target.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::write(&write_target, &write_png[..])
-                    })
-                    .await;
-                let size = png.len() as u64;
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.saving = false;
-                    match result {
-                        Ok(()) => {
-                            view.push_history(&target, size, false);
-                            crate::services::operation_log::notify_success(
-                                window,
-                                cx,
-                                format!("截图已保存：{}", target.display()),
-                            );
-                        }
-                        Err(err) => {
-                            crate::services::operation_log::notify_error(
-                                window,
-                                cx,
-                                format!("保存截图失败：{err}"),
-                            );
-                        }
+        // 统一导出模式（返工 R5）：已设默认导出目录直接落地；未设弹自绘
+        // DirPicker（可勾选记住默认），不再用系统保存对话框。
+        // saving 标志在拿到目录后才置位——取消选择时不会留下卡死的禁用态。
+        let root = self.root.clone();
+        let export_dir = self.export_dir.clone();
+        crate::ui::export_flow::resolve_export_dir(
+            self,
+            root,
+            export_dir,
+            "选择截图保存目录".into(),
+            cx,
+            move |view, dir, cx| {
+                view.write_screenshot(dir, suggested, png, cx);
+            },
+        );
+    }
+
+    /// 写盘截图（后台执行器；成功入历史列表并弹通知）。
+    fn write_screenshot(
+        &mut self,
+        dir: PathBuf,
+        suggested: String,
+        png: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = dir.join(&suggested);
+        self.saving = true;
+        cx.notify();
+        let write_target = target.clone();
+        let write_png = png.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(parent) = write_target.parent() {
+                        std::fs::create_dir_all(parent)?;
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            // 未设默认目录：系统保存对话框（起始目录 = 下载/文档，同 Logcat 导出）
-            let start_dir = default_start_dir();
-            let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
-            self.saving = true;
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                let path = match receiver.await {
-                    Ok(Ok(Some(path))) => path,
-                    _ => {
-                        // 取消或对话框失败：静默恢复
-                        let _ = this.update(cx, |view, cx| {
-                            view.saving = false;
-                            cx.notify();
-                        });
-                        return;
+                    std::fs::write(&write_target, &write_png[..])
+                })
+                .await;
+            let size = png.len() as u64;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.saving = false;
+                match result {
+                    Ok(()) => {
+                        view.push_history(&target, size, false);
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("截图已保存：{}", target.display()),
+                        );
                     }
-                };
-                let write_path = path.clone();
-                let size = png.len() as u64;
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        if let Some(parent) = write_path.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        std::fs::write(&write_path, &png[..])
-                    })
-                    .await;
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.saving = false;
-                    match result {
-                        Ok(()) => {
-                            view.push_history(&path, size, false);
-                            crate::services::operation_log::notify_success(
-                                window,
-                                cx,
-                                format!("截图已保存：{}", path.display()),
-                            );
-                        }
-                        Err(err) => {
-                            crate::services::operation_log::notify_error(
-                                window,
-                                cx,
-                                format!("保存截图失败：{err}"),
-                            );
-                        }
+                    Err(err) => {
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("保存截图失败：{err}"),
+                        );
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 历史条目入列（有界：超出丢弃最旧）。

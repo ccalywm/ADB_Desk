@@ -2089,6 +2089,190 @@ PID 锁定 + 副屏 TOPMOST + PostMessage 直发 + OCR 断言，KI-027 纪律；
    未用 import）；测试产物清理（shots/、target/m5check 删除，config 窗口
    坐标与列宽还原默认值）。
 
+## 第十一阶段返工 R5（2026-12-23，用户验收反馈九点）
+
+用户反馈「基本上验收通过了，处理细节问题再进第十二阶段」，提出九点。
+规划阶段经 AskUserQuestion 确认四项取舍（快捷操作独立模块+设备信息也可调 /
+Logcat 换行开关+横向滚动都做 / tools 压缩包 build.rs 解压+新增构建依赖 /
+导出对话框四处全统一），计划批准后实施。改动 23 个既有文件 + 4 个新文件
+（domain/services/ui 各层的 device_control、export_flow、quick_actions），
+零运行时新增依赖（构建期 zip/tar/flate2，见 D-039）。
+
+**① 配置目录迁移到程序运行目录（第 7 点，D-038）：**
+`AppConfig::config_path()` 从用户目录（ProjectDirs）改为
+`exe 目录/config/config.toml`；load 前一次性迁移旧位置的 4 个持久化文件
+（config.toml、CA 证书 crt/key、api_debug.json），旧文件保留不删。
+CA 一起搬是硬需求（丢了要逐台设备重装）。known 边界记 KI-030
+（exe 在 Program Files 等只读位置时保存失败，只记日志不崩）。
+
+**② 自带 adb/scrcpy（第 8 点，D-039）：** build.rs 按宿主平台解压
+tools/ 压缩包到 `<target>/<profile>/tools/`（platform-tools/ 与 scrcpy/，
+exe 同级随应用分发）；构建期依赖 zip 9 + tar 0.4 + flate2 1（不进产品
+二进制）；幂等 + rerun-if-changed + zip-slip 防护 + Unix 可执行位；
+压缩包缺失警告跳过不阻断。补下载 scrcpy-win64-v5.2.zip（官方 GitHub
+Release，Apache-2.0 随包保留 LICENSE）。检测优先级：用户配置 > PATH >
+SDK 环境变量 > 常见位置 > **程序自带（最后兜底）**，两个 locator 同改，
+root.rs 候选探测上限 adb 5→6 / scrcpy 3→4 保证兜底可被探测到。
+
+**③ Logcat 包名下拉默认第三方（第 1 点）：** load_packages 改两条命令
+并发（`pm list packages` 全量 + `-3` 第三方），PackageDelegate 空查询只列
+第三方、输入子串从全量过滤（系统应用仍可搜到）。
+
+**④ Logcat 过滤实时生效（第 5 点后半）：** 五个过滤输入订阅 Change →
+300ms 防抖（代际号：新输入重置计时，只有最后一次输入后的任务应用过滤，
+数据驱动无轮询）；移除「应用过滤」按钮（回车立即生效保留）；PID/正则
+错误仍显示在错误行。
+
+**⑤ Logcat 换行开关 + 横向滚动（第 5 点前半）：** 工具栏加「换行」开关
+（TextWrap 图标，[logcat_view] wrap_message 持久化）。开=行高动态
+（ListState::reset 替代 reset_with_uniform_height，gpui 逐行测量），
+消息用**单 Label** 承载换行（多分段 Label 在 h_flex 里不会跨段换行）+
+Label 内建 highlights 子串高亮；关（默认）=统一 22px 行高 + 列表容器
+overflow_x_scrollbar（KI-014 显式限高 + KI-015 带 id），内容宽按可见行
+最长消息估算（est_msg_px：ASCII 7.2px/字符、宽字符 12px/字符，增量追加
+O(1) 维护、全量重建重扫，钳制上限 20000 防拖爆）。
+
+**⑥ Logcat 导出 TXT 统一（第 6 点之一）：** 已设 export_dir 直接落地 +
+通知；未设弹 Root 级自绘 DirPickerView（记住默认勾选）——不再用系统
+prompt_for_new_path。
+
+**⑦ 应用管理展示前台 Activity（第 2 点）：** app_service 新增
+`foreground_activity`（`dumpsys activity activities` 设备端 grep
+mResumedActivity/mFocusedApp，回退顺序；解析在 domain::apk 的
+`parse_foreground_activity`——相对类名展开、包名提取，2 个单测用真机
+采样锁定）；apps 页工具栏下加前台横幅（包名 + Activity + 在列表中时
+「查看此应用」快捷选中）；进页/刷新/切设备时更新（按需，无轮询）。
+
+**⑧ 设备管理页改造（第 9 点）：** 顶部工具栏改为**常驻 IP 输入框 +
+「连接」primary 按钮**（use_keyed_state 跨渲染保留输入，settings.rs
+先例，render/paint 阶段调用 KI-010 合规；只填 IP 自动补 :5555），删除原
+「无线连接」对话框；「无线配对」保留二级入口。无线设备卡片新增「断开」
+按钮（WifiOff 图标，danger）：DeviceService 新增 disconnect_wireless
+（AdbService.disconnect 原为 dead_code 待接入，本次接线），成功后由
+track-devices 自动推送移除，无需手动删行；非破坏性不加确认。
+
+**⑨ 快捷操作模块 + 亮度/音量（第 3、4 点，D-040）：** 新增
+DeviceControlService（无状态 Clone）+ domain/device_control.rs 解析层
++ ui/pages/quick_actions.rs（ModulePage::QuickActions，第 11 导航项，
+Zap 图标金黄）：导航与前台（HOME/BACK/关闭前台应用）、媒体音量与屏幕
+亮度（当前值 + 步进）、启动/关闭应用（第三方包名下拉 + 输入）、电源
+（重启/关机，AlertDialog Danger 二次确认）。设备信息页第四行原空占位卡
+替换为「亮度 / 音量」可调卡片（亮度 + 五路音量各一行 [−][+]，与快捷
+操作页共用服务层）。真机校准：**media volume --get 在 rk3568 不可用**
+→ 读取走 dumpsys audio 解析 streamVolume（设备端 grep 28KB→6KB）；
+写入 `cmd media_session volume --stream N --set V`（.9 实测 12→10→还原）；
+自动亮度开启时先切手动再写值；关闭前台应用遇 Launcher 拒绝执行。
+亮度/音量不并入 1 秒自动刷新（不会自变 + dumpsys audio 偏重），只在
+进页/切设备/手动刷新/调节后回读。
+
+**⑩ 导出对话框统一其余三处（第 6 点收尾）：** 新增共享辅助
+ui/export_flow.rs `resolve_export_dir`（封装「export_dir 直落 / 未设弹
+DirPicker + 记住默认回写」，泛型页面实体 + on_dir 闭包），network_monitor
+诊断 JSON+HAR、api_debug HAR、capture 截图保存三处统一接入（Logcat 在
+⑥ 已改）。三页新增 root: WeakEntity<Root> 与（api_debug）export_dir
+字段；api_debug 的 export_har 补 window 参数与通知（原来只 tracing）。
+回调纪律同 KI-029：DirPicker 回调用 this.update（非 update_in），
+写盘通知在 cx.spawn + update_in 内弹（异步上下文窗口有效）。
+
+**R5 验证（2026-12-23）：**
+- 236/236 测试（R5 新增 13 个：配置路径在程序目录/迁移清单含 CA、
+  locator 用户配置排首位/自带兜底最后、前台 activity 真机形态与回退、
+  音量五路解析/缺字段跳过/枚举一致性、亮度与自动模式解析、launcher
+  包名判定、logcat 包名下拉过滤 2）；debug/release 双构建零 rustc 警告；
+  clippy 相对基线**新增警告清零**（本次引入 7 条全部修复：复杂类型别名化、
+  trim 冗余、map().flatten()→and_then、空行 doc、too_many_arguments 打包
+  payload、useless format!；剩余 29 条为 HEAD 基线存量，分布未触及文件）。
+- **配置迁移真实验证**（启动测试实例触发）：日志「已从旧用户目录迁移
+  4 个持久化文件到 ...config（旧文件保留...）」，exe 目录 config/ 四文件
+  齐全且时间戳与源一致（复制非重建）；用户 APPDATA 原 config.toml
+  diff 确认未被修改。
+- **自带工具优先级真实验证**（同次启动日志）：ADB 候选 3 个——系统
+  PATH 两个在前、自带 `tools\platform-tools\adb.exe（程序自带，版本
+  37.0.3）`排最后；scrcpy 选定系统路径。系统优先、自带兜底成立。
+- build.rs 解压产物验证：`target/debug/tools/platform-tools/adb.exe`、
+  `tools/scrcpy/scrcpy.exe` + LICENSE.txt 齐全；OUT_DIR 层级实测校准
+  （`<profile>/build/<pkg>/<hash>/out` 上溯四级）。
+
+**R5 UI 交互真机实测（2026-12-23，Windows debug 构建 target/r5check，
+KI-027 纪律：独立 target-dir + PID 锁定 + 副屏 1920,0 TOPMOST +
+PostMessage 直发点击 + WM_CHAR 文本注入 + Windows.Media.Ocr 断言 +
+日志断言双重确认；用户 release 实例全程未受影响；设备 172.16.14.9:5555）：**
+
+1. **③ Logcat 包名下拉（B1）**：真机日志断言「已加载 169 个包名（第三方
+   14 个）」——全量与第三方子集正确分离；下拉过滤行为（空查询列第三方/
+   输入子串搜全量）抽为纯函数 `filter_package_candidates` + 2 个单测锁定
+   （弹窗渲染需真实焦点，PostMessage 环境无法模拟弹出，如实说明验证方式）。
+2. **④ Logcat 实时过滤（B2）**：Tag 框 WM_CHAR 注入 `ADBDeskR5Test` 后
+   **未点任何按钮**列表即从 47 条过滤到 4 条目标日志（防抖 300ms 生效）；
+   反向证据：中途误注入乱码 `aaVV` 时列表立即归 0（显示 0/接收 47），
+   证明 Change 驱动过滤无需确认按钮；「应用过滤」按钮已移除。
+3. **⑤ Logcat 换行+横向滚动（B3）**：设备注入 300+ 字符长日志
+   （LONG-LINE-MARKER/LONG-LINE-MARKER2）——换行开：单行变两行（第二行
+   尾部 TAIL-SECTION 可见、缩进对齐消息列）；换行关：恢复单行截断，
+   拖动列表底部横向滚动条后原被截断的尾部 `REPEAT-SE[TIO]-TWO-...DEFGH`
+   完整滚出（x 起点 597→522）。
+4. **⑥ Logcat 导出统一（B4）**：已设 export_dir → 点「导出 TXT」直接落地
+   `exports/logcat_20261223_0959.txt`（751 字节，内容与列表显示逐行一致，
+   含长日志全文——threadtime 原格式）。
+5. **⑦ 前台 Activity（C1）**：apps 页横幅显示 `com.android.launcher3 /
+   .uioverrides.QuickstepLauncher`；adb 启动 Settings 后点「刷新」→ 横幅
+   联动为 `com.android.settings/.Settings`（与设备端 mFocusedApp 一致）——
+   真实数据驱动非缓存。
+6. **⑧ 设备管理（C2）**：常驻 IP 输入框 + 「连接」primary 按钮 + 「无线
+   配对」二级入口确认（旧「无线连接」对话框已移除）；无线卡片「断开」
+   按钮实测：断开 .9 → adb devices 3 台 → 消息条 `disconnected 172.16.14.9:5555`；
+   常驻输入框键入 `172.16.14.9:5555` + 点连接 → adb devices 4 台 + 消息条
+   `connected to 172.16.14.9:5555`——断开→重连闭环。
+7. **⑨ 快捷操作（D2）**：页面四分区完整渲染；**返回桌面**：前台从
+   settings 变回 launcher3（设备端 mFocusedApp 确认）；**媒体音量 ±**：
+   9→10→11（设备端 dumpsys streamVolume 回读）；**亮度 +25**：240→255
+   （触顶钳制）→ −25 → 230；**关闭前台应用**：settings（PID 18951）被
+   force-stop、前台变 null、日志「已关闭前台应用：com.android.settings」；
+   桌面前台时拒绝执行（服务层 launcher 判定）；**启动应用**：输入
+   com.android.settings 点启动 → PID 空→7299；**重启确认框**：AlertDialog
+   Danger 弹出（标题/目标设备/中断警告/取消+确认重启），点取消 →
+   uptime 连续（534204→534211 秒）设备未重启零副作用。
+8. **⑨ 设备信息亮度/音量卡片（D3）**：占位卡已替换——亮度 230/255 +
+   五路音量（通话 8/15、系统/铃声/闹钟 9/15、媒体 12/15）与 adb 直查
+   逐项一致；卡片 [+] 230→255、[−] 255→230 真机生效（按钮在卡片右缘，
+   布局 flex_1 弹簧所致，OCR 定位后实测）；不随 1 秒自动刷新（按需读取）。
+9. **⑩ 导出统一其余三处（E）**：api_debug HAR 直落（4512 字节含迁移来的
+   2 条历史）；network_monitor 经 M5 回放灌入 6 条 MQTT 后「导出全部缓存」
+   → JSON 2710 字节（6 条全 file_replay，3 PINGREQ+3 PINGRESP）+ HAR
+   146 字节（MQTT 不进 HAR 正确）；capture 截图保存直落（5916 字节 PNG
+   与截图日志字节数一致）；**None 分支**（清空 export_dir 重启）→ 点导出
+   HAR 弹**自绘 DirPicker**（「选择 HAR 导出目录」标题+程序目录/桌面/文档/
+   下载/C盘/D盘快捷入口+目录列表+「选择此目录」按钮，非系统对话框）→
+   选 D:\ 确认 → 日志「默认导出目录已更新」+「HAR 已导出 D:\...」+
+   4512 字节落地——记住默认回写闭环。
+10. **1280×800 布局回归（KI-025）**：快捷操作（max_x=1248）/设备管理
+    （1256）/Logcat（1269）/设备信息（1256）/应用管理（1255）五页全部
+    < 1280 无塌缩无溢出；快捷操作四分区与应用管理前台横幅在 1280 下
+    完整渲染。
+11. **零残留**：设备端 .9/.18 代理均 `:0`、tcpdump 0、pidfile 0（实测
+    清掉了我 timeout 抓 pcap 遗留的 1 组孤儿 tcpdump 29042/29043——
+    D-035「杀本地 adb 不杀设备端」结论再次实证）；.9 亮度 230/媒体音量
+    12 还原测试前原值；本地 5 个孤儿 track-devices adb 按「父进程已死」
+    判据清理（adb server 2960 与 8:54 既有 adb shell 5812 未动）；测试
+    产物全清理（shots/、target/r5check 删除；用户 APPDATA config diff
+    确认未变；D:\ 测试 HAR 删除）。
+12. 236/236 测试（R5 新增 13 个：配置路径/迁移清单、locator 优先级 2、
+    前台 activity 2、音量解析 3、亮度解析、launcher 判定、logcat 下拉
+    过滤 2）；debug/release 双构建零 rustc 警告；clippy 相对基线新增清零
+    （本次引入 7 条全修：type_complexity 别名化、trim 冗余、map().flatten()、
+    空行 doc、too_many_arguments 打包 DiagnosticPayload、useless format!；
+    剩余 29 条为 HEAD 存量，未触及文件不动）。
+
+**验证中发现并修复（KI-031，严重崩溃）：** 首次真机点「导出 HAR」（直落
+分支）时**进程直接闪退**（无 panic 堆栈，GPUI 实体重入借用冲突典型形态）
+——共享辅助 `export_flow::resolve_export_dir` 的 Some(dir) 分支在页面实体
+自身的 `&mut Context<T>` 里又调 `this.update(cx, ...)` = 对同一实体二次
+lease。修复：签名改收 `view: &mut T`（直落分支直接调用零重入），仅
+None 分支的延迟 DirPicker 回调（调用栈已退出、lease 已释放）才用
+WeakEntity::update；三处调用点同步修正并复验（HAR 直落成功、进程存活）。
+Logcat 的 B4 因当时直接调 `self.do_export_text` 未踩此坑——同一功能
+两种写法的差异正是崩溃根因，教训固化 KI-031。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2102,17 +2286,33 @@ KI-028（设备端 su 语法不统一：Magisk `su -c` 在 AOSP 简单 su 上静
 KI-029（PopupMenuItem handler 里 `weak.update_in` 对非窗口根实体静默失败）
 为 M5 真机实测发现，规则：菜单项/按钮 handler 需要 window 时直接用外层
 捕获的 `&mut Window`，禁止对子页面实体调 update_in。
+KI-030（配置便携化后 exe 在只读目录保存失败）为返工 R5 引入 D-038 的
+已知边界，已规避（save 失败只记日志不崩；便携目录无此问题）。
+KI-031（共享辅助函数在页面实体自身 Context 里再 weak.update 同一实体 =
+GPUI 重入借用冲突闪退）为返工 R5 真机导出验证发现——规则：页面方法内
+对 self 的操作直接用 `&mut self`（已是 lease），WeakEntity::update 只用于
+**跨实体**或**延迟回调**（调用栈已退出）场景；helper 需要「同步直调 +
+延迟回调」两分支时，签名收 `view: &mut T` + `this: WeakEntity<T>` 各用其所。
 
 ## 下一步（唯一）
 
-**第十一阶段全部完成（M1+M2+M4+M3+M5 与返工 R1~R4），等待用户验收 M5
+**第十一阶段返工 R5（用户验收反馈九点）全部完成真机实测，等待用户验收
 后进入第十二阶段（功能整合与稳定性优化）**。
 
-- M5 已按用户确认的计划完成四项：导出选中记录/时间范围过滤（导出下拉
-  三范围 + 时间范围六档过滤）、pcap 文件回放（CaptureMode::FileReplay
-  诚实标注 + 魔数预检 + 后台分块解析）、列宽跨重启持久化
-  （[network_monitor] 段 + save_on_close 落盘 + 加载钳制）、
-  MQTT over TLS 解密评估（D-037 结论不实施 + 8883/ALPN 疑似标注增强）。
+- R5 九点全部实装并真机验证：①配置迁移到程序运行目录（D-038，迁移真实
+  触发 4 文件搬迁+旧文件保留+APPDATA 未动）②自带 adb/scrcpy 构建期解压
+  +系统优先兜底（D-039，候选日志实证自带排最后）③Logcat 包名下拉默认
+  第三方（169 全量/14 第三方）④Logcat 过滤实时生效（防抖，未点按钮即
+  47→4 条）⑤Logcat 换行开关+横向滚动（长日志两态验证）⑥Logcat 导出
+  统一 DirPicker ⑦应用管理前台 Activity（launcher3↔settings 联动实证）
+  ⑧设备管理常驻 IP 输入+连接与断开按钮（断开→重连闭环）⑨快捷操作独立
+  模块+设备信息亮度/音量可调卡片（D-040，音量 9→11/亮度 230→255→230/
+  关前台应用/启动应用/重启取消零副作用全部真机回读）⑩导出对话框四处
+  统一（直落+DirPicker None 分支双验证）。
+- 已实测：236/236 单测、debug/release 零 rustc 警告、clippy 新增清零、
+  1280×800 五页布局回归、设备端/本地零残留（清理 1 组孤儿 tcpdump +
+  5 个孤儿 adb，设备亮度/音量/代理还原）。
+- 验证中发现并修复 KI-031（导出直落分支实体重入闪退，严重崩溃已修+复验）。
 - 第十二阶段任务：API 调试与网络监控共享基础设施检查、异常退出清理、
   多设备同时监控、长时间运行内存、高频 UI 响应、Windows/macOS 兼容性、
   更新全部文档。

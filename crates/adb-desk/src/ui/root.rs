@@ -99,6 +99,11 @@ pub struct Root {
     apps_view: Option<Entity<crate::ui::pages::apps::AppsView>>,
     /// 设备信息采集服务（阶段六，无状态 Clone 共享 adb 路径）。
     device_info_service: crate::services::device_info_service::DeviceInfoService,
+    /// 设备快捷控制服务（返工 R5，D-040，无状态 Clone；快捷操作页与
+    /// 设备信息页亮度/音量卡片共用）。
+    device_control_service: crate::services::device_control::DeviceControlService,
+    /// 快捷操作页面实体（首次进入时在 set_module 中懒创建）。
+    quick_actions_view: Option<Entity<crate::ui::pages::quick_actions::QuickActionsView>>,
     /// 设备信息页面实体（首次进入设备信息页时在 set_module 中懒创建）。
     device_info_view: Option<Entity<crate::ui::pages::device_info::DeviceInfoView>>,
     /// ADB 终端命令服务（阶段六，无状态 Clone 共享 adb 路径）。
@@ -154,6 +159,10 @@ impl Root {
         // 设备信息采集服务 + 终端命令服务（阶段六，无状态 Clone，共享 adb 路径）。
         let device_info_service =
             crate::services::device_info_service::DeviceInfoService::new(adb.clone());
+        // 设备快捷控制服务（返工 R5，D-040，无状态 Clone；快捷操作页与
+        // 设备信息页亮度/音量卡片共用）
+        let device_control_service =
+            crate::services::device_control::DeviceControlService::new(adb.clone());
         let command_service = crate::services::command_service::CommandService::new(adb.clone());
         // 截图录屏服务（阶段七，长驻实体：录屏进程生命周期由服务管理，
         // 跨页面切换继续，与传输任务同语义；Drop 即 kill，约束 3.4-5）。
@@ -196,6 +205,10 @@ impl Root {
             // 设备信息跟随全局设备切换：静态缓存作废并重新采集
             if let Some(view) = &root.device_info_view {
                 view.update(cx, |view, cx| view.sync(serial.clone(), cx));
+            }
+            // 快捷操作跟随全局设备切换（返回桌面/音量/亮度等目标设备）
+            if let Some(view) = &root.quick_actions_view {
+                view.update(cx, |view, cx| view.sync_serial(serial.clone(), cx));
             }
             // 终端跟随全局设备切换与导出目录变化（${device_serial} 变量取值）
             if let Some(view) = &root.terminal_view {
@@ -308,6 +321,8 @@ impl Root {
             app_service,
             apps_view: None,
             device_info_service,
+            device_control_service,
+            quick_actions_view: None,
             device_info_view: None,
             command_service,
             terminal_view: None,
@@ -404,6 +419,10 @@ impl Root {
         if let Some(view) = &self.device_info_view {
             view.update(cx, |view, cx| view.sync(Some(serial.clone()), cx));
         }
+        // 快捷操作页跟随全局设备切换
+        if let Some(view) = &self.quick_actions_view {
+            view.update(cx, |view, cx| view.sync_serial(Some(serial.clone()), cx));
+        }
         if let Some(view) = &self.terminal_view {
             let export_dir = self.config.export_dir.clone();
             view.update(cx, |view, _| view.sync(Some(serial.clone()), export_dir));
@@ -441,9 +460,10 @@ impl Root {
             let locator = AdbLocator::collect(configured.as_deref());
             let candidates: Vec<_> = locator.candidates().to_vec();
 
-            // 逐个探测版本（最多前 5 个候选，避免坏路径拖慢启动）
+            // 逐个探测版本（最多前 6 个候选，避免坏路径拖慢启动；
+            // 6 = 5 个系统候选 + 1 个程序自带兜底——自带排最后必须被探测到）
             let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
-            for candidate in candidates.iter().take(5) {
+            for candidate in candidates.iter().take(6) {
                 let probe = AdbService::new(cx.background_executor().clone());
                 probe.set_adb_path(Some(candidate.path.clone()));
                 let version = match probe.version().await {
@@ -561,10 +581,10 @@ impl Root {
             );
             let candidates: Vec<_> = locator.candidates().to_vec();
 
-            // 逐个探测版本（最多前 3 个候选；经 infra::process::run
+            // 逐个探测版本（最多前 4 个候选 = 3 系统 + 1 程序自带兜底；经 infra::process::run
             // 保证 Windows 下无控制台窗口闪现）
             let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
-            for candidate in candidates.iter().take(3) {
+            for candidate in candidates.iter().take(4) {
                 let program = candidate.path.to_string_lossy().to_string();
                 let probe = crate::infra::process::run(&program, &["--version".to_string()]);
                 let version = match probe {
@@ -784,8 +804,11 @@ impl Root {
                 let service = self.logcat_service.clone();
                 let root = cx.weak_entity();
                 let cols = self.config.logcat_view.clone();
+                let export_dir = self.config.export_dir.clone();
                 let view = cx.new(|cx| {
-                    crate::ui::pages::logcat::LogcatView::new(service, root, serial, cols, window, cx)
+                    crate::ui::pages::logcat::LogcatView::new(
+                        service, root, serial, cols, export_dir, window, cx,
+                    )
                 });
                 self.logcat_view = Some(view);
             } else if let Some(view) = &self.logcat_view {
@@ -818,18 +841,36 @@ impl Root {
             if self.device_info_view.is_none() {
                 let serial = self.selected_device_serial(cx);
                 let service = self.device_info_service.clone();
+                let control = self.device_control_service.clone();
                 let root = cx.weak_entity();
                 let auto = self.config.device_info.auto_refresh;
                 let secs = self.config.device_info.refresh_secs;
                 let view = cx.new(|cx| {
                     crate::ui::pages::device_info::DeviceInfoView::new(
-                        service, root, serial, auto, secs, window, cx,
+                        service, control, root, serial, auto, secs, window, cx,
                     )
                 });
                 self.device_info_view = Some(view);
             } else if let Some(view) = &self.device_info_view {
                 let serial = self.selected_device_serial(cx);
                 view.update(cx, |view, cx| view.activate(serial, cx));
+            }
+        }
+        // 快捷操作页（返工 R5，D-040）：懒创建；再次进入时同步当前设备
+        if module == ModulePage::QuickActions {
+            let serial = self.selected_device_serial(cx);
+            if self.quick_actions_view.is_none() {
+                let control = self.device_control_service.clone();
+                let app_service = self.app_service.clone();
+                let root = cx.weak_entity();
+                let view = cx.new(|cx| {
+                    crate::ui::pages::quick_actions::QuickActionsView::new(
+                        control, app_service, root, serial, window, cx,
+                    )
+                });
+                self.quick_actions_view = Some(view);
+            } else if let Some(view) = &self.quick_actions_view {
+                view.update(cx, |view, cx| view.sync_serial(serial, cx));
             }
         }
         // ADB 终端页（阶段六）：懒创建（历史/收藏来自配置）
@@ -856,9 +897,11 @@ impl Root {
                 let service = self.screen_capture_service.clone();
                 let transfers = self.transfer_center.clone();
                 let service_for_view = service.clone();
+                // 保存截图经自绘 DirPicker 需 Root 弱引用（返工 R5 统一导出模式）
+                let root = cx.weak_entity();
                 let view = cx.new(|cx| {
                     crate::ui::pages::capture::CaptureView::new(
-                        service_for_view, transfers, serial.clone(), export_dir.clone(), window, cx,
+                        service_for_view, transfers, root, serial.clone(), export_dir.clone(), window, cx,
                     )
                 });
                 // 创建后把当前设备同步给长驻服务（事件上下文，非构造期）
@@ -889,8 +932,13 @@ impl Root {
         // API 调试页（阶段十）：懒创建；服务长驻（历史/收藏/环境跨页面保留）
         if module == ModulePage::ApiDebug && self.api_debug_view.is_none() {
             let service = self.api_debug_service.clone();
+            // 导出 HAR 经自绘 DirPicker 需 Root 弱引用（返工 R5 统一导出模式）
+            let root = cx.weak_entity();
+            let export_dir = self.config.export_dir.clone();
             let view = cx.new(|cx| {
-                crate::ui::pages::api_debug::ApiDebugView::new(service, window, cx)
+                crate::ui::pages::api_debug::ApiDebugView::new(
+                    service, root, export_dir, window, cx,
+                )
             });
             self.api_debug_view = Some(view);
         }
@@ -901,6 +949,8 @@ impl Root {
             let export_dir = self.config.export_dir.clone();
             if self.network_monitor_view.is_none() {
                 let service = self.network_monitor_service.clone();
+                // 导出经自绘 DirPicker 需 Root 弱引用（返工 R5 统一导出模式）
+                let root = cx.weak_entity();
                 // 列宽初值从配置读入（M5 跨重启持久化）
                 let nmc = self.config.network_monitor;
                 let col_widths = crate::ui::pages::network_monitor::ColWidths {
@@ -910,7 +960,7 @@ impl Root {
                 };
                 let view = cx.new(|cx| {
                     crate::ui::pages::network_monitor::NetworkMonitorView::new(
-                        service, serial, export_dir, col_widths, window, cx,
+                        service, root, serial, export_dir, col_widths, window, cx,
                     )
                 });
                 self.network_monitor_view = Some(view);
@@ -956,6 +1006,14 @@ impl Root {
         self.config.export_dir = dir.clone();
         self.config.save();
         if let Some(view) = &self.apps_view {
+            view.update(cx, |view, _| view.sync_export_dir(dir.clone()));
+        }
+        // Logcat 页导出目录跟随默认导出目录（返工 R5 统一导出模式）
+        if let Some(view) = &self.logcat_view {
+            view.update(cx, |view, _| view.sync_export_dir(dir.clone()));
+        }
+        // API 调试页导出目录跟随默认导出目录（返工 R5 统一导出模式）
+        if let Some(view) = &self.api_debug_view {
             view.update(cx, |view, _| view.sync_export_dir(dir.clone()));
         }
         // 终端 ${output_directory} 变量跟随默认导出目录（保留当前设备）
@@ -1145,6 +1203,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::NetworkMonitor => match &self.network_monitor_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::QuickActions => match &self.quick_actions_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

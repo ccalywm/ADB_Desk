@@ -25,7 +25,8 @@ pub struct ScrcpyLocator {
 
 impl ScrcpyLocator {
     /// 同步收集候选路径。顺序即优先级：
-    /// 用户配置 > PATH > 各平台常见安装位置。
+    /// 用户配置 > PATH > 各平台常见安装位置 > 程序自带兜底（返工 R5，D-039：
+    /// 系统已装的优先，自带仅在全部缺失时启用）。
     pub fn collect(configured_path: Option<&str>) -> Self {
         let mut seen = HashMap::new();
         let mut candidates = Vec::new();
@@ -56,6 +57,13 @@ impl ScrcpyLocator {
         // 3. 各平台常见安装位置
         for dir in common_scrcpy_dirs() {
             push(scrcpy_in_dir(&dir), "常见安装位置");
+        }
+
+        // 4. 程序自带 scrcpy（返工 R5，D-039）：构建时解压到 exe 旁
+        //    tools/scrcpy/。最后兜底，官方发行包原样分发（Apache-2.0，
+        //    含 LICENSE.txt，不修改二进制）
+        if let Some(dir) = crate::services::adb::locator::bundled_scrcpy_dir() {
+            push(scrcpy_in_dir(&dir), "程序自带");
         }
 
         Self { candidates }

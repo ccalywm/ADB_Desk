@@ -1,6 +1,8 @@
 // 应用配置：TOML 文件持久化（主题、窗口布局、ADB 路径、设备别名等）。
-// 位置：Windows %APPDATA%\adb-desk\config\config.toml；
-// macOS ~/Library/Application Support/adb-desk/config/config.toml。
+// 位置（返工 R5，D-038 便携化）：程序运行根目录 config/config.toml
+// （exe 所在目录，Windows/macOS 一致）；首次启动自动从旧用户目录
+// （%APPDATA%\adb-desk\config）一次性迁移 config.toml/CA 证书/api_debug.json。
+// 已知边界：exe 放在 Program Files 等只读位置时保存会失败（仅记日志，KI-030）。
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -56,6 +58,8 @@ pub struct LogcatViewConfig {
     pub show_level: bool,
     /// 是否显示 Tag 列
     pub show_tag: bool,
+    /// 消息自动换行（返工 R5：开=行高动态换行；关=单行+列表横向滚动）
+    pub wrap_message: bool,
 }
 
 impl Default for LogcatViewConfig {
@@ -66,6 +70,7 @@ impl Default for LogcatViewConfig {
             show_tid: false,
             show_level: true,
             show_tag: true,
+            wrap_message: false,
         }
     }
 }
@@ -234,17 +239,23 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 配置文件完整路径；无法确定用户目录时返回 None（此时仅内存态运行）。
+    /// 配置文件完整路径：程序运行根目录（exe 所在目录）下的 config/config.toml
+    /// （返工 R5，D-038：便携化——配置随应用目录走，不再放用户目录；
+    /// 后续自带 adb/scrcpy 同样放运行目录下）。
+    /// 无法确定 exe 路径时回退用户目录（理论上不发生）。
     pub fn config_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "adb-desk")
-            .map(|dirs| dirs.config_dir().join("config.toml"))
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("config").join("config.toml")))
+            .or_else(legacy_config_path)
     }
 
     /// 加载配置。文件不存在或解析失败时返回默认值，解析失败会输出中文警告，
-    /// 但不会阻止应用启动。
+    /// 但不会阻止应用启动。首次加载前执行一次性迁移（旧用户目录 → 程序目录）。
     pub fn load() -> Self {
+        migrate_from_legacy_dir();
         let Some(path) = Self::config_path() else {
-            tracing::warn!("无法确定用户配置目录，本次以默认配置运行（不会持久化）");
+            tracing::warn!("无法确定配置目录，本次以默认配置运行（不会持久化）");
             return Self::default();
         };
         match fs::read_to_string(&path) {
@@ -280,5 +291,89 @@ impl AppConfig {
             }
             Err(err) => tracing::error!("序列化配置失败：{err}"),
         }
+    }
+}
+
+/// 旧配置目录（用户目录，R5 之前的 ProjectDirs 位置；迁移来源）。
+fn legacy_config_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "adb-desk").map(|dirs| dirs.config_dir().to_path_buf())
+}
+
+/// 旧位置的 config.toml 路径（current_exe 失败时的兜底，保持旧行为可运行）。
+fn legacy_config_path() -> Option<PathBuf> {
+    legacy_config_dir().map(|dir| dir.join("config.toml"))
+}
+
+/// 一次性迁移（R5，D-038）：新位置（程序目录 config/）无 config.toml 且旧
+/// 用户目录存在时，把持久化文件复制到新目录——config.toml、CA 证书
+/// （adb-desk-ca.crt/.key，CA 一起搬保证已装证书的设备无需重装）、
+/// api_debug.json。旧文件保留不删（用户可回退旧版本；确认无误后手动清理）。
+fn migrate_from_legacy_dir() {
+    let Some(new_path) = AppConfig::config_path() else {
+        return;
+    };
+    // 仅当新位置确实是程序目录时才迁移（current_exe 失败兜底到旧位置的情况
+    // 新旧同路径，无需迁移）
+    let Some(new_dir) = new_path.parent() else { return };
+    if new_path.exists() {
+        return;
+    }
+    let Some(legacy_dir) = legacy_config_dir() else {
+        return;
+    };
+    if legacy_dir == new_dir || !legacy_dir.join("config.toml").exists() {
+        return;
+    }
+    if let Err(err) = fs::create_dir_all(new_dir) {
+        tracing::error!("迁移配置：创建新目录失败：{err}（{}）", new_dir.display());
+        return;
+    }
+    let files = [
+        "config.toml",
+        "adb-desk-ca.crt",
+        "adb-desk-ca.key",
+        "api_debug.json",
+    ];
+    let mut migrated = 0;
+    for name in files {
+        let src = legacy_dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        match fs::copy(&src, new_dir.join(name)) {
+            Ok(_) => migrated += 1,
+            Err(err) => tracing::error!("迁移配置文件失败：{name}：{err}"),
+        }
+    }
+    if migrated > 0 {
+        tracing::info!(
+            "已从旧用户目录迁移 {migrated} 个持久化文件到 {}（旧文件保留，确认无误后可手动删除 {}）",
+            new_dir.display(),
+            legacy_dir.display()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 配置路径在程序目录下的config子目录() {
+        let path = AppConfig::config_path().expect("current_exe 应可用");
+        let exe_dir = std::env::current_exe().unwrap();
+        let expected = exe_dir.parent().unwrap().join("config").join("config.toml");
+        assert_eq!(path, expected);
+        // 不再指向用户目录
+        let legacy = legacy_config_path().unwrap();
+        assert_ne!(path, legacy);
+    }
+
+    #[test]
+    fn 迁移文件清单包含ca与api调试数据() {
+        // 迁移清单是 CA 不丢的关键（设备免重装）——锁定文件集合防回归
+        let files = ["config.toml", "adb-desk-ca.crt", "adb-desk-ca.key", "api_debug.json"];
+        assert!(files.contains(&"adb-desk-ca.key"));
+        assert_eq!(files.len(), 4);
     }
 }

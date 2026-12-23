@@ -31,6 +31,7 @@ use gpui_kit::component::list::{
     ListDelegate, ListItem, ListState as PopupListState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
     h_flex, v_flex,
@@ -59,11 +60,15 @@ enum ColumnToggle {
 /// 进程名补全 delegate：数据源为设备包名列表（LogcatService::load_packages），
 /// 挂在进程名输入框的 list 弹窗上（Input::list，HTML `<input list>` 等价物）。
 /// 参照 gpui-component 官方 list_popup 测试示例实现。
+/// 返工 R5：空查询默认只列**第三方**包（日常过滤目标），输入子串时从
+/// 全量包名过滤（系统应用仍可搜到）。
 struct PackageDelegate {
     /// 补全目标输入框（confirm 时写入选中包名）
     input: Entity<InputState>,
     /// 全量包名（PackagesUpdated 时整体替换）
     all: Vec<String>,
+    /// 第三方包名子集（空查询的默认候选）
+    third_party: Vec<String>,
     /// 当前查询命中的包名
     items: Vec<String>,
     /// 弹窗中高亮的行
@@ -75,6 +80,7 @@ impl PackageDelegate {
         Self {
             input,
             all: Vec::new(),
+            third_party: Vec::new(),
             items: Vec::new(),
             selected: None,
         }
@@ -90,17 +96,7 @@ impl ListDelegate for PackageDelegate {
         _window: &mut Window,
         _cx: &mut Context<PopupListState<Self>>,
     ) -> Task<()> {
-        // 空查询展示全部；非空按子串过滤（不区分大小写）
-        let q = query.trim().to_lowercase();
-        self.items = if q.is_empty() {
-            self.all.clone()
-        } else {
-            self.all
-                .iter()
-                .filter(|p| p.to_lowercase().contains(&q))
-                .cloned()
-                .collect()
-        };
+        self.items = filter_package_candidates(&self.all, &self.third_party, query);
         Task::ready(())
     }
 
@@ -171,6 +167,9 @@ pub struct LogcatView {
     service: Entity<LogcatService>,
     /// Root 弱引用（列设置变更时持久化到配置；仅事件回调中 update，KI-011）
     root: WeakEntity<Root>,
+    /// 默认导出目录（返工 R5：导出 TXT 已设目录直接落地，未设弹自绘
+    /// DirPicker——与其它导出场景统一，不再用系统保存对话框）
+    export_dir: Option<String>,
     /// 虚拟列表状态
     list: ListState,
     /// 可见行快照（与 list 状态同步；Arc 共享，克隆成本低）
@@ -195,6 +194,12 @@ pub struct LogcatView {
     package_list: Entity<PopupListState<PackageDelegate>>,
     /// 过滤输入错误提示（如 PID 非法、正则无效）
     filter_error: Option<SharedString>,
+    /// 过滤防抖代际号（返工 R5：输入即过滤，300ms 无新输入才应用；
+    /// 数据驱动重置计时，非定时器轮询）
+    filter_debounce_gen: u64,
+    /// 可见行最长消息的估算像素宽（返工 R5：非换行模式横向滚动的内容宽
+    /// 依据；增量追加 O(1) 更新，全量重建时重扫。等宽 12px ≈ 7.2px/字符）
+    max_msg_px: f32,
     /// 导出结果状态（状态栏显示）
     export_status: Option<SharedString>,
     _subs: Vec<Subscription>,
@@ -208,6 +213,7 @@ impl LogcatView {
         root: WeakEntity<Root>,
         serial: Option<String>,
         cols: LogcatViewConfig,
+        export_dir: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -231,6 +237,7 @@ impl LogcatView {
         let mut view = Self {
             service: service.clone(),
             root,
+            export_dir,
             list,
             rows: VecDeque::new(),
             selected: None,
@@ -245,6 +252,8 @@ impl LogcatView {
             regex_input: regex_input.clone(),
             package_list,
             filter_error: None,
+            filter_debounce_gen: 0,
+            max_msg_px: 0.0,
             export_status: None,
             _subs: Vec::new(),
         };
@@ -253,15 +262,19 @@ impl LogcatView {
         view._subs.push(cx.subscribe(&service, |view, service, event, cx| {
             view.on_service_event(service, event, cx);
         }));
-        // 过滤输入框回车 → 应用过滤（对缓存重过滤，不重新拉取）
+        // 过滤输入框（返工 R5）：输入即过滤——Change 300ms 防抖自动应用，
+        // 回车立即应用（无需再点「应用过滤」按钮，该按钮已移除）
         for input in [&pid_input, &process_input, &tag_input, &keyword_input, &regex_input] {
             view._subs.push(cx.subscribe_in(
                 input,
                 window,
-                |view, _, event: &InputEvent, _, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
+                |view, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        view.filter_debounce_gen += 1; // 取消飞行中的防抖
                         view.apply_filter(cx);
                     }
+                    InputEvent::Change => view.schedule_filter_debounce(cx),
+                    _ => {}
                 },
             ));
         }
@@ -329,6 +342,14 @@ impl LogcatView {
                 if *appended > 0 {
                     let start = visible.len().saturating_sub(*appended);
                     let insert_at = self.rows.len();
+                    // O(1) 维护最长消息宽度（只增不减；裁剪导致的偏高在
+                    // 下次全量重建时重扫——横向滚动内容宽略宽无害）
+                    for entry in visible.range(start..) {
+                        let w = est_msg_px(&entry.message);
+                        if w > self.max_msg_px {
+                            self.max_msg_px = w;
+                        }
+                    }
                     self.rows.extend(visible.range(start..).cloned());
                     self.list.splice(insert_at..insert_at, *appended);
                 }
@@ -341,23 +362,39 @@ impl LogcatView {
                 cx.notify();
             }
             LogcatEvent::PackagesUpdated => {
-                // 包名补全数据到达：整体替换 delegate 的数据源
+                // 包名补全数据到达：整体替换 delegate 的数据源（全量+第三方）
                 let packages: Vec<String> = service.read(cx).packages().to_vec();
+                let third_party: Vec<String> =
+                    service.read(cx).third_party_packages().to_vec();
                 self.package_list.update(cx, |list, cx| {
-                    list.delegate_mut().all = packages;
+                    let delegate = list.delegate_mut();
+                    delegate.all = packages;
+                    delegate.third_party = third_party;
                     cx.notify();
                 });
             }
         }
     }
 
-    /// 全量同步行快照并重置虚拟列表（清空/过滤变更/切设备）。
+    /// 全量同步行快照并重置虚拟列表（清空/过滤变更/切设备/换行开关切换）。
     fn sync_rows_full(&mut self, cx: &mut Context<Self>) {
         let visible = self.service.read(cx).visible();
         self.rows = visible.iter().cloned().collect();
         self.selected = None;
-        self.list
-            .reset_with_uniform_height(self.rows.len(), px(ROW_HEIGHT));
+        // 换行模式（返工 R5）：行高动态——reset 后由 gpui 逐行测量；
+        // 非换行模式：统一行高（虚拟列表性能最优路径）
+        if self.cols.wrap_message {
+            self.list.reset(self.rows.len());
+        } else {
+            self.list
+                .reset_with_uniform_height(self.rows.len(), px(ROW_HEIGHT));
+        }
+        // 重扫最长消息（横向滚动内容宽依据，非换行模式使用）
+        self.max_msg_px = self
+            .rows
+            .iter()
+            .map(|e| est_msg_px(&e.message))
+            .fold(0.0f32, f32::max);
         if self.follow_tail {
             // reset 清除了滚动锚，Tail 模式会在下次布局自动吸附到底部
             self.list.set_follow_mode(FollowMode::Tail);
@@ -366,6 +403,25 @@ impl LogcatView {
     }
 
     // ---- 过滤 ----
+
+    /// 防抖调度（返工 R5：输入即过滤）。代际号模式：每次输入递增并起一个
+    /// 300ms 延时任务，任务醒来时代际号已变（期间又有输入）则静默退出——
+    /// 只有最后一次输入后的任务真正应用过滤。数据驱动，无轮询（约束 3.4-3）。
+    fn schedule_filter_debounce(&mut self, cx: &mut Context<Self>) {
+        self.filter_debounce_gen += 1;
+        let gen = self.filter_debounce_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.filter_debounce_gen == gen {
+                    view.apply_filter(cx);
+                }
+            });
+        })
+        .detach();
+    }
 
     /// 收集输入框 → LogFilter 并应用到服务（对缓存重过滤，约束 3.2-7）。
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
@@ -520,8 +576,18 @@ impl LogcatView {
         cx.notify();
     }
 
-    /// 导出当前可见日志为 TXT（系统保存对话框选择路径；内容与显示一致——
-    /// 同为过滤后的 visible 列表、threadtime 原格式重建）。
+    /// 切换消息自动换行（返工 R5：开=动态行高换行，关=单行+横向滚动）。
+    /// 行高模型切换必须全量重置虚拟列表（uniform height ↔ 动态测量互斥）。
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.cols.wrap_message = !self.cols.wrap_message;
+        self.save_cols(cx);
+        self.sync_rows_full(cx);
+    }
+
+    /// 导出当前可见日志为 TXT（返工 R5 统一导出模式，与 apps 导出 APK 同款）：
+    /// 已设默认导出目录 → 直接落地 `目录/logcat_<stamp>.txt` + 通知；
+    /// 未设 → 弹自绘 DirPickerView（可勾选记住为默认），不再用系统对话框。
+    /// 内容与显示一致——同为过滤后的 visible 列表、threadtime 原格式重建。
     /// 大字符串拼接与写盘都在后台执行器（约束 3.4-1：UI 线程不做耗时操作）。
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 只在块作用域内借用服务，取出需要克隆的 Arc 列表后即释放借用
@@ -547,29 +613,66 @@ impl LogcatView {
             .replace(' ', "_")
             .replace(':', "");
         let suggested = format!("logcat_{stamp}.txt");
-        let start_dir: PathBuf = directories::UserDirs::new()
-            .and_then(|dirs| {
-                dirs.download_dir()
-                    .or_else(|| dirs.document_dir())
-                    .map(|p| p.to_path_buf())
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
 
-        let receiver = cx.prompt_for_new_path(&start_dir, Some(&suggested));
-        self.export_status = Some("导出中…".into());
-        cx.spawn(async move |this, cx| {
-            let path = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                // 取消或对话框失败：静默清除状态
-                _ => {
+        match self.export_dir.clone() {
+            // 已配置默认导出目录：直接落地
+            Some(dir) => {
+                self.do_export_text(entries, count, PathBuf::from(dir), suggested, cx)
+            }
+            // 未配置：经 Root 打开自绘目录选择器（取消零副作用）
+            None => self.open_export_dir_picker(entries, count, suggested, cx),
+        }
+    }
+
+    /// 经 Root 打开自绘目录选择器（apps.rs 同款模式；回调纪律 KI-029：
+    /// 用 weak.update 不用 update_in——本页实体非窗口根）。
+    fn open_export_dir_picker(
+        &mut self,
+        entries: Vec<Arc<LogEntry>>,
+        count: usize,
+        suggested: String,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.root.clone();
+        let this = cx.weak_entity();
+        let root_for_cb = self.root.clone();
+        let _ = root.update(cx, |root, cx| {
+            root.open_dir_picker(
+                "选择日志导出目录".into(),
+                Box::new(move |result, _window, cx| {
+                    let Some((dir, remember)) = result else {
+                        return; // 取消：零副作用
+                    };
+                    if remember {
+                        let dir_text = dir.to_string_lossy().to_string();
+                        let _ = root_for_cb.update(cx, |root, cx| {
+                            root.set_export_dir(Some(dir_text), cx);
+                        });
+                    }
                     let _ = this.update(cx, |view, cx| {
-                        view.export_status = None;
-                        cx.notify();
+                        view.do_export_text(entries, count, dir, suggested, cx);
                     });
-                    return;
-                }
-            };
-            let write_path = path.clone();
+                }),
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// 执行导出写盘（后台拼接 threadtime 文本；成功/失败弹通知+状态栏）。
+    fn do_export_text(
+        &mut self,
+        entries: Vec<Arc<LogEntry>>,
+        count: usize,
+        dir: PathBuf,
+        suggested: String,
+        cx: &mut Context<Self>,
+    ) {
+        let path = dir.join(suggested);
+        let write_path = path.clone();
+        self.export_status = Some("导出中…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -580,24 +683,44 @@ impl LogcatView {
                         }
                         text.push_str(&entry.to_threadtime());
                     }
+                    if let Some(parent) = write_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     std::fs::write(&write_path, &text)
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| {
-                view.export_status = Some(match &result {
+            let _ = this.update_in(cx, |view, window, cx| {
+                match &result {
                     Ok(()) => {
                         tracing::info!("日志已导出：{}（{count} 行）", path.display());
-                        format!("已导出 {count} 行：{}", path.display()).into()
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("日志已导出 {count} 行：{}", path.display()),
+                        );
                     }
                     Err(err) => {
                         tracing::error!("导出日志失败：{err}");
-                        format!("导出失败：{err}").into()
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("导出日志失败：{err}"),
+                        );
                     }
+                }
+                view.export_status = Some(match &result {
+                    Ok(()) => format!("已导出 {count} 行：{}", path.display()).into(),
+                    Err(err) => format!("导出失败：{err}").into(),
                 });
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 默认导出目录同步（Root::set_export_dir 联动，返工 R5）。
+    pub fn sync_export_dir(&mut self, dir: Option<String>) {
+        self.export_dir = dir;
     }
 
     // ---- 行选中 ----
@@ -619,6 +742,74 @@ fn level_color(level: LogLevel, cx: &gpui::App) -> gpui::Hsla {
         LogLevel::Error => theme.danger,
         LogLevel::Fatal => theme.danger,
         LogLevel::Unknown(_) => theme.foreground,
+    }
+}
+
+/// 估算一条消息在等宽 12px 下的像素宽度（返工 R5：非换行模式横向滚动的
+/// 内容宽依据）。ASCII ≈ 7.2px/字符，宽字符（CJK 等）≈ 12px/字符。
+/// 只求单调够用的近似（滚动范围略宽无害），不做精确文本测量。
+fn est_msg_px(message: &str) -> f32 {
+    let mut px = 0.0f32;
+    for ch in message.chars() {
+        px += if ch.is_ascii() { 7.2 } else { 12.0 };
+    }
+    px
+}
+
+/// 包名补全候选过滤（返工 R5 B1）：空查询只列**第三方**包（日常过滤目标），
+/// 输入子串时从**全量**包名过滤（大小写不敏感）——系统应用仍可搜到。
+/// 抽为纯函数以便单测锁定行为（下拉弹窗本身需真实焦点，自动化环境不易模拟）。
+fn filter_package_candidates(all: &[String], third_party: &[String], query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        third_party.to_vec()
+    } else {
+        all.iter()
+            .filter(|p| p.to_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_package_candidates;
+
+    #[test]
+    fn 包名下拉_空查询只列第三方() {
+        let all = vec![
+            "com.android.settings".to_string(),
+            "com.itc.medicalcare".to_string(),
+            "li.songe.gkd".to_string(),
+        ];
+        let third_party = vec!["com.itc.medicalcare".to_string(), "li.songe.gkd".to_string()];
+        // 空查询 → 第三方子集（系统应用 com.android.settings 不出现）
+        let got = filter_package_candidates(&all, &third_party, "");
+        assert_eq!(got, third_party);
+        // 纯空白同样视为空查询
+        assert_eq!(filter_package_candidates(&all, &third_party, "   "), third_party);
+    }
+
+    #[test]
+    fn 包名下拉_输入子串搜全量含系统应用() {
+        let all = vec![
+            "com.android.settings".to_string(),
+            "com.itc.medicalcare".to_string(),
+            "li.songe.gkd".to_string(),
+        ];
+        let third_party = vec!["com.itc.medicalcare".to_string()];
+        // 输入 "android" → 命中系统应用（不在第三方子集里也搜得到）
+        assert_eq!(
+            filter_package_candidates(&all, &third_party, "android"),
+            vec!["com.android.settings".to_string()]
+        );
+        // 大小写不敏感
+        assert_eq!(
+            filter_package_candidates(&all, &third_party, "ITC"),
+            vec!["com.itc.medicalcare".to_string()]
+        );
+        // 无命中 → 空
+        assert!(filter_package_candidates(&all, &third_party, "zzz").is_empty());
     }
 }
 
@@ -696,8 +887,12 @@ impl Render for LogcatView {
 
         // 防御性同步：正常由事件驱动 splice/reset，此处兜底数量漂移
         if self.list.item_count() != self.rows.len() {
-            self.list
-                .reset_with_uniform_height(self.rows.len(), px(ROW_HEIGHT));
+            if self.cols.wrap_message {
+                self.list.reset(self.rows.len());
+            } else {
+                self.list
+                    .reset_with_uniform_height(self.rows.len(), px(ROW_HEIGHT));
+            }
         }
 
         // 服务状态快照（渲染期只读其他实体是安全的：service 不在当前渲染实体链上；
@@ -739,6 +934,16 @@ impl Render for LogcatView {
         // 列显示设置快照（行闭包在 paint 阶段回调，不得读实体，KI-011）
         let cols = self.cols.clone();
         let time_width = cols.time_format.column_width();
+        // 换行模式（返工 R5）：行高动态测量；非换行模式统一行高 + 横向滚动
+        let wrap = cols.wrap_message;
+        // 非换行模式的横向滚动内容宽 = 前缀列总宽 + 最长消息估算宽 + 边距
+        // （估算：等宽 12px ASCII≈7.2px/字符，CJK≈12px；钳制上限防极端行拖爆）
+        let prefix_w = time_width
+            + if cols.show_pid { 52.0 } else { 0.0 }
+            + if cols.show_tid { 52.0 } else { 0.0 }
+            + if cols.show_level { 18.0 } else { 0.0 }
+            + if cols.show_tag { 154.0 } else { 0.0 };
+        let content_w = (prefix_w + self.max_msg_px + 24.0).clamp(0.0, 20000.0);
 
         // ---------- 日志行虚拟列表 ----------
         let weak_rows = weak.clone();
@@ -752,11 +957,14 @@ impl Render for LogcatView {
 
             let base = h_flex()
                 .id(SharedString::from(format!("log-row-{ix}")))
-                .h(px(ROW_HEIGHT))
+                // 换行模式：min_h 保底 + 高度随内容测量；非换行：固定行高
+                .when(wrap, |this| this.min_h(px(ROW_HEIGHT)).items_start())
+                .when(!wrap, |this| {
+                    this.h(px(ROW_HEIGHT)).items_center().min_w(px(content_w))
+                })
                 .w_full()
                 .px_1()
                 .gap_1()
-                .items_center()
                 .cursor_pointer()
                 .font_family(mono_font.clone())
                 .overflow_hidden()
@@ -792,24 +1000,43 @@ impl Render for LogcatView {
                             .text_xs()
                             .text_color(cont_color)
                             .when(entry.is_caused_by, |l| l.font_semibold())
-                            .truncate()
+                            // 换行模式：不截断，随内容换行（行高动态测量）
+                            .when(!wrap, |l| l.truncate())
                             .flex_1()
                             .min_w_0(),
                     )
                     .into_any_element()
             } else {
-                // 消息区：关键词高亮分段（无关键词时整段单 Label）
-                let message_children: Vec<gpui::AnyElement> =
-                    split_highlight(&entry.message, &highlight_keyword)
-                        .into_iter()
-                        .map(|(seg, hit)| {
-                            let mut label = Label::new(seg).text_xs().text_color(color);
-                            if hit {
-                                label = label.bg(highlight_bg);
-                            }
-                            label.into_any_element()
-                        })
-                        .collect();
+                // 消息区：非换行 = 关键词高亮分段多 Label（单行截断）；
+                // 换行模式 = 单 Label 自然换行 + Label 内建子串高亮
+                // （多分段 Label 在 h_flex 里不会跨段换行，只能单元素承载）
+                let message_el: gpui::AnyElement = if wrap {
+                    let mut label =
+                        Label::new(entry.message.clone()).text_xs().text_color(color);
+                    if !highlight_keyword.is_empty() {
+                        label = label.highlights(highlight_keyword.clone());
+                    }
+                    label.flex_1().min_w_0().into_any_element()
+                } else {
+                    let message_children: Vec<gpui::AnyElement> =
+                        split_highlight(&entry.message, &highlight_keyword)
+                            .into_iter()
+                            .map(|(seg, hit)| {
+                                let mut label = Label::new(seg).text_xs().text_color(color);
+                                if hit {
+                                    label = label.bg(highlight_bg);
+                                }
+                                label.into_any_element()
+                            })
+                            .collect();
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0()
+                        .overflow_hidden()
+                        .children(message_children)
+                        .into_any_element()
+                };
 
                 // 时间列：宽度随所选格式自适应（返工：原 116px 装不下 18 字符
                 // 完整时间戳导致换行重叠）；truncate 兜底防溢出；格式只影响
@@ -865,14 +1092,7 @@ impl Render for LogcatView {
                             .truncate(),
                     )
                 })
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0()
-                        .overflow_hidden()
-                        .children(message_children),
-                )
+                .child(message_el)
                 .into_any_element()
             }
         });
@@ -882,11 +1102,11 @@ impl Render for LogcatView {
         let weak_pause = weak.clone();
         let weak_clear = weak.clone();
         let weak_follow = weak.clone();
+        let weak_wrap = weak.clone();
         let weak_export = weak.clone();
         let weak_copy = weak.clone();
         let weak_stack = weak.clone();
         let weak_level = weak.clone();
-        let weak_apply = weak.clone();
         let weak_regex = weak.clone();
 
         let run_button = Button::new("logcat-run")
@@ -936,6 +1156,19 @@ impl Render for LogcatView {
             .tooltip("自动滚动到最新日志；上滚查看历史时自动暂停跟随")
             .on_click(move |_, _, cx| {
                 let _ = weak_follow.update(cx, |view, cx| view.toggle_follow(cx));
+            });
+
+        // 消息换行开关（返工 R5）：开=长消息自动换行（行高动态）；
+        // 关=单行截断 + 列表可横向滚动看全长
+        let wrap_button = Button::new("logcat-wrap")
+            .ghost()
+            .small()
+            .icon(IconName::TextWrap)
+            .label("换行")
+            .when(self.cols.wrap_message, |b| b.primary())
+            .tooltip("消息自动换行（开）；关闭时长日志单行显示、列表可左右拖动查看")
+            .on_click(move |_, _, cx| {
+                let _ = weak_wrap.update(cx, |view, cx| view.toggle_wrap(cx));
             });
 
         let export_button = Button::new("logcat-export")
@@ -1007,15 +1240,8 @@ impl Render for LogcatView {
                 let _ = weak_regex.update(cx, |view, cx| view.toggle_regex(cx));
             });
 
-        let apply_button = Button::new("logcat-apply-filter")
-            .ghost()
-            .small()
-            .icon(IconName::Check)
-            .label("应用过滤")
-            .tooltip("对已缓存日志重新过滤（不重新拉取；各输入框回车等效）")
-            .on_click(move |_, _, cx| {
-                let _ = weak_apply.update(cx, |view, cx| view.apply_filter(cx));
-            });
+        // 「应用过滤」按钮已移除（返工 R5：输入即过滤——Change 300ms 防抖
+        // 自动应用，回车立即应用；错误提示仍在状态栏）
 
         // 列设置菜单（返工新增：时间格式自定义 + PID/TID/级别/Tag 列开关）
         let weak_cols = weak.clone();
@@ -1081,6 +1307,7 @@ impl Render for LogcatView {
             .child(pause_button)
             .child(clear_button)
             .child(follow_button)
+            .child(wrap_button)
             .child(div().w(px(8.)))
             .child(export_button)
             .child(copy_button)
@@ -1130,8 +1357,7 @@ impl Render for LogcatView {
                 div()
                     .w(px(160.))
                     .child(Input::new(&self.regex_input).small().disabled(!self.use_regex)),
-            )
-            .child(apply_button);
+            );
 
         // ---------- 状态栏 ----------
         let stats_text = format!(
@@ -1186,36 +1412,59 @@ impl Render for LogcatView {
             .child(toolbar_main)
             .child(toolbar_filter)
             .when_some(error_row, |this, row| this.child(row))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .child(row_list.size_full())
-                    .when(empty_hint, |this| {
-                        this.child(
-                            v_flex()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .gap_1()
-                                .child(
-                                    Icon::new(IconName::ScrollText)
-                                        .large()
-                                        .text_color(muted_fg),
-                                )
-                                .child(
-                                    Label::new("暂无日志：点击「启动」开始接收设备日志")
-                                        .text_sm()
-                                        .text_color(muted_fg),
-                                ),
+            .child({
+                // 非换行模式：横向滚动看全长日志（返工 R5）。
+                // KI-014：Scrollable 包装根 size_full，本容器 flex_1+min_h_0
+                // 已限定高度；KI-015：滚动条需挂带 id 的元素。
+                // overflow_x_scrollbar 改变元素类型，无法用 when 条件化，两分支显式构造
+                let empty_overlay = empty_hint.then(|| {
+                    v_flex()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::ScrollText)
+                                .large()
+                                .text_color(muted_fg),
                         )
-                    }),
-            )
+                        .child(
+                            Label::new("暂无日志：点击「启动」开始接收设备日志")
+                                .text_sm()
+                                .text_color(muted_fg),
+                        )
+                });
+                if wrap {
+                    div()
+                        .id(SharedString::from("logcat-list-scroll"))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .child(row_list.size_full())
+                        .when_some(empty_overlay, |this, overlay| this.child(overlay))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from("logcat-list-scroll"))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .overflow_x_scrollbar()
+                        .child(
+                            row_list
+                                .size_full()
+                                // 内容宽撑出横向滚动范围（估算值，钳制上限防拖爆）
+                                .min_w(px(content_w)),
+                        )
+                        .when_some(empty_overlay, |this, overlay| this.child(overlay))
+                        .into_any_element()
+                }
+            })
             .child(status_bar)
     }
 }

@@ -22,11 +22,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::domain::device::{Device, DeviceState};
+use crate::domain::device::{ConnectionType, Device, DeviceState};
 use crate::ui::pages::PageContext;
 
 /// 渲染设备管理页。
-pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElement {
     let service = ctx.device_service.read(cx);
     let devices = service.devices().to_vec();
     let last_error = service.last_error().cloned();
@@ -40,9 +40,15 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
     let danger = theme.danger;
     let online_color = hsla(0.38, 0.72, 0.45, 1.0);
 
-    // 顶部操作栏
+    // 顶部操作栏（返工 R5：IP 输入框 + 连接按钮常驻，替代原「无线连接」对话框；
+    // 「无线配对」保留二级入口。use_keyed_state 跨渲染保留输入内容，
+    // settings.rs 同款先例——render/paint 阶段调用，KI-010 合规）
+    let connect_ctx = ctx.clone();
+    let ip_input = window.use_keyed_state("devices-ip-input", cx, |window, cx| {
+        InputState::new(window, cx).placeholder("IP:端口，如 192.168.1.100:5555")
+    });
+    let ip_for_click = ip_input.clone();
     let refresh_ctx = ctx.clone();
-    let wireless_ctx = ctx.clone();
     let pair_ctx = ctx.clone();
     let restart_ctx = ctx.clone();
 
@@ -63,15 +69,38 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                         .update(cx, |service, cx| service.refresh_once(cx));
                 }),
         )
+        .child(div().w(px(220.)).flex_none().child(Input::new(&ip_input).small().cleanable(true)))
         .child(
-            Button::new("wireless-connect")
+            Button::new("wireless-connect-inline")
                 .small()
-                .outline()
+                .primary()
                 .icon(IconName::Wifi)
-                .label("无线连接")
-                .tooltip("adb connect IP:端口")
+                .label("连接")
+                .tooltip("adb connect IP:端口（只填 IP 时自动补默认端口 :5555）")
                 .on_click(move |_, window, cx| {
-                    open_wireless_dialog(wireless_ctx.clone(), window, cx);
+                    let host = ip_for_click.read(cx).value().trim().to_string();
+                    if host.is_empty() {
+                        crate::services::operation_log::notify_warn(
+                            window,
+                            cx,
+                            "请输入设备地址（IP:端口）",
+                        );
+                        return;
+                    }
+                    // 只填 IP 时自动补 adb tcpip 默认端口（常见使用形态）
+                    let host = if host.contains(':') {
+                        host
+                    } else {
+                        format!("{host}:5555")
+                    };
+                    // 结果写入 service.last_message / last_error，页面自动刷新
+                    let task = connect_ctx
+                        .device_service
+                        .update(cx, |service, cx| service.connect_wireless(host, cx));
+                    cx.spawn(async move |_| {
+                        let _ = task.await;
+                    })
+                    .detach();
                 }),
         )
         .child(
@@ -206,8 +235,12 @@ fn device_card(
     let serial = device.serial.clone();
     let alias_ctx = ctx.clone();
     let fav_ctx = ctx.clone();
+    let disconnect_ctx = ctx.clone();
     let serial_for_alias = serial.clone();
     let serial_for_fav = serial.clone();
+    let serial_for_disconnect = serial.clone();
+    // 无线设备才有「断开」按钮（USB 设备拔线即断，返工 R5）
+    let is_wireless = matches!(device.connection, ConnectionType::Wireless);
 
     // 信息行：型号 · Android 版本 · SDK · 连接类型 · 序列号
     let mut info_parts: Vec<String> = Vec::new();
@@ -288,58 +321,56 @@ fn device_card(
                     .child(Label::new(hint).text_xs().text_color(danger)),
             )
         })
-        // 第四行：重命名
+        // 第四行：重命名 + 断开（无线设备专属，返工 R5）
         .child(
-            Button::new(format!("alias-{serial}"))
-                .ghost()
-                .small()
-                .icon(IconName::Pencil)
-                .label("重命名")
-                .on_click(move |_, window, cx| {
-                    open_alias_dialog(alias_ctx.clone(), serial_for_alias.clone(), window, cx);
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new(format!("alias-{serial}"))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Pencil)
+                        .label("重命名")
+                        .on_click(move |_, window, cx| {
+                            open_alias_dialog(alias_ctx.clone(), serial_for_alias.clone(), window, cx);
+                        }),
+                )
+                .when(is_wireless, |this| {
+                    this.child(
+                        Button::new(format!("disconnect-{serial}"))
+                            .ghost()
+                            .small()
+                            .danger()
+                            .icon(IconName::WifiOff)
+                            .label("断开")
+                            .tooltip("adb disconnect（仅断开本机连接，不影响设备；列表随监听自动移除）")
+                            .on_click(move |_, window, cx| {
+                                let task = disconnect_ctx.device_service.update(
+                                    cx,
+                                    |service, cx| {
+                                        service.disconnect_wireless(serial_for_disconnect.clone(), cx)
+                                    },
+                                );
+                                let result_text = format!("断开无线设备 {serial_for_disconnect}");
+                                cx.spawn(async move |_| {
+                                    let _ = task.await;
+                                })
+                                .detach();
+                                crate::services::operation_log::notify_info(
+                                    window,
+                                    cx,
+                                    result_text,
+                                );
+                            }),
+                    )
                 }),
         )
         .into_any_element()
 }
 
-/// 无线连接对话框：输入 IP:端口 → adb connect。
-fn open_wireless_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
-    // InputState 用 cx.new 创建：事件回调不在 paint 阶段，
-    // 不能用 window.use_keyed_state（debug 构建会触发 debug_assert_paint 崩溃）
-    let input_state = cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.100:5555"));
-    window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
-        let input_state = input_state.clone();
-        let ctx = ctx.clone();
-        alert
-            .title("无线连接设备")
-            .width(px(440.))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(Label::new("设备地址（IP:端口）").text_sm())
-                    .child(Input::new(&input_state).cleanable(true)),
-            )
-            .description("设备需开启「无线调试」，此处填调试端口（非配对端口）。")
-            .show_cancel(true)
-            .ok_text("连接")
-            .on_ok(move |_, window, cx| {
-                let host = input_state.read(cx).value().trim().to_string();
-                if host.is_empty() {
-                    crate::services::operation_log::notify_warn(window, cx, "请输入设备地址");
-                    return false; // 不关闭对话框
-                }
-                // 结果写入 service.last_message / last_error，页面自动刷新
-                let task = ctx
-                    .device_service
-                    .update(cx, |service, cx| service.connect_wireless(host, cx));
-                cx.spawn(async move |_| {
-                    let _ = task.await;
-                })
-                .detach();
-                true
-            })
-    });
-}
+// 无线连接对话框已移除（返工 R5：IP 输入框 + 连接按钮常驻工具栏，
+// 无需先点「无线连接」再弹窗输入）。
 
 /// Android 11+ 无线调试配对对话框：输入配对地址与配对码 → adb pair。
 fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {

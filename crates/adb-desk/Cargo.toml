@@ -60,3 +60,8 @@ flate2 = "1"
 # 响应体按 UTF-8 有损转换即乱码。encoding_rs 已在依赖树中由
 # rust-i18n-support→serde-saphyr 传递引入，显式声明零新增编译量。
 encoding_rs = "0.8"
+
+[build-dependencies]
+flate2 = "1"
+tar = "0.4.47"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

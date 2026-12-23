@@ -3,6 +3,7 @@ pub mod api_debug;
 pub mod apk;
 pub mod capture;
 pub mod device;
+pub mod device_control;
 pub mod device_info;
 pub mod file;
 pub mod http_stream;

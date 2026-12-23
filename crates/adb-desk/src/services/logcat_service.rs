@@ -84,6 +84,9 @@ pub struct LogcatService {
     resolved_process: Option<(String, HashSet<u32>)>,
     /// 设备已安装包名列表（进程名补全数据源；进入页面时一次性拉取，按设备缓存）
     packages: Vec<String>,
+    /// 第三方包名子集（返工 R5：补全下拉空查询默认只列第三方，系统应用
+    /// 仍可通过输入子串从全量 packages 搜到）
+    third_party: Vec<String>,
     /// packages 对应的设备序列号（切设备后失效重拉）
     packages_serial: Option<String>,
 
@@ -120,6 +123,7 @@ impl LogcatService {
             capacity: capacity.clamp(MIN_CAPACITY, MAX_CAPACITY),
             resolved_process: None,
             packages: Vec::new(),
+            third_party: Vec::new(),
             packages_serial: None,
             pending: Vec::new(),
             pending_trim: 0,
@@ -174,6 +178,11 @@ impl LogcatService {
     /// 已加载的设备包名列表（进程名过滤补全数据源；未加载时为空）。
     pub fn packages(&self) -> &[String] {
         &self.packages
+    }
+
+    /// 第三方包名子集（补全下拉空查询的默认候选，返工 R5）。
+    pub fn third_party_packages(&self) -> &[String] {
+        &self.third_party
     }
 
     // ---- 会话控制 ----
@@ -371,7 +380,9 @@ impl LogcatService {
         .detach();
     }
 
-    /// 拉取设备已安装包名列表（一次性 `adb shell pm list packages`，非轮询）。
+    /// 拉取设备已安装包名列表（一次性两条命令，非轮询）：
+    /// `pm list packages`（全量）+ `pm list packages -3`（第三方子集，
+    /// 返工 R5：补全下拉空查询默认只列第三方）。
     /// 进入 Logcat 页或切设备后调用；结果按设备缓存，重复调用直接命中。
     /// 用作进程名过滤输入框的补全数据源。
     pub fn load_packages(&mut self, cx: &mut Context<Self>) {
@@ -383,18 +394,38 @@ impl LogcatService {
             return;
         }
         self.packages.clear();
+        self.third_party.clear();
         self.packages_serial = None;
         let adb = self.adb.clone();
+        let adb2 = self.adb.clone();
+        let serial2 = serial.clone();
         cx.spawn(async move |this, cx| {
-            let result = adb
-                .run_for_device(&serial, &["shell", "pm", "list", "packages"])
-                .await;
+            // 两条命令并发拉取（互不依赖；任一失败不阻断另一个）
+            let all_task =
+                adb.run_for_device(&serial, &["shell", "pm", "list", "packages"]);
+            let tp_task =
+                adb2.run_for_device(&serial2, &["shell", "pm", "list", "packages", "-3"]);
+            let (all_result, tp_result) = futures::join!(all_task, tp_task);
             let _ = this.update(cx, |svc, cx| {
-                match result {
+                match all_result {
                     Ok(output) => {
                         let packages = parse_package_list(&output.stdout);
-                        tracing::info!("设备 {serial} 已加载 {} 个包名（补全数据源）", packages.len());
+                        // 第三方子集（失败则退化为空——下拉空查询无候选，
+                        // 但输入子串仍可从全量过滤，功能不中断）
+                        let third_party = match tp_result {
+                            Ok(tp_output) => parse_package_list(&tp_output.stdout),
+                            Err(err) => {
+                                tracing::warn!("拉取设备 {serial} 第三方包名失败：{err}");
+                                Vec::new()
+                            }
+                        };
+                        tracing::info!(
+                            "设备 {serial} 已加载 {} 个包名（第三方 {} 个，补全数据源）",
+                            packages.len(),
+                            third_party.len()
+                        );
                         svc.packages = packages;
+                        svc.third_party = third_party;
                         svc.packages_serial = Some(serial);
                         cx.emit(LogcatEvent::PackagesUpdated);
                     }

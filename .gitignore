@@ -14,3 +14,11 @@ Thumbs.db
 
 # ZCode 会话内部文件（计划/缓存），不入库
 .zcode/
+
+# 自带工具压缩包（返工 R5，D-039）：约 91MB，暂不入库；
+# 分发方式（Git LFS / Release 附件 / 构建时下载）后续单独定。
+# 缺失时 build.rs 只警告跳过，功能退化为仅用系统已装工具。
+/tools/
+
+# ZCode 内部文件
+.zcodeignore

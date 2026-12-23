@@ -831,3 +831,132 @@
   mqtt_tls_hint 分支。若未来用户明确提出且有合法路径（如自有 Broker
   配合），可再评估「桌面 MQTT 客户端代理」形态（App 显式连桌面代理，
   代理再 TLS 连真 Broker），届时单独立项。
+
+## D-038 配置目录迁移：从用户目录改为程序运行目录（返工 R5）
+
+- **日期：** 2026-12-23（返工 R5，用户反馈第 7 点）
+- **问题：** 配置原在用户目录（`%APPDATA%\adb-desk\config\config.toml`，
+  directories crate ProjectDirs）。用户要求「配置文件放当前 app 运行根目录
+  下的 config 目录，后续自带 scrcpy/adb 也放当前目录」——便携化诉求：
+  整个应用目录（exe + config + tools）可整体拷贝/换机，不依赖用户目录状态。
+- **备选方案：** 1) 保持用户目录不变（否决：与用户明确诉求冲突）；
+  2) **改到 exe 所在目录/config/**，首次启动从旧位置一次性迁移；
+  3) 双写两处（否决：状态来源二义，同步复杂且易不一致）。
+- **决定：** 方案 2。`AppConfig::config_path()` 改为
+  `current_exe().parent()/config/config.toml`；current_exe 失败时回退旧
+  ProjectDirs 位置（理论不发生，兜底保证可运行）。
+  **一次性迁移**：`load()` 前执行 `migrate_from_legacy_dir()`——新位置无
+  config.toml 且旧位置有时，复制 4 个持久化文件（config.toml、
+  adb-desk-ca.crt/.key、api_debug.json）到新目录；**旧文件保留不删**
+  （用户可回退旧版本；确认无误后手动清理）。
+- **原因：** ① CA 证书与 config 同目录（`default_ca_dir()` 由 config_path
+  派生），必须一起搬——**CA 丢失 = 生成新 CA = 设备上已装证书全部失效**，
+  HTTPS 解密要逐台重装，是本决策最重要的风险点；② api_debug.json 同理
+  （历史/收藏/环境）；③ 三者都经 `config_path()` 派生，改一处即全部跟随，
+  无需逐个改路径逻辑。
+- **已知取舍（KI-030）：** exe 放在 `C:\Program Files` 等受保护位置时，
+  config/CA 写入会因权限失败。当前 `save()` 只记 error 日志不崩溃（既有
+  行为），实际影响是配置不落盘。便携目录（解压到 D:\ 等）无此问题——
+  这正是便携化方案的预期使用形态。
+- **影响：** config.rs 新增 `legacy_config_dir()/legacy_config_path()/
+  migrate_from_legacy_dir()`；cert_authority.rs 与 api_debug_service.rs
+  的派生路径零改动自动跟随。2 个单测（路径在程序目录 config 下、
+  迁移文件清单含 CA 与 api_debug.json）。
+
+## D-039 自带 adb/scrcpy：构建期解压 tools/ 压缩包，检测优先级排最后兜底
+
+- **日期：** 2026-12-23（返工 R5，用户反馈第 8 点）
+- **问题：** 用户在 tools/ 放入三平台 platform-tools zip 与 linux/mac
+  scrcpy tar.gz，要求「默认自带，但优先检测系统是否自带，有则用系统的」。
+  tools/ 是压缩包形态（非解压好的二进制），且缺 Windows scrcpy 包。
+- **备选方案：** 1) **build.rs 构建时解压到产物目录**（新增 zip/tar 构建
+  期依赖）；2) 手写 zip/tar 解析零依赖（各 ~100 行，风险高——归档格式
+  细节多，zip central directory/deflate、tar ustar 头部校验）；
+  3) 解压后的二进制直接入库（否决：Windows adb+scrcpy ~100MB 二进制
+  进 git 仓库，膨胀不可接受）。
+- **决定：** 方案 1（用户批准「新增构建依赖」）。
+  - **构建期依赖三个**（`[build-dependencies]`，**不进产品二进制**）：
+    `zip 9`（default-features=false + deflate）、`tar 0.4`、`flate2 1`
+    （flate2 运行时已在树 D-034，构建期显式声明）；
+  - build.rs 按宿主平台选包解压到 `<target>/<profile>/tools/`
+    （platform-tools/ 与 scrcpy/），exe 同级，随应用整体分发；
+    OUT_DIR 上溯四级定位（实测形态 `<profile>/build/<pkg>/<hash>/out`）；
+  - 幂等（目标 exe 已存在则跳过）+ `cargo:rerun-if-changed=../../tools`；
+    压缩包缺失时 `cargo:warning` 跳过，**不阻断构建**（优雅降级）；
+  - zip-slip 防护（`enclosed_name()` 拒绝越出目标根的条目）；Unix 下按
+    zip 条目 mode 补可执行位；
+  - scrcpy Windows 包从官方 GitHub Release 下载 v5.2 win64 zip 放入
+    tools/（Apache-2.0，随包保留 LICENSE.txt，不修改二进制——settings.rs
+    既有合规声明仍成立）；
+  - **检测优先级**（AGENTS 3.1-2「优先自动检测系统已装」）：用户配置 >
+    系统 PATH > ANDROID_HOME/SDK > 各平台常见位置 > **程序自带（最后兜底）**；
+    adb 与 scrcpy 两个 locator 同改，source 标注「程序自带」；
+  - root.rs 候选探测上限相应放宽（adb 5→6、scrcpy 3→4），保证排最后的
+    自带候选能被探测到（否则「系统全缺 + 自带存在」时反而选不中）。
+- **原因：** ① 构建期依赖不进产品二进制，与「轻量化」原则不冲突（运行
+  时零新增依赖）；② 自带是**兜底**而非首选——系统已装的版本优先，避免
+  KI-002（多 adb 版本冲突反复重启共享 Server）风险扩大；③ scrcpy 启动时
+  注入 `ADB=<项目选定 adb>`（D-029），自带 scrcpy 包内的 adb.exe 不会
+  被使用，冲突源已覆盖。
+- **已知取舍：** tools/ 约 79MB（加 scrcpy win 包 ~91MB）**暂不提交 git**
+  （仓库膨胀；分发方式 Git LFS / Release 附件 / 构建时下载，后续单独定）。
+  未放 tools/ 的机器构建时只会得到警告，功能退化为「仅用系统已装工具」，
+  与 R5 之前行为一致。
+- **影响：** build.rs 从 6 行扩到 ~200 行；Cargo.toml 新增
+  `[build-dependencies]`；services/adb/locator.rs 与 scrcpy_locator.rs
+  各加自带候选；2 个单测（用户配置排首位、自带候选在全部系统候选之后）。
+
+## D-040 快捷操作独立成模块（第 11 导航项）+ 设备信息页亮度/音量卡片
+
+- **日期：** 2026-12-23（返工 R5，用户反馈第 3、4 点）
+- **问题：** 用户提出快捷操作需求（重启/关机/启动关闭 app/返回桌面/返回
+  上一级/关闭前台 app/音量/亮度），并自陈「第 4 点（设备信息里显示+修改
+  亮度音量）与第 3 点冲突了」——需要定一个布局归属。
+- **备选方案：** 1) 全部并入设备信息页（否决：该页已有静态卡片+进程列表+
+  四栏监控条，再加 8 类操作按钮过满；且重启/关机等低频危险操作与高频
+  查看混在一起）；2) **独立「快捷操作」模块 + 设备信息页保留亮度/音量
+  可调卡片**（用户选定）；3) 独立模块 + 设备信息页只读展示（用户否决：
+  「设备信息里应该可以直接修改」）。
+- **决定：** 方案 2。两处 UI **共用同一服务层**（DeviceControlService），
+  不重复实现命令逻辑：
+  - 新增 `services/device_control.rs`（无状态 Clone，同 DeviceInfoService/
+    ApkManagerService 形态）：keyevent、亮度读写、五路音量读写与步进、
+    reboot/shutdown、关闭前台应用；
+  - 新增 `domain/device_control.rs`：AudioStream 枚举（5 路 + dumpsys 名 +
+    中文标签）、`parse_dumpsys_audio_volumes`、`parse_brightness`、
+    `parse_brightness_auto`、keyevent 常量；
+  - 新增 `ui/pages/quick_actions.rs`（ModulePage::QuickActions，导航项
+    10→11，Zap 图标）：导航与前台 / 媒体音量与亮度 / 启动·关闭应用 /
+    电源四个分区；
+  - 设备信息页第四行原空占位卡替换为「亮度 / 音量」可调卡片（亮度 +
+    五路音量各一行 [−] [+] 步进）。
+- **原因：** ① 用户明确要两处都能调，共用服务层即零逻辑重复；
+  ② 危险操作（重启/关机）集中在独立页便于风险隔离，AlertDialog Danger
+  二次确认（约束 3.5-2）；③ 关闭前台应用需先查前台包名，复用 C1 新增的
+  `parse_foreground_activity`（domain/apk.rs），不重复实现解析。
+- **实测校准（真机 .9/.18 采样，非推测）：**
+  - **`media volume --get` 在 rk3568 上不可用**（报 `/system/bin/sh: media:
+    inaccessible or not found`）→ 音量读取改走 `dumpsys audio` 解析
+    `streamVolume:` 字段；
+  - **写入用 `cmd media_session volume --stream N --set V`**（两台真机
+    实测生效：.9 媒体音量 12→10→已还原 12）；
+  - `dumpsys audio` 全量 28KB，**设备端 grep 精简到 ~6KB**
+    （`grep -E 'STREAM_|Min:|Max:|streamVolume:'`，SurfaceFlinger 同先例）；
+  - 亮度 `settings get/put system screen_brightness`（0~255）+
+    `screen_brightness_mode`（0 手动 / 1 自动）；**自动亮度开启时先切手动**
+    再写值，否则系统立即覆盖（用户会看到「调了没反应」）；
+  - 音量/亮度**不用 keyevent**（keyevent 音量作用于当前焦点流不精确、
+    亮度键多数设备无映射），只保留 HOME/BACK 两个 keyevent。
+- **刷新纪律（约束 3.4-6）：** 亮度/音量**不并入设备信息页 1 秒自动刷新**
+  （亮度音量不会自变，且 dumpsys audio 偏重），只在进页/切设备/手动刷新/
+  调节后回读；快捷操作页同理（按需查询 + 「刷新状态」按钮）。
+- **安全边界：** 关闭前台应用时若前台是桌面（Launcher）则**拒绝执行**
+  （停 Launcher 体验破坏大；包名判定保守——含 launcher 或以 .home/.tui
+  结尾，宁可漏判不误判，漏判代价只是系统自动重启桌面）。1 个单测锁定。
+- **影响：** 新增 3 个文件（domain/services/ui 各一）；ui/pages/mod.rs
+  枚举+nav_items 扩 11；root.rs 加服务字段与懒创建分支、observe/
+  select_device 同步、device_info 构造传参；device_info.rs 加 AV 卡片
+  （字段/load_av/adjust_av_*/av_step_row）；app_service.rs 加
+  `foreground_activity`；domain/apk.rs 加 ForegroundApp +
+  parse_foreground_activity。7 个单测（音量解析/缺字段跳过/枚举一致性/
+  亮度解析/launcher 判定/前台 activity 真机形态与回退）。

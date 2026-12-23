@@ -51,6 +51,8 @@ const ROW_HEIGHT: f32 = 28.0;
 /// 页面实体：设备信息与监控。
 pub struct DeviceInfoView {
     service: DeviceInfoService,
+    /// 设备快捷控制服务（返工 R5：亮度/音量卡片读取与调节共用）
+    control: crate::services::device_control::DeviceControlService,
     /// Root 弱引用（自动刷新设置持久化；仅事件回调/异步任务中 update，KI-011）
     root: WeakEntity<Root>,
 
@@ -73,6 +75,14 @@ pub struct DeviceInfoView {
     error: Option<SharedString>,
     /// 上次刷新时间（本地时间戳展示）
     last_refresh: Option<String>,
+
+    // ---- 亮度/音量卡片（返工 R5）----
+    /// 当前亮度（含自动亮度标志；None = 未读取/读取失败）
+    av_brightness: Option<crate::services::device_control::BrightnessState>,
+    /// 五路音量（dumpsys audio 解析）
+    av_volumes: Vec<crate::domain::device_control::StreamVolume>,
+    /// 亮度/音量读取进行中（调节后立即回读时防重入）
+    av_loading: bool,
 
     /// 自动刷新开关与间隔（秒；来自配置，改动即持久化）
     auto_refresh: bool,
@@ -156,6 +166,7 @@ impl DeviceInfoView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         service: DeviceInfoService,
+        control: crate::services::device_control::DeviceControlService,
         root: WeakEntity<Root>,
         serial: Option<String>,
         auto_refresh: bool,
@@ -169,6 +180,7 @@ impl DeviceInfoView {
 
         let mut view = Self {
             service,
+            control,
             root,
             serial,
             static_info: None,
@@ -178,6 +190,9 @@ impl DeviceInfoView {
             auto_inflight: false,
             error: None,
             last_refresh: None,
+            av_brightness: None,
+            av_volumes: Vec::new(),
+            av_loading: false,
             auto_refresh,
             refresh_secs: refresh_secs.max(MIN_AUTO_REFRESH_SECS),
             refresh_generation: 0,
@@ -222,6 +237,9 @@ impl DeviceInfoView {
             self.static_info = None;
             self.dynamic = None;
             self.error = None;
+            // 亮度/音量属于旧设备，清空避免跨设备残值闪现（返工 R5）
+            self.av_brightness = None;
+            self.av_volumes.clear();
             // 监控历史与差分基线属于旧设备，清空避免跨设备混样（返工 G6/P4）
             self.reset_monitor();
             self.refresh_generation += 1;
@@ -268,9 +286,102 @@ impl DeviceInfoView {
     fn reload_all(&mut self, cx: &mut Context<Self>) {
         self.load_static(cx);
         self.load_dynamic(false, cx);
+        // 亮度/音量卡片（返工 R5）：进页/切设备/手动刷新时读取。
+        // 不并入 1 秒自动刷新——亮度音量不会自变，且 dumpsys audio 偏重，
+        // 只在手动刷新与调节后回读（按需，约束 3.4-6）
+        self.load_av(cx);
         if self.auto_refresh {
             self.spawn_auto_refresh(cx);
         }
+    }
+
+    // ---- 亮度/音量卡片（返工 R5，D-040） ----
+
+    /// 读取当前亮度与五路音量（并发；单项失败降级，不弹错误——辅助信息）。
+    fn load_av(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            self.av_brightness = None;
+            self.av_volumes.clear();
+            return;
+        };
+        if self.av_loading {
+            return;
+        }
+        self.av_loading = true;
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let (brightness, volumes) =
+                futures::join!(control.get_brightness(&serial), control.get_volumes(&serial));
+            let _ = this.update(cx, |view, cx| {
+                view.av_loading = false;
+                view.av_brightness = Some(brightness);
+                view.av_volumes = volumes.unwrap_or_else(|err| {
+                    tracing::warn!("读取设备音量失败（卡片显示 —）：{err}");
+                    Vec::new()
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 亮度步进（+/-；当前值未知时不盲调）。调节后回读刷新。
+    fn adjust_av_brightness(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            crate::services::operation_log::notify_warn(window, cx, "没有可用的在线设备");
+            return;
+        };
+        let Some(current) = self.av_brightness.and_then(|b| b.value) else {
+            return;
+        };
+        let target = ((current as i16 + delta).clamp(0, 255)) as u8;
+        if target == current {
+            return;
+        }
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.set_brightness(&serial, target).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = result {
+                    crate::services::operation_log::notify_error(
+                        window,
+                        cx,
+                        format!("调节亮度失败：{err}"),
+                    );
+                }
+                view.load_av(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 指定流音量步进（+/-；服务按流 [min,max] 钳制）。调节后回读刷新。
+    fn adjust_av_volume(
+        &mut self,
+        stream: crate::domain::device_control::AudioStream,
+        delta: i16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(serial) = self.serial.clone() else {
+            crate::services::operation_log::notify_warn(window, cx, "没有可用的在线设备");
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.adjust_volume(&serial, stream, delta).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = result {
+                    crate::services::operation_log::notify_error(
+                        window,
+                        cx,
+                        format!("调节{}音量失败：{err}", stream.label()),
+                    );
+                }
+                view.load_av(cx);
+            });
+        })
+        .detach();
     }
 
     /// 采集静态信息（缓存语义：已有结果时跳过——getprop/dumpsys 属重量命令）。
@@ -618,11 +729,13 @@ impl Render for DeviceInfoView {
                     .small()
                     .icon(IconName::RefreshCw)
                     .label("刷新")
-                    .tooltip("重新采集动态信息（内存/存储/电池/网络/进程）")
+                    .tooltip("重新采集动态信息（内存/存储/电池/网络/进程 + 亮度/音量）")
                     .disabled(dynamic_loading || no_device)
                     .on_click(move |_, _, cx| {
-                        let _ =
-                            weak_refresh.update(cx, |view, cx| view.load_dynamic(false, cx));
+                        let _ = weak_refresh.update(cx, |view, cx| {
+                            view.load_dynamic(false, cx);
+                            view.load_av(cx);
+                        });
                     }),
             )
             .child(
@@ -695,7 +808,7 @@ impl Render for DeviceInfoView {
             );
 
         // ---------- 信息卡片区 ----------
-        let cards = self.render_cards(cx);
+        let cards = self.render_cards(&weak, cx);
 
         // ---------- 进程列表（右侧虚拟列表） ----------
         let processes = self.filtered_processes(cx);
@@ -908,7 +1021,7 @@ impl Render for DeviceInfoView {
 
 impl DeviceInfoView {
     /// 信息卡片区：设备/系统/CPU/屏幕/内存/存储/电池。
-    fn render_cards(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_cards(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
@@ -1210,6 +1323,121 @@ impl DeviceInfoView {
                 )
         };
 
+        // ---- 亮度/音量卡片（返工 R5，D-040）：当前值 + 步进调节按钮 ----
+        // 与其它卡片同构外框；行内容是可交互控件，card 闭包只渲染静态
+        // (label, value) 行，故单独构造
+        let no_device = self.serial.is_none();
+        let av_loading = self.av_loading;
+        let brightness = self.av_brightness;
+        let volumes = self.av_volumes.clone();
+
+        // 步进按钮行：标签 + 当前值 + [−] [+]（回调经 weak，事件闭包 KI-011）
+        let mut av_rows: Vec<gpui::AnyElement> = Vec::new();
+        {
+            // 亮度行（0~255；自动亮度时值仍显示，调节会先切手动——服务层语义）
+            let bri_text = match brightness {
+                Some(b) => match b.value {
+                    Some(v) if b.auto => format!("{v} / 255（自动）"),
+                    Some(v) => format!("{v} / 255"),
+                    None => "—".to_string(),
+                },
+                None => "—".to_string(),
+            };
+            let w_minus = weak.clone();
+            let w_plus = weak.clone();
+            let bri_disabled = no_device || brightness.and_then(|b| b.value).is_none();
+            av_rows.push(
+                av_step_row(
+                    IconName::Sun,
+                    "屏幕亮度",
+                    bri_text,
+                    bri_disabled,
+                    muted_fg,
+                    move |_, window, cx| {
+                        let _ = w_minus.update(cx, |view, cx| {
+                            view.adjust_av_brightness(-25, window, cx)
+                        });
+                    },
+                    move |_, window, cx| {
+                        let _ = w_plus.update(cx, |view, cx| {
+                            view.adjust_av_brightness(25, window, cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        // 五路音量行（通话/系统/铃声/媒体/闹钟）
+        for stream in crate::domain::device_control::AudioStream::ALL {
+            let vol = volumes.iter().find(|v| v.stream == stream).copied();
+            let vol_text = match vol {
+                Some(v) => format!("{} / {}", v.current, v.max),
+                None => "—".to_string(),
+            };
+            let w_minus = weak.clone();
+            let w_plus = weak.clone();
+            let disabled = no_device || vol.is_none();
+            let icon = match stream {
+                crate::domain::device_control::AudioStream::Music => IconName::Music,
+                crate::domain::device_control::AudioStream::Ring => IconName::Phone,
+                crate::domain::device_control::AudioStream::Alarm => IconName::AlarmClock,
+                _ => IconName::Volume2,
+            };
+            let label = match stream {
+                crate::domain::device_control::AudioStream::VoiceCall => "通话音量",
+                crate::domain::device_control::AudioStream::System => "系统音量",
+                crate::domain::device_control::AudioStream::Ring => "铃声音量",
+                crate::domain::device_control::AudioStream::Music => "媒体音量",
+                crate::domain::device_control::AudioStream::Alarm => "闹钟音量",
+            };
+            av_rows.push(
+                av_step_row(
+                    icon,
+                    label,
+                    vol_text,
+                    disabled,
+                    muted_fg,
+                    move |_, window, cx| {
+                        let _ = w_minus.update(cx, |view, cx| {
+                            view.adjust_av_volume(stream, -1, window, cx)
+                        });
+                    },
+                    move |_, window, cx| {
+                        let _ = w_plus.update(cx, |view, cx| {
+                            view.adjust_av_volume(stream, 1, window, cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+
+        let av_card = v_flex()
+            .flex_1()
+            .min_w(px(300.))
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .bg(theme_bg)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(Icon::new(IconName::SlidersHorizontal).small().text_color(muted_fg))
+                    .child(Label::new("亮度 / 音量").text_xs().font_semibold())
+                    .child(div().flex_1())
+                    .when(av_loading, |this| {
+                        this.child(Label::new("读取中…").text_xs().text_color(muted_fg))
+                    }),
+            )
+            .child(v_flex().w_full().p_2().gap_1().children(av_rows));
+
         v_flex()
             .w_full()
             .gap_2()
@@ -1268,14 +1496,14 @@ impl DeviceInfoView {
                         dynamic_loading,
                     )),
             )
-            // 第四行：电池
+            // 第四行：电池 + 亮度/音量（返工 R5：原占位卡替换为可调卡片）
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .items_stretch()
                     .child(card("电池", IconName::BatteryMedium, battery_rows, dynamic_loading))
-                    .child(div().flex_1().min_w(px(300.))),
+                    .child(av_card),
             )
             .when(self.serial.is_none(), |this| {
                 this.child(
@@ -1483,6 +1711,60 @@ fn column_divider(border: Hsla) -> gpui::AnyElement {
         .h_full()
         .bg(border)
         .flex_none()
+        .into_any_element()
+}
+
+/// 亮度/音量卡片的步进调节行（返工 R5，D-040）：
+/// 图标 + 标签 + 当前值 + [−] [+] 按钮。
+/// 点击回调由调用方构造（捕获 WeakEntity，事件闭包内 update，KI-011/029）；
+/// muted 色由调用方传入（本函数无 theme 上下文）。
+fn av_step_row(
+    icon: IconName,
+    label: &'static str,
+    value: String,
+    disabled: bool,
+    muted_fg: Hsla,
+    on_minus: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_plus: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(Icon::new(icon).small().text_color(muted_fg).flex_none())
+        .child(
+            Label::new(label)
+                .text_xs()
+                .w(px(72.))
+                .flex_none()
+                .truncate(),
+        )
+        .child(
+            Label::new(value)
+                .text_xs()
+                .text_color(muted_fg)
+                .w(px(88.))
+                .flex_none(),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new(SharedString::from(format!("av-{label}-minus")))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Minus)
+                .disabled(disabled)
+                .tooltip("减小")
+                .on_click(on_minus),
+        )
+        .child(
+            Button::new(SharedString::from(format!("av-{label}-plus")))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Plus)
+                .disabled(disabled)
+                .tooltip("增大")
+                .on_click(on_plus),
+        )
         .into_any_element()
 }
 

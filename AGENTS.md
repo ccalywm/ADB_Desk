@@ -24,8 +24,11 @@ ADB Desk 是一款独立、轻量级的跨平台（当前目标：Windows / macO
 | 日志 | tracing | 应用自身日志 |
 | 错误处理 | thiserror（库层）/ anyhow（顶层） | |
 | 异步 | gpui 内置执行器（smol 系）+ async-process | 不引入 tokio，除非有明确必要（见 DECISIONS.md D-003） |
+| 构建期依赖 | zip / tar / flate2 | 仅 build.rs 解压自带工具（返工 R5，D-039），不进产品二进制 |
 
 **依赖纪律：不得为了使用某个第三方库而引入不必要的依赖。新增依赖必须记录到 `docs/DECISIONS.md`。**
+构建期依赖（[build-dependencies]）同样适用此纪律，但评估口径是「不进产品二进制、
+不增加运行时体积」（D-039 先例：zip/tar/flate2 仅 build.rs 使用）。
 
 参考仓库与文档（禁止凭空编造 API，编码前必须核对当前依赖版本的实际 API）：
 
@@ -41,7 +44,11 @@ ADB Desk 是一款独立、轻量级的跨平台（当前目标：Windows / macO
    必须调用官方 Android SDK Platform Tools 的 `adb` 可执行文件。
 2. 优先自动检测系统已安装的 ADB（PATH、常见 SDK 路径），允许用户手动指定路径。
    本机已知路径示例：`C:\app\asSdk\platform-tools\adb.exe`。
-3. 若系统无 ADB，可提供 Platform Tools 下载管理功能，但必须由用户明确确认后执行。
+   程序自带 platform-tools/scrcpy（返工 R5，D-039）只作**最后兜底**：
+   检测优先级 = 用户配置 > 系统 PATH > SDK 环境变量 > 常见位置 > 自带。
+3. 若系统无 ADB，程序自带的 platform-tools 兜底可用（构建时从 tools/
+   解压，官方原始二进制未修改）；不再提供下载管理功能（自带包已覆盖
+   该场景，无网络下载行为）。
 4. 所有 ADB 操作统一通过 `AdbService` 封装；UI 层不得直接执行 ADB 命令。
 5. 使用进程参数数组传参，**禁止字符串拼接本地 Shell 命令**。
 6. 本地 Shell 与 Android 远程 Shell 的参数转义必须明确区分。

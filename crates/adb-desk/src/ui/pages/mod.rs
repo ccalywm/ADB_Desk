@@ -19,6 +19,7 @@ pub mod file_manager;
 pub mod logcat;
 pub mod network_monitor;
 pub mod placeholder;
+pub mod quick_actions;
 pub mod scrcpy;
 pub mod settings;
 pub mod terminal;
@@ -75,6 +76,8 @@ pub enum ModulePage {
     ApiDebug,
     /// 模块 K：网络监控（第十一阶段实现）
     NetworkMonitor,
+    /// 模块 L：快捷操作（返工 R5，D-040：设备控制大按钮面板）
+    QuickActions,
     /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
 }
@@ -93,6 +96,7 @@ impl ModulePage {
             Self::Scrcpy => "scrcpy 投屏",
             Self::ApiDebug => "API 调试",
             Self::NetworkMonitor => "网络监控",
+            Self::QuickActions => "快捷操作",
             Self::Settings => "设置",
         }
     }
@@ -110,6 +114,7 @@ impl ModulePage {
             Self::Scrcpy => IconName::Cast,
             Self::ApiDebug => IconName::Braces,
             Self::NetworkMonitor => IconName::Network,
+            Self::QuickActions => IconName::Zap,
             Self::Settings => IconName::Settings,
         }
     }
@@ -139,13 +144,15 @@ impl ModulePage {
             Self::ApiDebug => hsla(0.45, 0.65, 0.45, 1.0),
             // 天蓝：网络监控（流量/雷达语义）
             Self::NetworkMonitor => hsla(0.55, 0.7, 0.52, 1.0),
+            // 金黄：快捷操作（闪电/快捷语义）
+            Self::QuickActions => hsla(0.13, 0.85, 0.55, 1.0),
             // 灰：设置
             Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
         }
     }
 
     /// 左侧导航展示的模块（不含设置页）。
-    pub fn nav_items() -> [ModulePage; 10] {
+    pub fn nav_items() -> [ModulePage; 11] {
         [
             Self::Devices,
             Self::FileManager,
@@ -157,6 +164,7 @@ impl ModulePage {
             Self::Scrcpy,
             Self::ApiDebug,
             Self::NetworkMonitor,
+            Self::QuickActions,
         ]
     }
 }
@@ -221,6 +229,12 @@ pub fn render(
             "网络监控",
             "第十一阶段",
             &["网络监控页加载中……"],
+        ),
+        // QuickActions 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::QuickActions => placeholder::placeholder(
+            "快捷操作",
+            "返工 R5",
+            &["快捷操作页加载中……"],
         ),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }

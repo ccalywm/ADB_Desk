@@ -434,6 +434,43 @@ impl DeviceService {
         })
     }
 
+    /// 断开无线设备（adb disconnect <serial>，返工 R5）。
+    /// track-devices 会随后自动推送该设备移除，列表无需手动删。
+    /// 非破坏性操作（只断开连接，设备端无副作用），不要求二次确认。
+    pub fn disconnect_wireless(
+        &mut self,
+        serial: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Option<String>> {
+        let adb = self.adb.clone();
+        cx.spawn(async move |this, cx| {
+            let result = adb.disconnect(Some(&serial)).await;
+            this.update(cx, |service, cx| {
+                let message: SharedString = match result {
+                    Ok(output) => {
+                        let text = output.stdout.trim().to_string();
+                        let text = if text.is_empty() {
+                            format!("已断开 {serial}")
+                        } else {
+                            text
+                        };
+                        service.last_error = None;
+                        text
+                    }
+                    Err(err) => {
+                        service.last_error = Some(err.to_string().into());
+                        format!("断开 {serial} 失败：{err}")
+                    }
+                }
+                .into();
+                service.last_message = Some(message.clone());
+                cx.notify();
+                message.to_string()
+            })
+            .ok()
+        })
+    }
+
     /// Android 11+ 无线调试配对（adb pair）。返回 Task，完成后给出结果文本。
     /// 配对码为一次性敏感信息：不写日志、不持久化。
     /// 注意：部分 adb 版本配对成功也返回非零码，需按输出内容判断成功与否。
