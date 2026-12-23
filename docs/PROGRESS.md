@@ -2010,6 +2010,85 @@ Drop 同步清理）。**同源修复**：第三阶段文件管理器的 root �
 6. file_service 同源修复真机验证：.18 上 `su 0 sh -c 'id'` 返回 uid=0、
    `ls /data/data` 正常（旧形态 `su -c id` 同机报 invalid uid/gid）。
 
+## 第十一阶段 M5（2026-12-23，导出打磨 + pcap 回放 + 列宽持久化 + MQTT over TLS 评估）
+
+用户确认先做 M5 收尾第十一阶段（而非直接进第十二阶段）。计划经用户批准，
+零新增依赖，7 个源文件改动 + 3 份文档。
+
+**① 导出选中记录/导出范围（ui/pages/network_monitor.rs）：** 工具栏「导出诊断」
+按钮改为下拉菜单三项（沿用 prompt_for_new_path 弹框 + 脱敏导出链路，只换
+记录集合——domain 导出函数本就接受任意 `&[&CaptureRecord]` 切片）：
+导出当前可见（N 条）/ 导出选中记录（1 条，未选中时禁用）/ 导出全部缓存（N 条）。
+用户已确认单选 + 导出菜单形态（不加复选框多选列）。
+
+**② 时间范围过滤（domain/net_capture.rs + UI）：** CaptureRecord 新增
+`timestamp_unix()` 访问器；CaptureFilter 新增 `time_start`/`time_end`
+（UNIX 秒闭区间，matches 首部判断）；过滤行新增「时间范围」下拉
+（全部/最近 1·5·15·30 分钟/1 小时）。「最近 X」在 rebuild_visible 时以
+当时系统时间换算 time_start——数据到达/过滤变更驱动重算，无定时器轮询
+（约束 3.2/3.4）；静止时窗口不滑动，导出范围以列表可见为准。
+
+**③ pcap 文件回放（服务层 + domain）：** RootCapturePipeline 增
+`with_mode(mqtt_ports, mode)` 构造；CaptureMode 新增 **FileReplay**
+（label「文件回放」，serde `file_replay`）——回放记录在列表/详情/导出中
+诚实标注来源。服务层 `replay_pcap(path)`：魔数预检（经典 pcap 四种变体；
+pcapng 明确拒绝并提示 Wireshark 另存）→ 后台执行器 256KB 分块读 →
+`pipeline.feed/finish_all`（与实时抓包完全同构的纯 domain 入口）→ 主线程
+批量入库（复用 push_record 有界/统计逻辑）→ ReplayDone 事件（UI 弹通知）。
+回放与监控可并存；replaying 标志防并发重复回放（按钮禁用+「回放中…」）。
+UI 工具栏「清空」旁新增「回放 pcap」按钮（prompt_for_paths 单选，apps.rs 先例）。
+
+**④ 列宽跨重启持久化（config/root/main/view）：** config.toml 新增
+`[network_monitor]` 段（method/duration/size_width）；NetworkMonitorView::new
+增 col_widths 入参（Root 懒创建时从配置读入并 clamped）+ `col_widths()` 读回
+访问器；保存沿用 bottom_panel_height 高频拖拽先例——**拖拽只改内存，
+窗口关闭 save_on_close 统一落盘**（Root::save_on_close 签名扩 cx 参数，
+main.rs 单点同步；read 在事件回调非 render，KI-011 合规）。
+
+**⑤ MQTT over TLS 解密评估（D-037，评估结论：不实施）：** Standard 代理
+路径——Android 全局代理只影响 HTTP 栈，MQTT over TLS 是裸 TCP Socket 不经
+代理，MITM 无流量入口；Root 路径——被动抓包无会话密钥不可解密，透明代理
+重定向被 D-033 红线排除。维持「只记元数据不伪装明文」。红线内小增强：
+root_capture 记录 TLS 元数据时，目标端口 8883 或 ALPN 含 "mqtt" → note 追加
+「疑似 MQTT over TLS（加密，未解密）」（2 个单测锁定）。
+
+**验证过程发现并修复（KI-029）：** PopupMenuItem handler 里 `weak.update_in`
+对**非窗口根实体**静默失败（gpui `with_window` 只对 window root 注册）——
+导出菜单项点击零反应零日志。修复：菜单项 handler 直接用外层 `window` 捕获
+（`on_click(move |_, window, cx| weak.update(...))`，CA 按钮同款先例）。
+
+**M5 真机实测（2026-12-23，Windows debug 构建，独立 target/m5check +
+PID 锁定 + 副屏 TOPMOST + PostMessage 直发 + OCR 断言，KI-027 纪律；
+用户 release 实例 PID 17040 全程未受影响；回放素材 = .9 真机 tcpdump
+实抓 75 秒 10KB pcap）：**
+1. **回放**：「回放 pcap」→ 系统文件框选 replay_sample2.pcap → 通知
+   「pcap 回放完成：解析出 48 条记录（来源标注「文件回放」）」；列表
+   24×PINGREQ + 24×PINGRESP 实时进列；详情面板「采集：文件回放」
+   Broker 172.16.13.28:1883；记录时间戳 = 文件内抓包时刻（1797998483）。
+2. **导出三范围**：选中 1 条 → 「导出选中记录」JSON 恰 1 条
+   `"mode": "file_replay"`（HAR entries 空正确——MQTT 不进 HAR）；
+   「导出全部缓存」48 条全部 file_replay；「导出当前可见」48 条。
+3. **时间过滤**：「最近 1 分钟」→ 缓存显示 0（样本是 ~25 分钟前抓的，
+   全部落窗外，符合预期）；恢复「全部时间」→ 48 条回列。
+4. **列宽持久化**：合成拖拽方法列分隔条 → URL 表头 382→586；WM_CLOSE →
+   config `method_width = 300.0`；重启 → 表头仍 586（跨重启保持）；
+   手改 config 9999/-50 极端值 → 加载钳制 300/56，save_on_close 回写
+   钳制值（1280 布局下 URL 表头 x=586 未飞屏）。
+5. **1280×800 布局回归**（KI-025）：工具栏（模式/开始监控/CA/导出/清空/
+   回放 pcap/探测 Root）+ 过滤行（关键词/协议/状态/时间范围/统计）
+   无塌缩无溢出。
+6. **零残留**：.9/.18 代理均 `:0`；设备端 tcpdump 0、pidfile 0
+   （实测清掉了我早间手工取证遗留的 2 个孤儿 tcpdump——正是 D-035
+   「杀本地 adb 不杀设备端」结论的再次实证）；本地无测试实例残留，
+   我 kill 测试实例遗留的 3 个孤儿 track-devices adb 已按「父进程已死」
+   判据清理（用户实例的 adb 与 8:54 的既有 adb shell 未动）。
+7. 223/223 测试（M5 新增 7 个：时间过滤边界/FileReplay 标签与 serde/
+   8883 标注双分支/回放合法·魔数·缺失·空文件 4 分支/管线 FileReplay 模式）；
+   debug/release 双构建零警告；改动文件 clippy 清零（顺手修了触及文件的
+   3 条存量警告：ScrcpyConfig Default 可派生、or_insert_with→or_default、
+   未用 import）；测试产物清理（shots/、target/m5check 删除，config 窗口
+   坐标与列宽还原默认值）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2020,18 +2099,23 @@ KI-019（异步 update_in 中 open_alert_dialog 不重绘）为第五阶段返�
 KI-028（设备端 su 语法不统一：Magisk `su -c` 在 AOSP 简单 su 上静默失效）
 为返工 R4 用户反馈实测发现，规则：设备端 root 命令一律经
 `infra::process::su_root_cmd()`（`su 0 sh -c`），禁止手写 su 形态（D-036）。
+KI-029（PopupMenuItem handler 里 `weak.update_in` 对非窗口根实体静默失败）
+为 M5 真机实测发现，规则：菜单项/按钮 handler 需要 window 时直接用外层
+捕获的 `&mut Window`，禁止对子页面实体调 update_in。
 
 ## 下一步（唯一）
 
-**第十一阶段 M1+M2+M4+M3 与返工 R1/R2/R3/R4 全部完成真机实测，等待用户验收**。
+**第十一阶段全部完成（M1+M2+M4+M3+M5 与返工 R1~R4），等待用户验收 M5
+后进入第十二阶段（功能整合与稳定性优化）**。
 
-- 用户反馈「MQTT 无法监听（明文）」→ M4 Root tcpdump 被动抓包 +
-  M3 MQTT 14 类报文解析已实装并真机验证：用户设备上探视/医护 App 的
-  明文 MQTT（CONNECT/PUBLISH/SUBSCRIBE/心跳全解析）与绕过代理的直连
-  HTTP（请求+响应完整捕获）全部可见；零残留三重保险（pidfile 精确
-  清理/Drop 同步兜底/崩溃后 stale 回收）真机三场景验证。
-- 验收通过后剩余 **M5**：导出选中记录/时间范围过滤、pcap 文件回放、
-  与第十二阶段整合（API 调试与网络监控共享基础设施检查）。
+- M5 已按用户确认的计划完成四项：导出选中记录/时间范围过滤（导出下拉
+  三范围 + 时间范围六档过滤）、pcap 文件回放（CaptureMode::FileReplay
+  诚实标注 + 魔数预检 + 后台分块解析）、列宽跨重启持久化
+  （[network_monitor] 段 + save_on_close 落盘 + 加载钳制）、
+  MQTT over TLS 解密评估（D-037 结论不实施 + 8883/ALPN 疑似标注增强）。
+- 第十二阶段任务：API 调试与网络监控共享基础设施检查、异常退出清理、
+  多设备同时监控、长时间运行内存、高频 UI 响应、Windows/macOS 兼容性、
+  更新全部文档。
 
 红线全程有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密
 数据不伪装明文；停止恢复设备原代理；被动抓包零防火墙改动（D-033）、

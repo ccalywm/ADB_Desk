@@ -51,15 +51,16 @@ enum DetailTab {
 }
 
 /// 列表列宽（返工 R4：表头分隔条可拖拽调整；URL/Topic 列 flex_1 占余量
-/// 不可调。会话内生效，跨重启持久化列入 M5）。
+/// 不可调。M5：跨重启持久化——拖拽中只更新内存，Root::save_on_close
+/// 统一落盘 [network_monitor]，与 bottom_panel_height 同先例）。
 #[derive(Debug, Clone, Copy)]
-struct ColWidths {
+pub struct ColWidths {
     /// 方法+状态列
-    method: f32,
+    pub method: f32,
     /// 耗时列
-    duration: f32,
+    pub duration: f32,
     /// 大小/解密状态列
-    size: f32,
+    pub size: f32,
 }
 
 impl Default for ColWidths {
@@ -73,8 +74,9 @@ impl Default for ColWidths {
 }
 
 impl ColWidths {
-    /// 钳制到合理范围（防拖没或拖爆）。
-    fn clamped(self) -> Self {
+    /// 钳制到合理范围（防拖没或拖爆；配置读取侧同样过钳制，
+    /// 手改 config.toml 的异常值不会破坏布局）。
+    pub fn clamped(self) -> Self {
         Self {
             method: self.method.clamp(60.0, 300.0),
             duration: self.duration.clamp(48.0, 160.0),
@@ -103,6 +105,59 @@ enum ColResizeKind {
     Size,
 }
 
+/// 时间范围过滤档位（M5；None = 全部）。记录时间戳为秒级，
+/// 「最近 X」在每次重建可见列表时按当时系统时间换算 time_start
+/// （数据到达/过滤变更驱动重算，无定时器轮询——约束 3.2/3.4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TimeRange {
+    #[default]
+    All,
+    /// 最近 N 秒
+    Last(u64),
+}
+
+impl TimeRange {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::All => "全部时间",
+            Self::Last(60) => "最近 1 分钟",
+            Self::Last(300) => "最近 5 分钟",
+            Self::Last(900) => "最近 15 分钟",
+            Self::Last(1800) => "最近 30 分钟",
+            Self::Last(3600) => "最近 1 小时",
+            Self::Last(_) => "自定义",
+        }
+    }
+
+    /// 全部档位（下拉菜单选项）。
+    const OPTIONS: [TimeRange; 6] = [
+        TimeRange::All,
+        TimeRange::Last(60),
+        TimeRange::Last(300),
+        TimeRange::Last(900),
+        TimeRange::Last(1800),
+        TimeRange::Last(3600),
+    ];
+}
+
+/// 导出范围（M5：可见 = 当前过滤结果 / 选中 = 单条 / 全部 = 缓存全量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportScope {
+    Visible,
+    Selected,
+    All,
+}
+
+impl ExportScope {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Visible => "当前可见",
+            Self::Selected => "选中记录",
+            Self::All => "全部缓存",
+        }
+    }
+}
+
 /// 页面实体：网络监控。
 pub struct NetworkMonitorView {
     /// 监控服务（Root 长驻）
@@ -123,6 +178,8 @@ pub struct NetworkMonitorView {
     kind_filter: Option<CaptureKind>,
     /// 解密状态过滤（None = 全部）
     decrypt_filter: Option<DecryptStatus>,
+    /// 时间范围过滤（M5：全部 / 最近 X 分钟）
+    time_range: TimeRange,
 
     /// 列表虚拟滚动状态
     list_state: ListState,
@@ -145,11 +202,13 @@ pub struct NetworkMonitorView {
 
 impl NetworkMonitorView {
     /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
-    /// 不需要 Root 反向引用：设备与导出目录由 Root 经 sync 推入（快照语义）。
+    /// 不需要 Root 反向引用：设备与导出目录由 Root 经 sync 推入（快照语义）；
+    /// 列宽初值同样由 Root 从配置读出后传入（M5 持久化）。
     pub fn new(
         service: Entity<NetworkMonitorService>,
         serial: Option<String>,
         export_dir: Option<String>,
+        col_widths: ColWidths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -169,12 +228,13 @@ impl NetworkMonitorView {
             filter_input: filter_input.clone(),
             kind_filter: None,
             decrypt_filter: None,
+            time_range: TimeRange::default(),
             list_state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
             visible: Vec::new(),
             selected_seq: None,
             detail_tab: DetailTab::default(),
             headers_expanded: false,
-            col_widths: ColWidths::default(),
+            col_widths: col_widths.clamped(),
             col_resize: None,
             _subs: Vec::new(),
         };
@@ -188,10 +248,26 @@ impl NetworkMonitorView {
                 }
             },
         ));
-        // 服务事件 → 刷新（记录到达与状态变化统一 Changed）
-        view._subs.push(cx.subscribe(
+        // 服务事件 → 刷新（记录到达与状态变化统一 Changed；回放结束弹通知）
+        view._subs.push(cx.subscribe_in(
             &view.service.clone(),
-            |this, _, _event: &MonitorEvent, cx| {
+            window,
+            |this, _, event: &MonitorEvent, window, cx| {
+                if let MonitorEvent::ReplayDone { message, is_error } = event {
+                    if *is_error {
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            message.to_string(),
+                        );
+                    } else {
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            message.to_string(),
+                        );
+                    }
+                }
                 this.rebuild_visible(cx);
             },
         ));
@@ -210,15 +286,28 @@ impl NetworkMonitorView {
         cx.notify();
     }
 
+    /// 当前列宽（Root::save_on_close 读取后写入配置落盘，M5）。
+    pub fn col_widths(&self) -> ColWidths {
+        self.col_widths
+    }
+
     // ---- 列表与过滤 ----
 
-    /// 组装当前过滤条件（关键词框 + 两个下拉；过滤逻辑统一走
+    /// 组装当前过滤条件（关键词框 + 协议/状态/时间范围下拉；过滤逻辑统一走
     /// domain::net_capture::CaptureFilter::matches，不重复实现）。
     fn current_filter(&self, cx: &Context<Self>) -> CaptureFilter {
+        // 「最近 X」按当时系统时间换算起点（rebuild_visible 由数据到达/
+        // 过滤变更驱动，无轮询；静止时窗口不滑动，导出范围以列表可见为准）
+        let time_start = match self.time_range {
+            TimeRange::All => None,
+            TimeRange::Last(secs) => Some(now_unix_secs().saturating_sub(secs)),
+        };
         CaptureFilter {
             keyword: self.filter_input.read(cx).value().trim().to_string(),
             kind: self.kind_filter,
             decrypt: self.decrypt_filter,
+            time_start,
+            time_end: None,
             ..Default::default()
         }
     }
@@ -332,13 +421,44 @@ impl NetworkMonitorView {
         });
     }
 
-    /// 导出诊断 JSON（全部可见记录；提示检查敏感数据，总指令 5.9）。
-    fn export_diagnostic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visible.is_empty() {
-            crate::services::operation_log::notify_warn(window, cx, "没有可导出的记录");
+    /// 导出范围（M5：工具栏「导出」下拉菜单三项）。
+    fn export_diagnostic(
+        &mut self,
+        scope: ExportScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 按范围收集记录（domain 导出函数接受任意切片，此处只换传入集合）
+        let records: Vec<CaptureRecord> = match scope {
+            ExportScope::Visible => {
+                self.visible.iter().map(|(_, r)| r.clone()).collect()
+            }
+            ExportScope::Selected => match self.selected_record() {
+                Some(r) => vec![r],
+                None => Vec::new(),
+            },
+            ExportScope::All => self
+                .service
+                .read(cx)
+                .records()
+                .iter()
+                .map(|(_, r)| r.clone())
+                .collect(),
+        };
+        if records.is_empty() {
+            crate::services::operation_log::notify_warn(
+                window,
+                cx,
+                match scope {
+                    ExportScope::Selected => "没有选中的记录（先点击列表行选中）",
+                    _ => "没有可导出的记录",
+                },
+            );
             return;
         }
-        let refs: Vec<&CaptureRecord> = self.visible.iter().map(|(_, r)| r).collect();
+        let scope_label = scope.label();
+        let count = records.len();
+        let refs: Vec<&CaptureRecord> = records.iter().collect();
         let json = crate::domain::net_capture::export_json_diagnostic(&refs);
         let har = crate::domain::net_capture::export_capture_har(&refs);
         // 起始目录：已设默认导出目录优先，否则回退下载/文档
@@ -370,7 +490,7 @@ impl NetworkMonitorView {
                         window,
                         cx,
                         format!(
-                            "诊断文件已导出（请检查敏感数据后再分享）：{}（另含同名 .har）",
+                            "已导出{scope_label} {count} 条 → {}（另含同名 .har；请检查敏感数据后再分享）",
                             path.display()
                         ),
                     ),
@@ -385,8 +505,37 @@ impl NetworkMonitorView {
         .detach();
     }
 
+    /// 选择本地 pcap 文件回放（M5：系统文件选择框，apps.rs 先例）。
+    /// 解析在后台执行器（服务层 replay_pcap），与监控可并存。
+    fn pick_replay_pcap(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要回放的 pcap 文件（本工具抓包产物或 Wireshark 另存的 pcap）".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return, // 用户取消：零副作用
+            };
+            let Some(path) = picked.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.service.update(cx, |svc, cx| svc.replay_pcap(path, cx));
+            });
+        })
+        .detach();
+    }
+
     fn set_kind_filter(&mut self, kind: Option<CaptureKind>, cx: &mut Context<Self>) {
         self.kind_filter = kind;
+        self.rebuild_visible(cx);
+    }
+
+    fn set_time_range(&mut self, range: TimeRange, cx: &mut Context<Self>) {
+        self.time_range = range;
         self.rebuild_visible(cx);
     }
 
@@ -427,7 +576,7 @@ impl Render for NetworkMonitorView {
         let no_device = self.serial.is_none();
 
         // 服务状态快照（渲染期只读其它实体合法）
-        let (running, monitoring_serial, status, status_is_error, total, dropped, decrypted, not_decrypted, ca_ready, stats, capability) = {
+        let (running, monitoring_serial, status, status_is_error, total, dropped, decrypted, not_decrypted, ca_ready, stats, capability, replaying, cached_count) = {
             let svc = self.service.read(cx);
             let stats = svc.stats();
             (
@@ -442,6 +591,8 @@ impl Render for NetworkMonitorView {
                 svc.ca_ready(),
                 stats,
                 svc.capability().cloned(),
+                svc.is_replaying(),
+                svc.records().len(),
             )
         };
         let active_conns = stats
@@ -454,10 +605,15 @@ impl Render for NetworkMonitorView {
         let weak_stop = weak.clone();
         let weak_ca = weak.clone();
         let weak_export = weak.clone();
+        let weak_replay = weak.clone();
         let weak_clear = weak.clone();
         let weak_probe = weak.clone();
         let weak_mode = weak.clone();
         let mode = self.mode;
+        // 导出菜单计数快照（渲染期只读自身字段合法）
+        let visible_count = self.visible.len();
+        let all_count = cached_count;
+        let has_selected = self.selected_seq.is_some();
 
         let toolbar = h_flex()
             .w_full()
@@ -572,18 +728,40 @@ impl Render for NetworkMonitorView {
                         }),
                 )
             })
+            // 导出下拉（M5：可见/选中/全部三种范围；JSON 诊断 + HAR 双文件）
             .child(
                 Button::new("netmon-export")
                     .ghost()
                     .small()
                     .icon(IconName::Download)
-                    .label("导出诊断")
-                    .disabled(self.visible.is_empty())
-                    .tooltip("导出当前列表为 JSON 诊断文件 + HAR（Header 已脱敏；导出后请检查敏感数据）")
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_export.update(cx, |view, cx| {
-                            view.export_diagnostic(window, cx)
-                        });
+                    .label("导出")
+                    .disabled(cached_count == 0)
+                    .dropdown_caret(true)
+                    .tooltip("导出为 JSON 诊断文件 + HAR（Header 已脱敏；导出后请检查敏感数据）")
+                    .dropdown_menu(move |menu: gpui_kit::component::menu::PopupMenu, _, _| {
+                        let options = [
+                            (ExportScope::Visible, format!("导出当前可见（{visible_count} 条）"), visible_count > 0),
+                            (ExportScope::Selected, "导出选中记录（1 条）".to_string(), has_selected),
+                            (ExportScope::All, format!("导出全部缓存（{all_count} 条）"), all_count > 0),
+                        ];
+                        let mut menu = menu.min_w(px(210.));
+                        for (scope, label, enabled) in options {
+                            let weak = weak_export.clone();
+                            menu = menu.item(
+                                gpui_kit::component::menu::PopupMenuItem::new(label)
+                                    .disabled(!enabled)
+                                    // 注意：菜单项 handler 自带 &mut Window，直接用外层
+                                    // window 捕获（CA 按钮同款）。不得用 weak.update_in——
+                                    // 它要求实体是 window root，子实体静默失败
+                                    // （M5 真机实测踩坑：点击导出菜单项零反应）
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak.update(cx, |view, cx| {
+                                            view.export_diagnostic(scope, window, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
                     }),
             )
             .child(
@@ -599,6 +777,20 @@ impl Render for NetworkMonitorView {
                             view.selected_seq = None;
                             view.rebuild_visible(cx);
                         });
+                    }),
+            )
+            // pcap 文件回放（M5：本地文件当 tcpdump 流喂同一解析管线，
+            // 记录标注「文件回放」；与监控可并存，不碰设备）
+            .child(
+                Button::new("netmon-replay")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .label(if replaying { "回放中…" } else { "回放 pcap" })
+                    .disabled(replaying)
+                    .tooltip("回放本地 pcap 文件（本工具抓包产物或 Wireshark 另存的经典 pcap；不支持 pcapng）")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_replay.update(cx, |view, cx| view.pick_replay_pcap(cx));
                     }),
             )
             .child(div().flex_1())
@@ -655,8 +847,10 @@ impl Render for NetworkMonitorView {
         // ---------- 过滤行 ----------
         let weak_kind = weak.clone();
         let weak_decrypt = weak.clone();
+        let weak_time = weak.clone();
         let kind_filter = self.kind_filter;
         let decrypt_filter = self.decrypt_filter;
+        let time_range = self.time_range;
         let filter_row = h_flex()
             .w_full()
             .h(px(32.))
@@ -740,6 +934,35 @@ impl Render for NetworkMonitorView {
                                 .on_click(move |_, _, cx| {
                                     let _ = weak
                                         .update(cx, |view, cx| view.set_decrypt_filter(value, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            // 时间范围（M5：「最近 X」在重建可见列表时按当时系统时间换算，
+            // 数据到达/过滤变更驱动，无轮询；导出「当前可见」即含此过滤结果）
+            .child(
+                Button::new("netmon-time")
+                    .ghost()
+                    .small()
+                    .label(time_range.label())
+                    .dropdown_caret(true)
+                    .tooltip("按记录时间过滤（时间戳为捕获/抓包时刻，秒级精度）")
+                    .dropdown_menu(move |menu: gpui_kit::component::menu::PopupMenu, _, _| {
+                        let mut menu = menu.min_w(px(140.));
+                        for option in TimeRange::OPTIONS {
+                            let weak = weak_time.clone();
+                            let is_current = time_range == option;
+                            menu = menu.item(
+                                gpui_kit::component::menu::PopupMenuItem::new(format!(
+                                    "{}{}",
+                                    if is_current { "✓ " } else { "" },
+                                    option.label()
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak
+                                        .update(cx, |view, cx| view.set_time_range(option, cx));
                                 }),
                             );
                         }

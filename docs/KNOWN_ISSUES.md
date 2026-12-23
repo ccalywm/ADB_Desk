@@ -553,6 +553,32 @@
 - **当前状态：** 已修复（D-036）。
 - **解决方案（纪律）：** 设备端 root 命令**一律**经
   `infra::process::su_root_cmd()`（`su 0 sh -c '<cmd>'`，真机双验证
-  Magisk/AOSP 通吃：首参 0 是两类 su 共同的目标 uid 语义，内层 sh -c
+  Magisk/AOSP 通吃：首参 `0` 是两类 su 共同的目标 uid 语义，内层 sh -c
   执行复合命令）。**禁止**在服务层手写 `su -c` 或裸 `su` 字符串；
   新增 root 能力时复用该单点函数。
+
+## KI-029 PopupMenuItem handler 里 `weak.update_in` 对子页面实体静默失败
+
+- **记录日期：** 2026-12-23（第十一阶段 M5，导出下拉菜单真机自动化实测
+  发现：点击菜单项零反应、零日志、菜单不关闭）
+- **问题描述：** gpui `WeakEntity::update_in` 内部走
+  `cx.with_window(entity_id, ...)`——只有**窗口根实体**（open_window 创建
+  的那个）注册了当前窗口，子页面实体（Root 里 `cx.new` 创建的
+  NetworkMonitorView 等）调用返回 `Err("entity has no current window")`。
+  若用 `let _ = weak.update_in(...)` 吞掉 Result，就是**完全静默失败**：
+  点击事件到了、handler 也执行了，但业务闭包一行不跑。同文件里
+  `cx.spawn` 异步任务内的 `this.update_in` 能工作，是因为异步上下文持有
+  window 映射，与事件回调路径不同——两者极易混淆。
+- **复现条件：** PopupMenuItem/Button 的 on_click 等事件回调中，对非窗口
+  根实体调 `weak.update_in(cx, |view, window, cx| ...)` 且忽略返回值。
+- **影响范围：** 一切需要 `&mut Window` 的事件回调业务（prompt_for_new_path/
+  prompt_for_paths/open_alert_dialog/push_notification 等）。
+- **当前状态：** 已修复（M5 导出菜单改为捕获外层 `window`：
+  `on_click(move |_, window, cx| weak.update(cx, |view, cx| view.export_diagnostic(scope, window, cx)))`）。
+- **解决方案（纪律）：** 事件回调 handler 的第二个参数**本身就是
+  `&mut Window`**（gpui-component 的 on_click 签名
+  `Fn(&ClickEvent, &mut Window, &mut App)`）——直接捕获使用，
+  **禁止**绕道 `update_in`；`update_in` 只允许出现在 `cx.spawn` 异步任务内
+  （该路径的窗口映射有效，页面既有先例）。写回调时对
+  `weak.update/update_in` 的 Err 分支至少 `tracing::warn`，不得裸 `let _ =`
+  吞掉（本 KI 排查因此多耗一轮）。

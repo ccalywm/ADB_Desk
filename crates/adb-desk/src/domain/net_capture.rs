@@ -22,6 +22,8 @@ pub enum CaptureMode {
     Proxy,
     /// Root：tcpdump 被动抓包（不走代理的明文流量；M4 实现）
     Tcpdump,
+    /// 本地 pcap 文件回放（M5 实现；解析管线与抓包同构，来源诚实标注）
+    FileReplay,
 }
 
 impl CaptureMode {
@@ -29,6 +31,7 @@ impl CaptureMode {
         match self {
             Self::Proxy => "代理",
             Self::Tcpdump => "抓包",
+            Self::FileReplay => "文件回放",
         }
     }
 }
@@ -218,6 +221,15 @@ impl CaptureRecord {
             Self::Http(h) => h.mode,
             Self::Tls(t) => t.mode,
             Self::Mqtt(m) => m.mode,
+        }
+    }
+
+    /// 记录时间（UNIX 秒；时间范围过滤与 UI 排序展示）。
+    pub fn timestamp_unix(&self) -> u64 {
+        match self {
+            Self::Http(h) => h.timestamp_unix,
+            Self::Tls(t) => t.timestamp_unix,
+            Self::Mqtt(m) => m.timestamp_unix,
         }
     }
 }
@@ -758,6 +770,11 @@ pub struct CaptureFilter {
     pub decrypt: Option<DecryptStatus>,
     /// 协议类型过滤（None = 全部）
     pub kind: Option<CaptureKind>,
+    /// 时间范围起点（UNIX 秒，闭区间；None = 不限。M5：记录时间戳为
+    /// 秒级，pcap 回放记录的时间是文件内抓包时刻）
+    pub time_start: Option<u64>,
+    /// 时间范围终点（UNIX 秒，闭区间；None = 不限）
+    pub time_end: Option<u64>,
 }
 
 /// 协议类型过滤枚举。
@@ -771,6 +788,16 @@ pub enum CaptureKind {
 impl CaptureFilter {
     /// 记录是否通过过滤。
     pub fn matches(&self, record: &CaptureRecord) -> bool {
+        if let Some(start) = self.time_start {
+            if record.timestamp_unix() < start {
+                return false;
+            }
+        }
+        if let Some(end) = self.time_end {
+            if record.timestamp_unix() > end {
+                return false;
+            }
+        }
         if let Some(mode) = self.mode {
             if record.mode() != mode {
                 return false;
@@ -1319,6 +1346,53 @@ mod tests {
     }
 
     #[test]
+    fn 过滤_时间范围() {
+        let make_at = |ts: u64| {
+            CaptureRecord::Mqtt(Box::new(MqttCapture {
+                timestamp_unix: ts,
+                broker: "b:1883".into(),
+                client_id: None,
+                outgoing: true,
+                packet_type: MqttPacketType::Pingreq,
+                topic: None,
+                qos: None,
+                retain: false,
+                dup: false,
+                payload: None,
+                payload_is_text: true,
+                mode: CaptureMode::Tcpdump,
+                status_note: String::new(),
+            }))
+        };
+        let rec = make_at(1000);
+        assert_eq!(rec.timestamp_unix(), 1000);
+
+        // 闭区间边界：等于起止秒均通过
+        assert!(CaptureFilter { time_start: Some(1000), time_end: Some(1000), ..Default::default() }.matches(&rec));
+        // 越界拒绝
+        assert!(!CaptureFilter { time_start: Some(1001), ..Default::default() }.matches(&rec));
+        assert!(!CaptureFilter { time_end: Some(999), ..Default::default() }.matches(&rec));
+        // 单侧限定
+        assert!(CaptureFilter { time_start: Some(500), ..Default::default() }.matches(&rec));
+        assert!(CaptureFilter { time_end: Some(1500), ..Default::default() }.matches(&rec));
+
+        // 与关键词/协议维度叠加（AND 语义）
+        let f = CaptureFilter {
+            keyword: "nothing".into(),
+            time_start: Some(500),
+            time_end: Some(1500),
+            ..Default::default()
+        };
+        assert!(!f.matches(&rec));
+        let f2 = CaptureFilter {
+            kind: Some(CaptureKind::Http),
+            time_start: Some(500),
+            ..Default::default()
+        };
+        assert!(!f2.matches(&rec));
+    }
+
+    #[test]
     fn 导出_json诊断与har() {
         let http = CaptureRecord::Http(Box::new(HttpCapture {
             timestamp_unix: 784111777,
@@ -1379,6 +1453,12 @@ mod tests {
     fn 模式与状态中文标签() {
         assert_eq!(CaptureMode::Proxy.label(), "代理");
         assert_eq!(CaptureMode::Tcpdump.label(), "抓包");
+        assert_eq!(CaptureMode::FileReplay.label(), "文件回放");
+        // FileReplay serde snake_case（导出/诊断文件字段）
+        let s = serde_json::to_string(&CaptureMode::FileReplay).unwrap();
+        assert_eq!(s, "\"file_replay\"");
+        let back: CaptureMode = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, CaptureMode::FileReplay);
         assert_eq!(DecryptStatus::Decrypted.label(), "已解密");
         assert_eq!(DecryptStatus::CertUntrusted.label(), "证书不受信任");
         assert_eq!(DecryptStatus::PinningFailed.label(), "Pinning 失败");

@@ -11,7 +11,7 @@ use gpui::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::config::{AppConfig, DeviceEntry, ThemeModeChoice, WindowBoundsConfig};
+use crate::config::{AppConfig, ThemeModeChoice, WindowBoundsConfig};
 use crate::services::adb::locator::parse_adb_version;
 use crate::services::adb::{AdbLocator, AdbService};
 use crate::services::app_service::ApkManagerService;
@@ -678,7 +678,7 @@ impl Root {
     pub fn set_device_alias(&mut self, serial: String, alias: String, cx: &mut Context<Self>) {
         let trimmed = alias.trim().to_string();
         tracing::info!("设备 {serial} 别名已更新为：{trimmed:?}");
-        let entry = self.config.devices.entry(serial).or_insert_with(DeviceEntry::default);
+        let entry = self.config.devices.entry(serial).or_default();
         entry.alias = if trimmed.is_empty() {
             None
         } else {
@@ -690,7 +690,7 @@ impl Root {
 
     /// 切换设备收藏状态。
     pub fn toggle_device_favorite(&mut self, serial: String, cx: &mut Context<Self>) {
-        let entry = self.config.devices.entry(serial).or_insert_with(DeviceEntry::default);
+        let entry = self.config.devices.entry(serial).or_default();
         entry.favorite = !entry.favorite;
         self.config.save();
         self.push_aliases(cx);
@@ -711,7 +711,9 @@ impl Root {
     /// 窗口即将关闭时同步保存窗口位置与布局状态。
     /// 说明：不能用 on_app_quit——窗口关闭会先释放 Root 实体，
     /// 届时 WeakEntity 更新静默失败，回调永远不会执行（已实测验证，KI-006）。
-    pub fn save_on_close(&mut self, window: &Window) {
+    /// cx 参数用于读网络监控页列宽（M5：高频拖拽只改内存，此处统一落盘，
+    /// 与 bottom_panel_height 同先例；read 在事件回调非 render，KI-011 合规）。
+    pub fn save_on_close(&mut self, window: &Window, cx: &Context<Self>) {
         if let gpui::WindowBounds::Windowed(bounds) = window.window_bounds() {
             self.config.window_bounds = Some(WindowBoundsConfig {
                 x: bounds.origin.x.into(),
@@ -719,6 +721,12 @@ impl Root {
                 width: bounds.size.width.into(),
                 height: bounds.size.height.into(),
             });
+        }
+        if let Some(view) = &self.network_monitor_view {
+            let cw = view.read(cx).col_widths();
+            self.config.network_monitor.method_width = cw.method;
+            self.config.network_monitor.duration_width = cw.duration;
+            self.config.network_monitor.size_width = cw.size;
         }
         self.config.save();
     }
@@ -893,9 +901,16 @@ impl Root {
             let export_dir = self.config.export_dir.clone();
             if self.network_monitor_view.is_none() {
                 let service = self.network_monitor_service.clone();
+                // 列宽初值从配置读入（M5 跨重启持久化）
+                let nmc = self.config.network_monitor;
+                let col_widths = crate::ui::pages::network_monitor::ColWidths {
+                    method: nmc.method_width,
+                    duration: nmc.duration_width,
+                    size: nmc.size_width,
+                };
                 let view = cx.new(|cx| {
                     crate::ui::pages::network_monitor::NetworkMonitorView::new(
-                        service, serial, export_dir, window, cx,
+                        service, serial, export_dir, col_widths, window, cx,
                     )
                 });
                 self.network_monitor_view = Some(view);

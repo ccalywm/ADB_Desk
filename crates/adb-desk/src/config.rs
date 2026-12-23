@@ -129,7 +129,7 @@ impl Default for DeviceInfoConfig {
 
 /// scrcpy 投屏参数（第八阶段）：分辨率/码率/帧率/只读/同时录屏。
 /// None/False = 使用 scrcpy 默认值；参数变更即持久化（低频写盘，D-009）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScrcpyConfig {
     /// 分辨率上限（-m；None = 不限制）
@@ -144,14 +144,27 @@ pub struct ScrcpyConfig {
     pub record: bool,
 }
 
-impl Default for ScrcpyConfig {
+/// 网络监控视图设置（第十一阶段 M5）：列表列宽跨重启持久化。
+/// 列宽拖拽中只更新内存（高频 on_drag_move 不逐帧写盘），窗口关闭
+/// save_on_close 时统一落盘（与 bottom_panel_height 同先例）。
+/// 读取侧由 UI 层钳制到合法范围，手改配置文件的异常值不会破坏布局。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkMonitorConfig {
+    /// 方法+状态列宽（px）
+    pub method_width: f32,
+    /// 耗时列宽（px）
+    pub duration_width: f32,
+    /// 大小/解密状态列宽（px）
+    pub size_width: f32,
+}
+
+impl Default for NetworkMonitorConfig {
     fn default() -> Self {
         Self {
-            max_size: None,
-            bit_rate_mbps: None,
-            max_fps: None,
-            no_control: false,
-            record: false,
+            method_width: 96.0,
+            duration_width: 64.0,
+            size_width: 72.0,
         }
     }
 }
@@ -191,6 +204,8 @@ pub struct AppConfig {
     pub scrcpy_path: Option<String>,
     /// scrcpy 投屏参数（第八阶段）
     pub scrcpy: ScrcpyConfig,
+    /// 网络监控视图设置（列宽持久化，第十一阶段 M5）
+    pub network_monitor: NetworkMonitorConfig,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }
@@ -212,6 +227,7 @@ impl Default for AppConfig {
             device_info: DeviceInfoConfig::default(),
             scrcpy_path: None,
             scrcpy: ScrcpyConfig::default(),
+            network_monitor: NetworkMonitorConfig::default(),
             devices: HashMap::new(),
         }
     }

@@ -22,13 +22,14 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, UdpSocket};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
 use gpui::{Context, EventEmitter, SharedString};
 
-use crate::domain::net_capture::{CaptureRecord, DecryptStatus};
-use crate::domain::root_capture::RootCapturePipeline;
+use crate::domain::net_capture::{CaptureMode, CaptureRecord, DecryptStatus};
+use crate::domain::root_capture::{PipelineStats, RootCapturePipeline};
 use crate::infra::process::{su_root_cmd, ProcessHandle, StreamChunk};
 use crate::services::adb::AdbService;
 use crate::services::cert_authority::{default_ca_dir, CertAuthority};
@@ -36,6 +37,9 @@ use crate::services::proxy_service::{ProxyServer, ProxyStats};
 
 /// 记录缓存上限（有界；溢出丢弃最旧，约束 3.4-7）。
 const RECORD_BUFFER_LIMIT: usize = 5000;
+
+/// pcap 文件回放的分块读取大小（M5；后台执行器逐块喂管线）。
+const REPLAY_READ_CHUNK: usize = 256 * 1024;
 
 /// channel 容量（满则代理线程 send_blocking 阻塞 = 背压）。
 const CHANNEL_CAPACITY: usize = 512;
@@ -104,6 +108,12 @@ pub struct DeviceCapability {
 pub enum MonitorEvent {
     /// 记录到达或状态变化（启停/代理设置/CA/能力探测），UI 刷新
     Changed,
+    /// pcap 文件回放结束（M5）：message 为中文结果摘要，
+    /// UI 弹右上角通知（成功 success / 失败 error）并刷新列表
+    ReplayDone {
+        message: SharedString,
+        is_error: bool,
+    },
 }
 
 impl EventEmitter<MonitorEvent> for NetworkMonitorService {}
@@ -146,6 +156,8 @@ pub struct NetworkMonitorService {
     /// MQTT 判定端口（用户可配置，总指令 5.5「支持自定义端口」；
     /// 标准 1883 恒在管线判定集内）
     mqtt_ports: Vec<u16>,
+    /// pcap 文件回放进行中（M5；防并发重复回放，UI 据此禁用按钮）
+    replaying: bool,
 }
 
 impl NetworkMonitorService {
@@ -169,6 +181,7 @@ impl NetworkMonitorService {
             stats: None,
             tcpdump_session: None,
             mqtt_ports: Vec::new(),
+            replaying: false,
         }
     }
 
@@ -176,6 +189,11 @@ impl NetworkMonitorService {
 
     pub fn is_running(&self) -> bool {
         self.proxy.is_some() || self.tcpdump_session.is_some()
+    }
+
+    /// pcap 文件回放进行中（M5）。
+    pub fn is_replaying(&self) -> bool {
+        self.replaying
     }
 
     /// 设置 MQTT 自定义端口（运行中拒绝——管线端口集在启动时固化）。
@@ -244,6 +262,74 @@ impl NetworkMonitorService {
         self.https_decrypted = 0;
         self.tls_not_decrypted = 0;
         cx.emit(MonitorEvent::Changed);
+    }
+
+    // ---- pcap 文件回放（M5） ----
+
+    /// 回放本地 pcap 文件（M5）：后台执行器分块读文件 → 与实时抓包同构的
+    /// RootCapturePipeline 解析（记录标注 CaptureMode::FileReplay）→ 主线程
+    /// 批量入库。与监控可并存（只是往同一有界缓存灌记录，不碰设备/代理）。
+    /// 结果经 MonitorEvent::ReplayDone 通知 UI（成功/失败中文摘要）。
+    pub fn replay_pcap(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.replaying {
+            self.set_status("已有回放正在进行中", true);
+            cx.emit(MonitorEvent::Changed);
+            return;
+        }
+        self.replaying = true;
+        self.set_status(format!("正在回放 pcap：{}", path.display()), false);
+        cx.emit(MonitorEvent::Changed);
+
+        let mqtt_ports = self.mqtt_ports.clone();
+        let path_text = path.display().to_string();
+        cx.spawn(async move |this, cx| {
+            // 文件读取与解析是纯 CPU/IO 工作，放后台执行器（不阻塞 UI 主线程，
+            // 约束 3.4-1；与 D-031 后台阻塞 IO 模式同构）
+            let result = cx
+                .background_executor()
+                .spawn(async move { replay_pcap_file(&path, &mqtt_ports) })
+                .await;
+            let _ = this.update(cx, |svc, cx| {
+                svc.replaying = false;
+                match result {
+                    Ok((records, stats)) => {
+                        let count = records.len();
+                        svc.ingest_records(records);
+                        let malformed = stats.pcap_malformed;
+                        let tail = if malformed > 0 {
+                            format!("；pcap 损坏包 {malformed} 个已跳过")
+                        } else {
+                            String::new()
+                        };
+                        svc.set_status(format!("回放完成：{path_text}"), false);
+                        cx.emit(MonitorEvent::ReplayDone {
+                            message: format!(
+                                "pcap 回放完成：解析出 {count} 条记录{tail}（来源标注「文件回放」）"
+                            )
+                            .into(),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        svc.set_status(format!("pcap 回放失败：{err}"), true);
+                        cx.emit(MonitorEvent::ReplayDone {
+                            message: format!("pcap 回放失败：{err}").into(),
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.emit(MonitorEvent::Changed);
+            });
+        })
+        .detach();
+    }
+
+    /// 批量入库（M5 回放专用；与实时路径共用 push_record 的有界/统计逻辑，
+    /// 入库后不逐条 notify——由调用方统一 emit 一次 Changed）。
+    fn ingest_records(&mut self, records: Vec<CaptureRecord>) {
+        for record in records {
+            self.push_record(record);
+        }
     }
 
     // ---- 启动/停止监控（双模式分派） ----
@@ -899,6 +985,71 @@ impl Drop for NetworkMonitorService {
     }
 }
 
+/// 回放本地 pcap 文件 → CaptureRecord 列表（纯函数，后台执行器运行，可单测）。
+///
+/// 与实时抓包完全同构：RootCapturePipeline 不关心字节来源（tcpdump stdout
+/// 还是本地文件），pcap 全局头/记录头格式一致；记录时间戳是文件内抓包时刻
+/// （非回放时刻），来源标注 CaptureMode::FileReplay 诚实区分。
+/// 错误分类中文提示（约束 3.3-5）：文件不存在/无权限/魔数不符（非 pcap，
+/// 如 pcapng——本工具抓包只产经典 pcap 格式）。
+fn replay_pcap_file(
+    path: &Path,
+    mqtt_ports: &[u16],
+) -> Result<(Vec<CaptureRecord>, PipelineStats), String> {
+    use std::io::{Read, Seek};
+
+    let path_text = path.display().to_string();
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        format!("无法读取文件 {path_text}：{e}（请确认文件存在且有读取权限）")
+    })?;
+    if !metadata.is_file() {
+        return Err(format!("{path_text} 不是文件"));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件失败 {path_text}：{e}"))?;
+
+    // 魔数预检：经典 pcap 四种字节序/精度变体（与 PcapStreamParser 判定
+    // 一致）。pcapng（0x0A0D0D0A）等其它格式明确拒绝——本工具抓包导出
+    // 的是经典 pcap，Wireshark 也可另存为该格式
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() {
+        let m = u32::from_le_bytes(magic);
+        if !matches!(m, 0xA1B2C3D4 | 0xD4C3B2A1 | 0xA1B23C4D | 0x4D3CB2A1) {
+            return Err(format!(
+                "{path_text} 不是本工具支持的 pcap 文件（魔数不符；pcapng 等其它格式请先用 \
+                 Wireshark 另存为 pcap）"
+            ));
+        }
+    } else {
+        return Err(format!("{path_text} 文件过小，不是有效的 pcap 文件"));
+    }
+    file.rewind()
+        .map_err(|e| format!("读取文件失败 {path_text}：{e}"))?;
+
+    let mut pipeline =
+        RootCapturePipeline::with_mode(mqtt_ports.to_vec(), CaptureMode::FileReplay);
+    let mut records = Vec::new();
+    let mut buf = vec![0u8; REPLAY_READ_CHUNK];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件失败 {path_text}：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        records.extend(pipeline.feed(&buf[..n]));
+    }
+    records.extend(pipeline.finish_all());
+    tracing::info!(
+        "pcap 回放解析完成：{path_text} → {} 条记录（IP 报文 {}，TCP 段 {}，损坏 {}）",
+        records.len(),
+        pipeline.stats.ip_packets,
+        pipeline.stats.tcp_segments,
+        pipeline.stats.pcap_malformed
+    );
+    Ok((records, pipeline.stats))
+}
+
 /// 同步有界的设备端 tcpdump 清理（Drop 专用：无 cx/executor，用
 /// std::process::Command 直发；try_wait 轮询上限 3 秒防 adb 异常卡退出）。
 fn sync_kill_tcpdump_by_pidfile(adb: &AdbService, serial: &str, pidfile: &str) {
@@ -1116,5 +1267,117 @@ mod tests {
         // USB serial（无 IP）→ 回退默认出口
         let result = local_ip_for_device("GEY6R20521019554");
         let _ = result; // 不 panic 即可
+    }
+
+    // ---- pcap 文件回放（M5） ----
+
+    /// 构造最小 pcap 文件字节（全局头 + 一对明文 HTTP 请求/响应帧）。
+    fn sample_pcap_bytes() -> Vec<u8> {
+        fn tcp_frame(sport: u16, dport: u16, seq: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+            let src = [172u8, 16, 14, 9];
+            let dst = [172u8, 16, 14, 170];
+            let mut tcp = Vec::new();
+            tcp.extend_from_slice(&sport.to_be_bytes());
+            tcp.extend_from_slice(&dport.to_be_bytes());
+            tcp.extend_from_slice(&seq.to_be_bytes());
+            tcp.extend_from_slice(&0u32.to_be_bytes());
+            tcp.push(0x50);
+            tcp.push(flags);
+            tcp.extend_from_slice(&8192u16.to_be_bytes());
+            tcp.extend_from_slice(&0u16.to_be_bytes());
+            tcp.extend_from_slice(&0u16.to_be_bytes());
+            tcp.extend_from_slice(payload);
+            let total = 20 + tcp.len();
+            let mut ip = vec![0x45, 0];
+            ip.extend_from_slice(&(total as u16).to_be_bytes());
+            ip.extend_from_slice(&[0, 0, 0, 0, 64, 6, 0, 0]);
+            ip.extend_from_slice(&src);
+            ip.extend_from_slice(&dst);
+            ip.extend_from_slice(&tcp);
+            let mut frame = vec![0xff; 6];
+            frame.extend_from_slice(&[0x11; 6]);
+            frame.extend_from_slice(&0x0800u16.to_be_bytes());
+            frame.extend_from_slice(&ip);
+            frame
+        }
+        let req = b"GET /replay-test HTTP/1.1\r\nHost: a.b\r\n\r\n";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let packets = [
+            tcp_frame(33100, 80, 10, 0x18, req),
+            tcp_frame(33100, 80, 10, 0x11, b""), // FIN（服务端帧序简化：同 src 触发配对冲刷）
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xA1B2C3D4u32.to_le_bytes());
+        out.extend_from_slice(&[2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&65535u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        for (i, pkt) in packets.iter().enumerate() {
+            out.extend_from_slice(&(1_700_000_000u32 + i as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            out.extend_from_slice(pkt);
+        }
+        let _ = resp; // 响应帧略：验证请求无响应也如实入库（与 domain 测试同语义）
+        out
+    }
+
+    /// 测试用临时文件路径（唯一名，测试结束删除）。
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "adbdesk_test_{}_{}_{}.pcap",
+            name,
+            std::process::id(),
+            crate::domain::net_capture::now_unix_secs()
+        ))
+    }
+
+    #[test]
+    fn 回放_合法pcap产出filereplay记录() {
+        let path = temp_path("ok");
+        std::fs::write(&path, sample_pcap_bytes()).unwrap();
+        let result = replay_pcap_file(&path, &[1883]);
+        let _ = std::fs::remove_file(&path);
+        let (records, stats) = result.expect("合法 pcap 应解析成功");
+        assert!(!records.is_empty(), "应至少解析出 1 条 HTTP 记录");
+        assert!(records.iter().all(|r| r.mode() == CaptureMode::FileReplay));
+        assert_eq!(stats.pcap_malformed, 0);
+        match &records[0] {
+            CaptureRecord::Http(h) => {
+                assert!(h.url.contains("/replay-test"));
+                // 时间戳来自 pcap 记录头（抓包时刻），非回放时刻
+                assert_eq!(h.timestamp_unix, 1_700_000_000);
+            }
+            other => panic!("应为 HTTP 记录：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn 回放_非pcap魔数拒绝并中文提示() {
+        let path = temp_path("bad");
+        // pcapng 魔数（0x0A0D0D0A）——明确拒绝并给出可操作的中文提示
+        std::fs::write(&path, [0x0Au8, 0x0D, 0x0D, 0x0A, 0x1A, 0x2B, 0x3C, 0x4D]).unwrap();
+        let result = replay_pcap_file(&path, &[]);
+        let _ = std::fs::remove_file(&path);
+        let err = result.expect_err("非 pcap 应拒绝");
+        assert!(err.contains("不是本工具支持的 pcap 文件"), "实际：{err}");
+        assert!(err.contains("Wireshark"), "应给出可操作提示：{err}");
+    }
+
+    #[test]
+    fn 回放_文件不存在中文提示() {
+        let path = temp_path("missing_never_created");
+        let err = replay_pcap_file(&path, &[]).expect_err("不存在的文件应报错");
+        assert!(err.contains("请确认文件存在"), "实际：{err}");
+    }
+
+    #[test]
+    fn 回放_空文件拒绝() {
+        let path = temp_path("empty");
+        std::fs::write(&path, []).unwrap();
+        let result = replay_pcap_file(&path, &[]);
+        let _ = std::fs::remove_file(&path);
+        let err = result.expect_err("空文件应拒绝");
+        assert!(err.contains("文件过小"), "实际：{err}");
     }
 }

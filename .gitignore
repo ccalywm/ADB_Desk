@@ -11,3 +11,6 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# ZCode 会话内部文件（计划/缓存），不入库
+.zcode/

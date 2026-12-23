@@ -797,3 +797,37 @@
   tcpdump 启动、停止清理、Drop 同步清理）。真机验证：172.16.14.18
   探测 su✓ tcpdump✓、抓包启动成功（设备端 1 个 `-i eth0` tcpdump +
   pidfile 一致）、捕获 107 条记录（直连 HTTP + MQTT）、停止/退出零残留。
+
+## D-037 MQTT over TLS 解密评估结论：不实施（M5）
+
+- **日期：** 2026-12-23（第十一阶段 M5，原计划任务「MQTT over TLS 可评估
+  代理解密」的评估交付）
+- **问题：** 目标 App 的 MQTT over TLS（8883 等端口）流量能否解密展示。
+- **评估（结合 M1~M4 实测结论）：**
+  1. **Standard 代理路径：无流量入口。** Android 全局代理（http_proxy）
+     只影响 HTTP 栈（HttpURLConnection/OkHttp 等）；MQTT over TLS 是裸
+     TCP Socket 直连 Broker，不经系统代理——桌面 MITM 能力再强也收不到
+     字节。R2 真机取证已实证：医护 App 的 MQTT 1883 与直连 HTTP :80 都
+     绕过全局代理。除非 App 自身显式支持代理配置（罕见），代理路径
+     对 MQTT over TLS 结构性不可达；
+  2. **Root 被动抓包路径：无会话密钥。** tcpdump 拿到的是 TLS 密文，
+     无 server 私钥/会话密钥不可解密；SSLKEYLOGFILE 类方案需要改目标
+     App 运行环境——红线禁止；
+  3. **Root 透明代理路径：被 D-033 排除。** iptables DNAT 重定向需改
+     防火墙（真机预采样发现设备已有 oem_nat/AFWall+ 类规则，总指令
+     红线「不得破坏、不能保证安全恢复则不执行」），且 MITM MQTT over
+     TLS 还需把本工具 CA 装进系统信任区（Android 10+ 系统分区只读，
+     remount 有变砖风险）。
+- **决定：** **本阶段不实施任何 MQTT over TLS 解密**。维持既有纪律：
+  TLS 流只记 ClientHello 元数据（SNI/ALPN/目标/时长），decrypt=
+  NotViaProxy，不伪装明文。同理由，「非 Root MQTT TCP 代理」（需 App
+  显式配置连接代理，适用面极窄）一并延后不实施。
+- **红线内增强（已实装）：** root_capture 记录 TLS 元数据时，若目标
+  端口 8883（MQTT over TLS 标准端口）或 ALPN 含 "mqtt"，note 追加
+  「疑似 MQTT over TLS（加密，未解密——见 D-037 评估）」——用户在列表/
+  详情能识别这类连接的存在与加密事实，符合「无法解密只展示合法元数据」
+  总指令。2 个单测锁定（8883 命中/443 不误报）。
+- **影响：** 零架构改动；domain/root_capture.rs build_tls_record 增
+  mqtt_tls_hint 分支。若未来用户明确提出且有合法路径（如自有 Broker
+  配合），可再评估「桌面 MQTT 客户端代理」形态（App 显式连桌面代理，
+  代理再 TLS 连真 Broker），届时单独立项。

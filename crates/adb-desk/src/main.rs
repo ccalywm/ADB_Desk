@@ -127,7 +127,7 @@ fn main() {
                 // 不能用 on_app_quit：窗口关闭先释放 Root，回调永远不触发（实测，KI-006）。
                 let weak_root = root.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let _ = weak_root.update(cx, |root, _| root.save_on_close(window));
+                    let _ = weak_root.update(cx, |root, cx| root.save_on_close(window, cx));
                     true
                 });
                 root

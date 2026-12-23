@@ -12,7 +12,8 @@
 //        红线——不解密、不把加密数据伪装成明文）
 //      · 其余 → HttpStreamParser（上行请求/下行响应，keep-alive 顺序配对，
 //        中途接入重同步）
-//   → CaptureRecord（CaptureMode::Tcpdump，与代理记录同一模型/UI）
+//   → CaptureRecord（mode=Tcpdump/实时抓包或 FileReplay/本地 pcap 回放，
+//     与代理记录同一模型/UI）
 //
 // 设备端命令必须 `2>/dev/null`（真机实测：tcpdump 的 stderr 提示文本会
 // 混入 stdout 二进制流污染 pcap，解析器 malformed 检测会拒收整条流）。
@@ -68,13 +69,14 @@ const MAX_PENDING_REQUESTS: usize = 64;
 const MAX_FLOW_PARSERS: usize = 1024;
 
 /// tcpdump 字节流 → CaptureRecord 管线。
-#[derive(Default)]
 pub struct RootCapturePipeline {
     pcap: PcapStreamParser,
     flows: TcpFlowTable,
     parsers: HashMap<FlowKey, FlowProtocol>,
     /// MQTT 判定端口集（用户配置 + 标准 1883）
     mqtt_ports: Vec<u16>,
+    /// 记录来源标注（实时抓包 Tcpdump / 本地文件回放 FileReplay，M5）
+    mode: CaptureMode,
     /// 统计（UI 状态条/诊断，如实可观测）
     pub stats: PipelineStats,
 }
@@ -101,6 +103,11 @@ pub struct PipelineStats {
 
 impl RootCapturePipeline {
     pub fn new(mqtt_ports: Vec<u16>) -> Self {
+        Self::with_mode(mqtt_ports, CaptureMode::Tcpdump)
+    }
+
+    /// 指定记录来源的构造（M5 文件回放传 CaptureMode::FileReplay）。
+    pub fn with_mode(mqtt_ports: Vec<u16>, mode: CaptureMode) -> Self {
         let mut ports = mqtt_ports;
         // 标准明文 MQTT 端口恒在判定集（用户端口是追加，不替换默认）
         if !ports.contains(&1883) {
@@ -111,6 +118,7 @@ impl RootCapturePipeline {
             flows: TcpFlowTable::new(),
             parsers: HashMap::new(),
             mqtt_ports: ports,
+            mode,
             stats: PipelineStats::default(),
         }
     }
@@ -228,7 +236,12 @@ impl RootCapturePipeline {
                 if let Some(hello) = probe_client_hello(&bytes) {
                     *proto = FlowProtocol::TlsRecorded;
                     self.stats.tls_records += 1;
-                    return vec![build_tls_record(&hello, ts_micros, &addrs.server)];
+                    return vec![build_tls_record(
+                        &hello,
+                        ts_micros,
+                        &addrs.server,
+                        self.mode,
+                    )];
                 }
             }
         }
@@ -251,6 +264,7 @@ impl RootCapturePipeline {
                         &addrs.server,
                         client_id.as_deref(),
                         outgoing,
+                        self.mode,
                     ));
                     self.stats.mqtt_records += 1;
                 }
@@ -279,7 +293,7 @@ impl RootCapturePipeline {
                                 if let Some(dropped) = pending_requests.pop_front() {
                                     // 无响应的最旧请求也如实入库（status=None，
                                     // 与代理模式「上游无响应」同语义）
-                                    out.push(build_http_record(dropped, None, None));
+                                    out.push(build_http_record(dropped, None, None, self.mode));
                                     self.stats.http_records += 1;
                                 }
                             }
@@ -293,6 +307,7 @@ impl RootCapturePipeline {
                                     req,
                                     Some((status, headers, body)),
                                     Some(ts_micros),
+                                    self.mode,
                                 ),
                                 // 中途接入只抓到响应半边：如实标注单独入库
                                 None => build_orphan_response_record(
@@ -301,6 +316,7 @@ impl RootCapturePipeline {
                                     body,
                                     ts_micros,
                                     addrs,
+                                    self.mode,
                                 ),
                             };
                             out.push(record);
@@ -329,6 +345,7 @@ impl RootCapturePipeline {
                                 req,
                                 Some((status, headers, body)),
                                 None,
+                                self.mode,
                             ));
                             self.stats.http_records += 1;
                         }
@@ -336,7 +353,7 @@ impl RootCapturePipeline {
                 }
                 // 剩余未配对请求（服务端未响应/抓包中途停止）：如实入库
                 while let Some(req) = pending_requests.pop_front() {
-                    out.push(build_http_record(req, None, None));
+                    out.push(build_http_record(req, None, None, self.mode));
                     self.stats.http_records += 1;
                 }
                 let _ = &mut up;
@@ -376,11 +393,22 @@ fn build_tls_record(
     hello: &crate::domain::tls_hello::ClientHelloInfo,
     ts_micros: u64,
     server_addr: &str,
+    mode: CaptureMode,
 ) -> CaptureRecord {
     let alpn = if hello.alpn.is_empty() {
         String::new()
     } else {
         format!("；ALPN: {}", hello.alpn.join(","))
+    };
+    // 疑似 MQTT over TLS 识别（M5 评估结论 D-037：不解密，只做元数据标注）——
+    // 8883 是 MQTT over TLS 标准端口；ALPN "mqtt" 是显式声明。两者任一命中
+    // 即在 note 追加提示，让用户在列表能识别这类加密 MQTT 连接。
+    let mqtt_tls_hint = if server_addr.ends_with(":8883")
+        || hello.alpn.iter().any(|a| a.eq_ignore_ascii_case("mqtt"))
+    {
+        "；疑似 MQTT over TLS（加密，未解密——见 D-037 评估）"
+    } else {
+        ""
     };
     CaptureRecord::Tls(Box::new(TlsMeta {
         timestamp_unix: ts_micros / 1_000_000,
@@ -389,20 +417,21 @@ fn build_tls_record(
         duration_ms: 0,
         tls_version: None,
         cert_subject: None,
-        mode: CaptureMode::Tcpdump,
+        mode,
         decrypt: DecryptStatus::NotViaProxy,
         note: Some(format!(
-            "被动抓包发现的直连 TLS（未经系统代理，代理模式不可见）；仅记录握手元数据，不解密{alpn}"
+            "被动抓包发现的直连 TLS（未经系统代理，代理模式不可见）；仅记录握手元数据，不解密{alpn}{mqtt_tls_hint}"
         )),
     }))
 }
 
 /// 组装 HTTP 记录（被动捕获的明文 HTTP：内容完整可读 = Decrypted 语义；
-/// mode=Tcpdump 区分来源，UI 不分裂——总指令 5.7）。
+/// mode 区分来源（抓包/文件回放），UI 不分裂——总指令 5.7）。
 fn build_http_record(
     req: PendingRequest,
     resp: Option<(u16, HeaderList, Vec<u8>)>,
     resp_ts_micros: Option<u64>,
+    mode: CaptureMode,
 ) -> CaptureRecord {
     let (url, host, path) = rebuild_url(&req.target, &req.headers, false);
     let req_decoded = decode_http_payload(&req.headers, &req.body, req.body.len());
@@ -446,7 +475,7 @@ fn build_http_record(
         duration_ms,
         request_size: req_decoded.decoded_len as u64,
         response_size: resp_decoded.decoded_len as u64,
-        mode: CaptureMode::Tcpdump,
+        mode,
         decrypt: DecryptStatus::Decrypted,
         is_https: false,
         client_addr: Some(req.client_addr),
@@ -461,6 +490,7 @@ fn build_orphan_response_record(
     body: Vec<u8>,
     ts_micros: u64,
     addrs: &Addrs,
+    mode: CaptureMode,
 ) -> CaptureRecord {
     let decoded = decode_http_payload(&headers, &body, body.len());
     CaptureRecord::Http(Box::new(HttpCapture {
@@ -479,7 +509,7 @@ fn build_orphan_response_record(
         duration_ms: 0,
         request_size: 0,
         response_size: decoded.decoded_len as u64,
-        mode: CaptureMode::Tcpdump,
+        mode,
         decrypt: DecryptStatus::Decrypted,
         is_https: false,
         client_addr: Some(addrs.client.clone()),
@@ -494,6 +524,7 @@ fn build_mqtt_record(
     broker: &str,
     client_id: Option<&str>,
     outgoing: bool,
+    mode: CaptureMode,
 ) -> CaptureRecord {
     let (payload_text, is_text) = match &m.payload {
         Some(bytes) => match std::str::from_utf8(bytes) {
@@ -520,7 +551,7 @@ fn build_mqtt_record(
         dup: m.dup,
         payload: payload_text,
         payload_is_text: is_text,
-        mode: CaptureMode::Tcpdump,
+        mode,
         status_note: m
             .detail
             .clone()
@@ -902,6 +933,89 @@ mod tests {
         let more = vec![tcp_frame(DEVICE, SERVER, 51000, 443, 200, 0x18, &[0x17, 3, 3, 0, 4, 1, 2, 3, 4])];
         assert!(pipe.feed(&pcap_of(&more)).is_empty());
         assert_eq!(pipe.stats.tls_records, 1);
+    }
+
+    /// 构造带 SNI 的最小 ClientHello 字节（TLS 元数据/疑似 MQTT 标注测试共用）。
+    fn client_hello_bytes(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let mut sni_data = Vec::new();
+        sni_data.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        sni_data.push(0);
+        sni_data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(name);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_data);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = vec![0x01];
+        hs.push((body.len() >> 16) as u8);
+        hs.push((body.len() >> 8) as u8);
+        hs.push(body.len() as u8);
+        hs.extend_from_slice(&body);
+
+        let mut hello = vec![0x16, 0x03, 0x01];
+        hello.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&hs);
+        hello
+    }
+
+    #[test]
+    fn tls流_8883端口标注疑似mqtt_over_tls() {
+        let hello = client_hello_bytes("mqtt.example.com");
+        let packets = vec![tcp_frame(DEVICE, SERVER, 51001, 8883, 100, 0x18, &hello)];
+        let mut pipe = RootCapturePipeline::new(vec![1883]);
+        let records = pipe.feed(&pcap_of(&packets));
+        assert_eq!(records.len(), 1);
+        match &records[0] {
+            CaptureRecord::Tls(t) => {
+                assert!(t.note.as_deref().unwrap().contains("疑似 MQTT over TLS"));
+                // 红线不变：仍只记元数据不解密
+                assert_eq!(t.decrypt, DecryptStatus::NotViaProxy);
+            }
+            other => panic!("应为 TLS 元数据记录：{other:?}"),
+        }
+        // 443 端口无该标注（不误报）
+        let hello2 = client_hello_bytes("www.example.com");
+        let packets2 = vec![tcp_frame(DEVICE, SERVER, 51002, 443, 100, 0x18, &hello2)];
+        let mut pipe2 = RootCapturePipeline::new(vec![1883]);
+        let records2 = pipe2.feed(&pcap_of(&packets2));
+        match &records2[0] {
+            CaptureRecord::Tls(t) => {
+                assert!(!t.note.as_deref().unwrap().contains("疑似 MQTT over TLS"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn 文件回放模式_记录标注filereplay() {
+        let req = b"GET /replay HTTP/1.1\r\nHost: a.b\r\n\r\n";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let packets = vec![
+            tcp_frame(DEVICE, SERVER, 33010, 80, 10, 0x18, req),
+            tcp_frame(SERVER, DEVICE, 80, 33010, 20, 0x18, resp),
+            tcp_frame(SERVER, DEVICE, 80, 33010, 20, 0x11, b""),
+            tcp_frame(DEVICE, SERVER, 33010, 80, 10 + req.len() as u32, 0x10, b""),
+        ];
+        let mut pipe =
+            RootCapturePipeline::with_mode(vec![1883], CaptureMode::FileReplay);
+        let mut records = pipe.feed(&pcap_of(&packets));
+        records.extend(pipe.finish_all());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].mode(), CaptureMode::FileReplay);
+        assert_eq!(records[0].mode().label(), "文件回放");
     }
 
     #[test]
