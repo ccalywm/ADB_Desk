@@ -666,6 +666,136 @@ clippy 零新增；真机端到端实证：构造含 Authorization/Cookie 的 pc
 运行内存、高频请求 UI 响应、大量 MQTT 消息列表性能、Windows/macOS
 兼容性检查；更新全部项目文档。
 
+### 第十三阶段：设备发现与 UDP 救援（模块 M，规划 2026-12-24 用户提出，未开工）
+
+目标：解决**设备 adb 关闭时彻底失联**的运维痛点。现有模块（设备管理/
+文件/Logcat/网络监控/快捷操作）全部以 `adb devices` 能扫到设备为前提；
+adb 一关，ADB_Desk 对该设备完全无能为力。本阶段利用设备内 ITC 医护 App
+（`com.itc.medicalcare` 等，system uid）**自带的 UDP 广播管理协议**，
+在 adb 不可用时仍能发现设备并远程下发运维指令（开 adb / 改 IP / 重启），
+开 adb 后即可回到常规 ADB 流程。
+
+用户已确认两点（2026-12-24）：① 本功能**就是针对这个特定 App**，通用性
+不是问题（不做成通用能力，界面须明示适用边界）；② `ADBManager.
+openADBStartTimer()` 确实能打开 adb，是 App 的合规功能，**无需再反编译
+确认**。
+
+**协议规格（源：反编译 `com.itc.basemodule.receiver.UdpBroadcastThread`
++ 用户提供的 `com.itc.basemodule.constants.UDP` 常量。以下为实现依据，
+编码前不得凭记忆臆测，须逐条比对源码）：**
+
+- **端口**：设备 `init(16666)` 监听 UDP 16666；设备回发响应也发往
+  `255.255.255.255:16666`。桌面须 bind 16666 收发（同一端口）。
+- **ACTIONCODE 常量（五个，全部已确认）**：
+  `FIND_DEVICE="MedicalRequestNet"`、`OPEN_ADB="MedicalRequestOpenAdb"`、
+  `UPDATE_IP="MedicalModifyNet"`、`SEND_INFORMATION="MedicalRequestPlatformInfo"`、
+  `RESTART_DEVICE="MedicalRequestReboot"`。
+- **方向判别（关键易错点）**：命令与响应使用**同一个 ACTIONCODE**
+  （五个命令均如此——设备的响应报文里也写 `MedicalRequestNet` 等）。
+  区分方向**只看 `CMD` 字段**：设备端仅处理 `CMD: MedicalServer`
+  （`if (cmd.equals("MedicalServer"))`）；设备回发的响应一律
+  `CMD: MedicalClient`。故：发命令必带 `CMD: MedicalServer`，
+  收响应按 `CMD: MedicalClient` + ACTIONCODE 过滤（否则会把自己发的
+  广播回环误当设备响应）。
+- **报文骨架**：以 `ITC` 开头（`msg.startsWith("ITC")`）、`\r\n` 分行、
+  **第 2 行（index 1）必须是 `ACTIONCODE: <值>`**（解析循环内每轮都读
+  `stringArray[1]`，故首行须为占位行如 `ITC/1.1 200 OK`）。
+- **各命令的必需字段（缺字段 → 设备端 NPE 被 catch → 该监听线程 exit()
+  后重启，约 2 秒空窗，操作静默失效）**：
+  | 命令 | 必需字段 | 分支条件与副作用 |
+  |---|---|---|
+  | FIND_DEVICE | `DEVICE_TYPE: ANY` | `appType.equals(deviceType) \|\| deviceType.equals("ANY")`；deviceType 为 null 即 NPE，故必须显式发 ANY（或该设备确切 appType）。命中则广播回设备信息。**不重启** |
+  | OPEN_ADB | `PHYSICAL_ADDRESS: <MAC>` | 首项即 `physical_add_send.equals(本机MAC)`，null 时短路前就 NPE，故必须带。设备内部做 `:`→`-` 归一后比对。回执后调 openADBStartTimer()。**不重启** |
+  | UPDATE_IP | `PHYSICAL_ADDRESS_0: <MAC>` + `IP_0`/`MASK_0`/`GATEWAY_0`/`DNS_0` + `DEVICE_NAME` + `DEVICE_TYPE` | **比对的是 `physical_add`（来自 `PHYSICAL_ADDRESS_0:`），与 OPEN_ADB 的 `physical_add_send` 不是同一字段**——发错字段名即 NPE 静默失效。改完 IP 后 `finally { reboot() }`，**必然重启（异常路径也重启）** |
+  | RESTART_DEVICE | `PHYSICAL_ADDRESS: <MAC>`（或留空 = 全网生效） | `physical_add_send` 匹配或 null/empty → restartDevice() + reboot()。**必然重启** |
+  | SEND_INFORMATION | `PHYSICAL_ADDRESS:` + `PLATFORMIP:` + `HTTPPORT:` + `MQTTPORT:` + `MQTTNAME:` + `MQTTPASSWORD:` | 校验端口 0~65535 与 IPv4 合法性后写入 appCache 并 reboot()。**必然重启**；会改设备连接的平台地址与 MQTT 凭据 |
+- **`PLATFORMIP` 源码拼写 bug（无害，但须知）**：判断用
+  `contains("PLATFORMIP")`，截值却用 `"PLATFIRMIP: ".length()`——两字符串
+  长度同为 12，故按 `PLATFORMIP: x.x.x.x` 发送可正确解析。**不要"修正"
+  成 PLATFIRMIP**（那样 contains 判断不过）。
+- **FIND_DEVICE 响应格式**（`findDevice()` 拼装，设备发现的解析依据）：
+  `ITC/1.1 200 OK` / `ACTIONCODE: MedicalRequestNet` /
+  `REQUESTDESCRI: success` / `NETNUM: 1` / `CMD: MedicalClient` /
+  `DEVICE_NAME:` / `DEVICE_TYPE:` / `CHIP_INFORMATION:`(=Build model) /
+  **`IP_0:`(设备 IP)** / `MASK_0:` / `GATEWAY_0:` /
+  **`PHYSICAL_ADDRESS_0:`(设备 MAC)** / `DNS_0:` / `IP_1`~`DNS_1` 恒为 0 /
+  `Content-Length: 1` / `END`。
+- **发现流程是其余操作的硬前置**：adb 关闭时既无 IP 也无 MAC，而
+  OPEN_ADB/UPDATE_IP/RESTART_DEVICE 均需目标 MAC。FIND_DEVICE 响应中的
+  `PHYSICAL_ADDRESS_0` 即所需 MAC，`IP_0` 即随后 `adb connect <ip>:5555`
+  所需。实现时 MAC **原样回传**（不自行转换冒号/短横线，最稳妥）；
+  `UPDATE_IP` 的 `DEVICE_TYPE` **必须回显设备自己响应里的值**（设备用它
+  反查 activity，匹配不上会把 appType 写成 null）——因 FIND_DEVICE 已给出
+  该值，**无需 `AppType` 枚举源码**。
+- **安全属性**：设备端对 MAC 做相等校验，故带 MAC 的指令**只命中指定那一台**
+  （广播亦然）；`RESTART_DEVICE` 允许 MAC 留空 = 全网生效，UI 须明示并
+  默认不勾选。
+- **设备端为单例、字段跨包不复位**（可能残留上一次的值），故每包都要
+  显式带齐必需字段，不依赖残留状态。
+
+**里程碑拆分（按风险与依赖递进，每步独立验收）：**
+
+- **N1 协议验证 + 设备发现（FIND_DEVICE）**：**先脚本验证再编码**
+  （PowerShell `System.Net.Sockets.UdpClient` 或 nc，在 .9 真机上手工
+  bind 16666 → 广播发现包 → 确认收到响应并解析出 IP/MAC/名称/类型/机型；
+  logcat 过滤 tag `xunyou` 可确认包被正确接收解析——`receiveMsg()` 内
+  `Log.w("xunyou", ... msg:...)` 打印收到的完整报文）。**须实测确认的
+  两点**：① `UdpBroadcastThread` 是否 App 启动即常驻（决定救援前提：App
+  未装/未启动/被杀则全部失效，须写进界面能力边界）；② `appType` 是否可能
+  为 null（`init()` 用 `appCache.appType()` 去 `typeList` 匹配，匹配不上
+  则 `appType.equals(deviceType)` NPE → 发现无响应）。验证证据（原始收发
+  字节、logcat、解析结果）汇报用户后再落地为 Rust 服务 + UI 列表。
+- **N2 打开 ADB（OPEN_ADB）+ 自动连接**：带 MAC 下发 → 观察 `adb devices`
+  / `getprop service.adb.tcp.port` / `settings get global adb_enabled`
+  变化与时延；成功后自动 `adb connect <IP_0>:5555` 并跳转设备管理页。
+  **须实测确认**：`openADBStartTimer` 的 "StartTimer" 是否意味着**限时后
+  自动关闭 adb**——若是，须测出救援窗口时长，UI 提示"抓紧连接"并考虑
+  倒计时/自动 connect。（前提"能开 adb"已由用户确认，此处只测时长与时序）
+- **N3 改 IP（UPDATE_IP）+ 重启设备（RESTART_DEVICE）**：两者均**必然
+  重启设备**，Danger 二次确认须逐项回显（目标 MAC/IP、新 IP/掩码/网关/DNS、
+  "设备将立即重启"）；改 IP 须校验 IPv4 与掩码/网关同网段合法性（设备端
+  仅对 SEND_INFORMATION 校验端口，UPDATE_IP 无校验，错误配置会让设备
+  彻底失联——**这是本阶段最高风险操作**，须在 UI 强提示并支持"先记录
+  当前配置"以便回滚）。改 IP 后设备 IP 变化，原 `adb connect` 地址失效，
+  UI 须提示新地址。
+- **N4 下发平台信息（SEND_INFORMATION）**：**默认不做，待用户明确要求**。
+  改的是设备连接的平台 IP/HTTP 端口/MQTT 端口/**MQTT 账号密码**且必重启，
+  风险与影响面最大；常量已知但本阶段不实现（不堆砌代码原则）。
+
+**合规与安全约束（红线）：**
+- 不违反总指令红线：只从外部发 UDP 到 App 厂商**自带且预期响应**的协议
+  入口，不修改 App、不注入、不 Hook、不重打包 APK。性质等同"使用厂商
+  管理协议"，与现有 `settings put`、拉起官方 scrcpy.exe 同级。
+- 但本阶段能力**安全敏感度高于既有模块**（可远程改设备网络配置、远程
+  重启医疗终端、远程开启调试端口），故强制：所有下发操作二次确认
+  （AlertDialog Danger，列出目标设备与全部参数）、绝不静默发送、
+  发送与结果全部写 operation_log、界面常驻"ITC 专用协议，非通用能力"
+  与"App 未运行时救援无效"能力边界提示。
+- **新增依赖**：无需（`std::net::UdpSocket` 足够：`set_broadcast(true)`、
+  bind 16666、读超时）。若实现中发现需要新 crate，必须先询问用户。
+- Windows 防火墙：桌面 bind/接收 16666 广播响应可能需放行入站，实测确认
+  并写入文档；macOS/Linux 同网段广播行为差异需验证（约束：全平台兼容）。
+- 广播 `255.255.255.255` 仅同子网可达（当前 172.16.14.x 满足）；跨网段需
+  known-IP 单播或 directed broadcast，界面如实说明限制。
+- 与既有模块的关系：**不修改** 设备管理/快捷操作等已验收模块；发现到的
+  设备开 adb 后由 `adb connect` 接入既有 DeviceService 流程（复用，不另建
+  设备列表模型）。`domain/` 放协议模型与报文组包/解析（纯函数可单测），
+  `services/` 放 UDP 收发与超时/重试，`ui/pages/` 放页面（模块 M）。
+
+**验收标准：** 真机（ITC App 在跑）上发现流程能列出设备（IP/MAC/名称/
+类型/机型正确）；带 MAC 下发 OPEN_ADB 后设备 adb 真实可连（`adb connect`
+成功）；改 IP / 重启在真机上生效且二次确认与操作日志齐备；畸形/缺字段包
+不会导致设备端异常（实测确认 NPE 空窗行为并在实现中规避）；桌面 socket
+资源在页面关闭/应用退出时释放；1280×800 布局回归；Windows 实测 + macOS
+行为如实说明。
+
+**风险提示（写入文档，实施时须复核）：** ① 协议为**私有未公开**，App 升级
+可能变更字段/端口，须以实测为准并在文档标注协议来源与验证日期；
+② 报文**无鉴权、无校验位**，同网段任何人都能下发同样指令（含改 IP/重启）
+——这是 App 既有设计，ADB_Desk 不引入也不放大该风险，但界面须告知用户；
+③ 多台同型号设备同时应答时需按 MAC 去重；④ UPDATE_IP 配错网段会导致设备
+永久失联（需现场救砖），必须最强确认。
+
 ### 后续（暂不排期）
 
 - 模块 H：Android Studio 项目关联（解析 applicationId/namespace、关联包名过滤、一键装 APK）。
@@ -680,10 +810,15 @@ clippy 零新增；真机端到端实证：构造含 Authorization/Cookie 的 pc
 阶段二 → 阶段六(信息/终端)
 阶段二 → 阶段八(scrcpy)
 全部 → 阶段九(性能/跨平台) → 阶段十(API 调试) → 阶段十一(网络监控) → 阶段十二(整合优化)
+阶段二(设备/AdbService) → 阶段十三(设备发现/UDP 救援)
 ```
 
 阶段十与十一串行执行（用户指令：未经确认不得跳过阶段、改变顺序或合并
 阶段）；两者共享基础能力但模块独立。模块 H（项目关联）依赖阶段二、四、五。
+阶段十三（设备发现/UDP 救援）技术上仅依赖阶段二的 AdbService（开 adb 后
+`adb connect` 接入既有设备流程），业务上独立于 adb 通路（UDP 广播自成
+一路），可在阶段十二前后独立实施；其 N2~N4 存在真实设备重启风险，须在
+用户在场时实测。
 
 ## 总指令要点（2026-12-19 用户下达，全阶段适用）
 
