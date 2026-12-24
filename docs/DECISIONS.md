@@ -1192,3 +1192,42 @@
   新增 Root::persist_scrcpy_params、RootSnapshot.scrcpy_params、
   ScrcpyView::{activate,deactivate,apply_params}。单测 242/242（新增 3：
   no_audio 组装/默认不传/config 默认值与旧文件兼容）。
+
+## D-045 文件管理页样式配置 + 列表/宫格 + 栏宽拖拽 + 文本编辑保存回写（返工 R6 阶段 3）
+
+- **日期：** 2026-12-24（返工 R6 阶段 3，用户反馈第 7 点）
+- **问题：** 文件管理页本地栏固定占屏无法隐藏、设备端/本地只能列表展示、
+  左右栏宽不可调、txt 只能只读预览不能编辑搜索保存。
+- **备选方案：** 1) 保持固定布局只加文本编辑（否决：用户明确要求四项）；
+  2) **样式配置化 + 双视图 + 拖拽栏宽 + 内建搜索编辑器**（选定）。
+- **决定：** 方案 2，要点：
+  - **配置段 `[file_manager]`**：`FileManagerConfig { show_local_pane:
+    true, view_mode: List, local_pane_width: 480.0 }`，`FileViewMode`
+    snake_case（list/grid），`#[serde(default)]` 旧配置兼容；读取与拖拽
+    均钳制 240~720，渲染期再按可用宽度钳制（保留设备栏最小 280 + 分隔条 6）；
+  - **拖拽栏宽复用 M5 先例**：分隔条 `on_drag` 记录起点 x 与起始栏宽，
+    `on_drag_move` 只改内存 `local_pane_width`；`Root::save_on_close` 读
+    `FileBrowser::style()` 写入 `config.file_manager` 统一落盘（与
+    NetworkMonitorConfig 列宽同模式）；
+  - **列表 ↔ 宫格**：同一 `ListState` 虚拟列表按「行 × 列」渲染（宫格行高
+    = 92 + 8 间距），列数由 `grid_columns(栏宽)` 估算（最小格宽 96、间距 8，
+    扣除侧栏 220/折叠 48 与页面内边距 32）；布局键（是否宫格/列数/行数）
+    变化才重置 ListState；末行补空占位保持等宽；点击/选中/多选拖拽语义
+    与列表一致（复用 DeviceDragPayload / LocalDragPayload）；
+  - **文本编辑**：`TextareaState` + `searchable(true)`（gpui-kit 0.13.0
+    实际 API 核对：`InputBaseState<TextareaMode>` 内建搜索面板，Ctrl+F /
+    Cmd+F 或标题栏「搜索」按钮调 `open_search(false, cx)`）；内容含 NUL
+    回退只读 `Preview::Text`（避免二进制被破坏）；沿用 1MB 上限但**不截断**
+    （防止保存丢内容）；订阅 `InputEvent::Change` 维护 dirty 标志（不每帧
+    比对全文）；有未保存修改时关闭需二次确认；
+  - **保存回写**：本地 `std::fs::write`（background executor）；设备端写
+    临时文件（`temp_dir + pid + 毫秒`）→ `file_service::push_oneshot`
+    （`adb push`，argv 直传、60s 超时，仿 pull_oneshot）→ 删除临时文件；
+    **覆盖设备端文件前 AlertDialog 二次确认**（ButtonVariant::Danger，
+    约束 3.5-2）；成功后刷新对应目录列表并更新 original/dirty；
+  - **图片预览不重做**（已有实现保留）。
+- **影响：** `config.rs`（FileManagerConfig/FileViewMode + 兼容性单测）、
+  `services/file_service.rs`（push_oneshot）、`ui/pages/file_manager.rs`
+  （样式字段/栏宽拖拽/双视图/文本编辑器）、`ui/root.rs`（创建传样式与
+  侧栏折叠、save_on_close 落盘、toggle_sidebar 同步）。单测 245/245
+  （新增 3：配置默认值与旧文件兼容/本地栏宽度钳制/宫格列数计算）。

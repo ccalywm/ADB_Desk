@@ -275,6 +275,31 @@ impl FileManagerService {
         Ok(())
     }
 
+    /// 一次性推送本地文件到设备（返工 R6 阶段 3：文本编辑保存回写等
+    /// 小文件用，60s 超时，仿 pull_oneshot）。
+    /// 路径参数由 adb 自身解析（不经设备 shell），argv 直传。
+    pub async fn push_oneshot(
+        &self,
+        serial: &str,
+        local: &std::path::Path,
+        remote: &str,
+    ) -> Result<(), FileError> {
+        let remote = normalize_device_path(remote);
+        let local_str = local.to_string_lossy().to_string();
+        let output = self
+            .adb
+            .run_with(
+                Some(serial),
+                &["push", &local_str, &remote],
+                std::time::Duration::from_secs(60),
+            )
+            .await?;
+        if !output.success() {
+            return Err(FileError::device(&output.stderr, &output.stdout));
+        }
+        Ok(())
+    }
+
     /// 计算设备端文件 SHA-256（`sha256sum`，实测 toybox 自带）。
     pub async fn remote_sha256(&self, serial: &str, path: &str) -> Result<String, FileError> {
         let path = normalize_device_path(path);

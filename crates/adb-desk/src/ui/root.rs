@@ -974,6 +974,11 @@ impl Root {
             self.config.network_monitor.duration_width = cw.duration;
             self.config.network_monitor.size_width = cw.size;
         }
+        // 文件管理页样式（返工 R6 阶段 3：隐藏本地栏/视图模式/栏宽；
+        // 拖拽与切换只改内存，此处统一落盘）
+        if let Some(browser) = &self.file_browser {
+            self.config.file_manager = browser.read(cx).style();
+        }
         self.config.save();
     }
 
@@ -1052,11 +1057,15 @@ impl Root {
             let serial = self.selected_device_serial(cx);
             let file_service = self.file_service.clone();
             let transfers = self.transfer_center.clone();
+            let style = self.config.file_manager.clone();
+            let sidebar_collapsed = self.sidebar_collapsed;
             let browser = cx.new(|cx| {
                 crate::ui::pages::file_manager::FileBrowser::new(
                     file_service,
                     transfers,
                     serial,
+                    style,
+                    sidebar_collapsed,
                     window,
                     cx,
                 )
@@ -1319,6 +1328,11 @@ impl Root {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.config.sidebar_collapsed = self.sidebar_collapsed;
         self.config.save();
+        // 同步文件管理页（宫格列数估算依赖侧栏宽度）
+        if let Some(browser) = &self.file_browser {
+            let collapsed = self.sidebar_collapsed;
+            browser.update(cx, |browser, cx| browser.set_sidebar_collapsed(collapsed, cx));
+        }
         cx.notify();
     }
 

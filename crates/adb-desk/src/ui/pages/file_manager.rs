@@ -19,13 +19,13 @@ use std::sync::Arc;
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Subscription, Styled as _, Window, div, img,
-    list, px,
+    SharedString, StatefulInteractiveElement as _, Subscription, Styled as _, WeakEntity, Window,
+    div, img, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::AlertDialog;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -35,6 +35,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::config::{FileManagerConfig, FileViewMode};
 use crate::domain::file::{
     device_path_breadcrumbs, device_path_file_name, device_path_join, device_path_parent,
     format_unix_time, human_size, normalize_device_path, FileEntry, FileKind, LocalEntry,
@@ -58,6 +59,23 @@ const MAX_TEXT_PREVIEW: u64 = 1024 * 1024;
 /// 图片预览大小上限。
 const MAX_IMAGE_PREVIEW: u64 = 8 * 1024 * 1024;
 
+/// 本地栏宽度范围（px，返工 R6 阶段 3 左右栏宽拖拽）。
+const MIN_LOCAL_PANE_W: f32 = 240.0;
+const MAX_LOCAL_PANE_W: f32 = 720.0;
+/// 设备栏最小宽度（px，保证拖拽不把设备栏挤没）。
+const MIN_DEVICE_PANE_W: f32 = 280.0;
+/// 左右栏分隔条宽度（px）。
+const DIVIDER_WIDTH: f32 = 6.0;
+/// 页面左右内边距合计（p_4 两侧各 16px）。
+const PAGE_PADDING_X: f32 = 32.0;
+/// 左侧导航栏展开/折叠宽度（与 sidebar.rs / gpui-component 常量一致）。
+const SIDEBAR_EXPANDED_W: f32 = 220.0;
+const SIDEBAR_COLLAPSED_W: f32 = 48.0;
+/// 宫格视图：单格最小宽度 / 单格高度 / 行列间距（px）。
+const GRID_MIN_TILE_W: f32 = 96.0;
+const GRID_TILE_HEIGHT: f32 = 92.0;
+const GRID_GAP: f32 = 8.0;
+
 /// 排序字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SortField {
@@ -77,13 +95,72 @@ impl SortField {
     }
 }
 
+/// 文本编辑保存目标（返工 R6 阶段 3）。
+#[derive(Debug, Clone)]
+enum EditTarget {
+    Local(PathBuf),
+    Device { serial: String, remote: String },
+}
+
+impl EditTarget {
+    fn display(&self) -> String {
+        match self {
+            EditTarget::Local(path) => path.display().to_string(),
+            EditTarget::Device { serial, remote } => format!("[{serial}]:{remote}"),
+        }
+    }
+}
+
+/// 文本预览编辑状态（返工 R6 阶段 3）：txt 等文本文件可编辑、搜索、
+/// 保存回写（设备端覆盖前二次确认）。
+struct TextEditor {
+    name: String,
+    target: EditTarget,
+    /// 多行编辑状态（searchable(true) 启用内建搜索面板 Ctrl+F/Cmd+F）
+    state: Entity<TextareaState>,
+    /// 加载时的原始内容（保存成功后更新）
+    original: String,
+    /// 是否有未保存修改（订阅 Change 事件置位，避免每帧比对全文）
+    dirty: bool,
+    /// 正在保存（防重复提交）
+    saving: bool,
+    _sub: Subscription,
+}
+
 /// 文件预览状态（浮层展示）。
 enum Preview {
     None,
     Loading(String),
+    /// 只读文本结果（如 SHA-256 校验值）
     Text { name: String, content: SharedString },
+    /// 文本预览编辑（txt 等文本文件）
+    Editor(TextEditor),
     Image { name: String, image: Arc<Image> },
     Error { message: SharedString },
+}
+
+/// 左右栏宽拖拽进行中的状态（起点 x 与起始本地栏宽；同 network_monitor
+/// 的 ColResizeDragState 模式：拖拽中只更新内存，save_on_close 统一落盘）。
+#[derive(Debug, Clone, Copy)]
+struct PaneResizeDragState {
+    start_x: f32,
+    start_w: f32,
+}
+
+/// 左右栏宽拖拽负载（on_drag 类型标记）。
+#[derive(Clone, Copy)]
+struct PaneResizeDrag;
+
+/// 栏宽拖拽 ghost（gpui on_drag 要求 Render 实体；画一条主题色竖线）。
+struct PaneResizeGhost;
+
+impl Render for PaneResizeGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(2.))
+            .h(px(48.))
+            .bg(cx.theme().primary)
+    }
 }
 
 /// 拖拽负载：设备端条目（拖到本地栏 → 下载）。
@@ -178,6 +255,21 @@ pub struct FileBrowser {
     sort_field: SortField,
     dirs_first: bool,
 
+    // ---- 样式（返工 R6 阶段 3；save_on_close 统一落盘） ----
+    /// 是否显示本地文件栏
+    show_local_pane: bool,
+    /// 列表 / 宫格视图
+    view_mode: FileViewMode,
+    /// 本地栏宽度（px）
+    local_pane_width: f32,
+    /// 侧栏是否折叠（估算设备栏宽度 → 宫格列数）
+    sidebar_collapsed: bool,
+    /// 左右栏宽拖拽进行中状态
+    pane_resize: Option<PaneResizeDragState>,
+    /// 虚拟列表布局键（是否宫格 / 列数 / 行数），变化时重置 ListState
+    device_list_key: (bool, usize, usize),
+    local_list_key: (bool, usize, usize),
+
     /// 预览浮层
     preview: Preview,
 
@@ -190,6 +282,8 @@ impl FileBrowser {
         file_service: FileManagerService,
         transfers: Entity<TransferCenter>,
         serial: Option<String>,
+        style: FileManagerConfig,
+        sidebar_collapsed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -241,6 +335,13 @@ impl FileBrowser {
             show_hidden: false,
             sort_field: SortField::Name,
             dirs_first: true,
+            show_local_pane: style.show_local_pane,
+            view_mode: style.view_mode,
+            local_pane_width: clamp_local_pane_width(style.local_pane_width),
+            sidebar_collapsed,
+            pane_resize: None,
+            device_list_key: (false, 0, 0),
+            local_list_key: (false, 0, 0),
             preview: Preview::None,
             _subs: Vec::new(),
         };
@@ -329,6 +430,38 @@ impl FileBrowser {
             self.serial = serial;
             self.reload_device(cx);
         }
+    }
+
+    /// 同步侧栏折叠状态（Root::toggle_sidebar 调用；仅影响宫格列数估算）。
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed != collapsed {
+            self.sidebar_collapsed = collapsed;
+            cx.notify();
+        }
+    }
+
+    /// 当前样式快照（Root::save_on_close 读取后写入 [file_manager] 配置）。
+    pub fn style(&self) -> FileManagerConfig {
+        FileManagerConfig {
+            show_local_pane: self.show_local_pane,
+            view_mode: self.view_mode,
+            local_pane_width: self.local_pane_width,
+        }
+    }
+
+    /// 切换显示/隐藏本地文件栏（拖拽/切换只改内存，save_on_close 统一落盘）。
+    fn toggle_local_pane(&mut self, cx: &mut Context<Self>) {
+        self.show_local_pane = !self.show_local_pane;
+        cx.notify();
+    }
+
+    /// 列表 ↔ 宫格视图切换（设备栏与本地栏同时生效）。
+    fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+        self.view_mode = match self.view_mode {
+            FileViewMode::List => FileViewMode::Grid,
+            FileViewMode::Grid => FileViewMode::List,
+        };
+        cx.notify();
     }
 
     // ---- 数据加载 ----
@@ -573,7 +706,7 @@ impl FileBrowser {
                     }
                     _ => {
                         let entry = entry.clone();
-                        self.open_local_preview(entry, cx);
+                        self.open_local_preview(entry, window, cx);
                     }
                 }
                 return;
@@ -1276,14 +1409,23 @@ impl FileBrowser {
             let remote = device_path_join(&self.device_path, &entry.name);
             let service = self.file_service.clone();
             let name = entry.name.clone();
+            let serial_for_edit = serial.clone();
+            let remote_for_edit = remote.clone();
             cx.spawn(async move |this, cx| {
                 let result = service.read_remote_text(&serial, &remote).await;
-                let _ = this.update(cx, |browser, cx| {
+                // 异步回调需要 window 创建编辑器状态（KI-029：update_in 仅用于 spawn 内）
+                let _ = this.update_in(cx, |browser, window, cx| {
                     match result {
-                        Ok(text) => browser.preview = Preview::Text {
+                        Ok(text) => browser.open_text_editor(
                             name,
-                            content: truncate_preview(&text).into(),
-                        },
+                            EditTarget::Device {
+                                serial: serial_for_edit,
+                                remote: remote_for_edit,
+                            },
+                            text,
+                            window,
+                            cx,
+                        ),
                         Err(err) => browser.preview = Preview::Error {
                             message: err.to_string().into(),
                         },
@@ -1306,7 +1448,7 @@ impl FileBrowser {
         }
     }
 
-    fn open_local_preview(&mut self, entry: LocalEntry, cx: &mut Context<Self>) {
+    fn open_local_preview(&mut self, entry: LocalEntry, window: &mut Window, cx: &mut Context<Self>) {
         let path = entry.path.clone();
         let name = entry.name.clone();
         let size = entry.size;
@@ -1333,10 +1475,13 @@ impl FileBrowser {
         } else if size <= MAX_TEXT_PREVIEW {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    self.preview = Preview::Text {
+                    self.open_text_editor(
                         name,
-                        content: truncate_preview(&text).into(),
-                    };
+                        EditTarget::Local(path),
+                        text,
+                        window,
+                        cx,
+                    );
                 }
                 Err(err) => {
                     self.preview = Preview::Error {
@@ -1351,6 +1496,239 @@ impl FileBrowser {
             };
             cx.notify();
         }
+    }
+
+    /// 打开文本预览编辑（返工 R6 阶段 3）：含 NUL 字节视为二进制，
+    /// 回退只读文本展示（避免编辑保存破坏原始字节）。
+    fn open_text_editor(
+        &mut self,
+        name: String,
+        target: EditTarget,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.contains('\0') {
+            tracing::info!("文本预览回退只读（含 NUL 字节，疑似二进制）：{name}");
+            self.preview = Preview::Text {
+                name,
+                content: truncate_preview(&text).into(),
+            };
+            return;
+        }
+        let initial = text.clone();
+        let state = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .placeholder("文件内容为空")
+                .searchable(true);
+            s.set_value(initial, window, cx);
+            s
+        });
+        // 订阅 Change 事件维护 dirty 标志（避免每帧比对全文）
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            |this: &mut Self,
+            _input: &Entity<TextareaState>,
+            ev: &InputEvent,
+            _window,
+            cx| {
+                if matches!(ev, InputEvent::Change) {
+                    if let Preview::Editor(editor) = &mut this.preview {
+                        if !editor.dirty {
+                            editor.dirty = true;
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        );
+        tracing::info!(
+            "打开文本预览编辑：{name}（目标 {}，{} 字符）",
+            target.display(),
+            text.chars().count()
+        );
+        self.preview = Preview::Editor(TextEditor {
+            name,
+            target,
+            state,
+            original: text,
+            dirty: false,
+            saving: false,
+            _sub: sub,
+        });
+    }
+
+    /// 保存按钮入口：本地直接保存；设备端覆盖前 AlertDialog 二次确认
+    /// （覆盖设备文件属破坏性写操作，约束 3.5-2）。
+    fn request_save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (target, name, saving) = match &self.preview {
+            Preview::Editor(ed) => (ed.target.clone(), ed.name.clone(), ed.saving),
+            _ => return,
+        };
+        if saving {
+            return;
+        }
+        match target {
+            EditTarget::Local(_) => self.perform_save_editor(cx),
+            EditTarget::Device { remote, .. } => {
+                let this = cx.weak_entity();
+                let danger = cx.theme().danger;
+                window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                    let this = this.clone();
+                    let remote = remote.clone();
+                    let name = name.clone();
+                    alert
+                        .title("保存并覆盖设备文件？")
+                        .width(px(480.))
+                        .child(
+                            Label::new(format!(
+                                "将用编辑后的内容覆盖设备端文件：\n{remote}（{name}）"
+                            ))
+                            .text_sm()
+                            .text_color(danger),
+                        )
+                        .description("覆盖后原内容不可恢复，请确认。")
+                        .show_cancel(true)
+                        .ok_text("确认覆盖")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("取消")
+                        .on_ok(move |_, _, cx| {
+                            let _ = this.update(cx, |browser, cx| {
+                                browser.perform_save_editor(cx);
+                            });
+                            true
+                        })
+                });
+            }
+        }
+    }
+
+    /// 执行保存：本地 std::fs::write；设备端写临时文件后 push_oneshot。
+    fn perform_save_editor(&mut self, cx: &mut Context<Self>) {
+        let (target, content) = match &mut self.preview {
+            Preview::Editor(ed) if !ed.saving => {
+                ed.saving = true;
+                let content = ed.state.read(cx).value().to_string();
+                (ed.target.clone(), content)
+            }
+            _ => return,
+        };
+        cx.notify();
+        let service = self.file_service.clone();
+        cx.spawn(async move |this, cx| {
+            let result: Result<(), String> = match &target {
+                EditTarget::Local(path) => {
+                    let path = path.clone();
+                    let bytes = content.clone().into_bytes();
+                    cx.background_executor()
+                        .spawn(async move {
+                            std::fs::write(&path, bytes)
+                                .map_err(|err| format!("写入本地文件失败：{err}"))
+                        })
+                        .await
+                }
+                EditTarget::Device { serial, remote } => {
+                    let serial = serial.clone();
+                    let remote = remote.clone();
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let tmp = std::env::temp_dir().join(format!(
+                        "adbdesk_edit_{}_{stamp}.tmp",
+                        std::process::id()
+                    ));
+                    let tmp_for_write = tmp.clone();
+                    let bytes = content.clone().into_bytes();
+                    let written = cx
+                        .background_executor()
+                        .spawn(async move {
+                            std::fs::write(&tmp_for_write, bytes)
+                                .map_err(|err| format!("写入临时文件失败：{err}"))
+                        })
+                        .await;
+                    let result = match written {
+                        Ok(()) => service
+                            .push_oneshot(&serial, &tmp, &remote)
+                            .await
+                            .map_err(|err| err.to_string()),
+                        Err(err) => Err(err),
+                    };
+                    let _ = std::fs::remove_file(&tmp);
+                    result
+                }
+            };
+            let target_display = target.display();
+            let _ = this.update_in(cx, move |browser, window, cx| {
+                match &result {
+                    Ok(()) => {
+                        tracing::info!("文本编辑保存成功：{target_display}");
+                        if let Preview::Editor(ed) = &mut browser.preview {
+                            ed.saving = false;
+                            ed.dirty = false;
+                            ed.original = content;
+                        }
+                        crate::services::operation_log::notify_success(
+                            window,
+                            cx,
+                            format!("已保存：{target_display}"),
+                        );
+                        match &target {
+                            EditTarget::Local(_) => browser.reload_local(),
+                            EditTarget::Device { .. } => browser.reload_device(cx),
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("文本编辑保存失败：{target_display}：{err}");
+                        if let Preview::Editor(ed) = &mut browser.preview {
+                            ed.saving = false;
+                        }
+                        crate::services::operation_log::notify_error(
+                            window,
+                            cx,
+                            format!("保存失败：{err}"),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 关闭预览浮层入口：文本编辑有未保存修改时二次确认，其余直接关闭。
+    fn request_close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty = match &self.preview {
+            Preview::Editor(ed) => ed.dirty,
+            _ => false,
+        };
+        if !dirty {
+            self.close_preview(cx);
+            return;
+        }
+        let this = cx.weak_entity();
+        let danger = cx.theme().danger;
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let this = this.clone();
+            alert
+                .title("放弃未保存的修改？")
+                .width(px(440.))
+                .child(
+                    Label::new("当前文本有未保存的修改，关闭后修改将丢失。")
+                        .text_sm()
+                        .text_color(danger),
+                )
+                .description("如需保留请先点击「保存」。")
+                .show_cancel(true)
+                .ok_text("放弃修改")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("继续编辑")
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |browser, cx| browser.close_preview(cx));
+                    true
+                })
+        });
     }
 
     fn set_image_preview(
@@ -1413,6 +1791,65 @@ impl FileBrowser {
                 .collect()
         }
     }
+}
+
+/// 本地栏宽度钳制（防拖没或拖爆；配置读取侧同样过钳制）。
+fn clamp_local_pane_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_LOCAL_PANE_W, MAX_LOCAL_PANE_W)
+    } else {
+        crate::config::FileManagerConfig::default().local_pane_width
+    }
+}
+
+/// 宫格视图列数：按栏宽与单格最小宽度计算（减去滚动条/内边距余量）。
+fn grid_columns(pane_width: f32) -> usize {
+    let usable = (pane_width - 14.0).max(0.0);
+    (((usable + GRID_GAP) / (GRID_MIN_TILE_W + GRID_GAP)).floor() as usize).max(1)
+}
+
+/// 左右栏分隔条（返工 R6 阶段 3，复用 network_monitor 的 col_resize_handle
+/// 模式：拖拽中只更新内存宽度，save_on_close 统一落盘）。
+fn pane_resize_handle(
+    weak: WeakEntity<FileBrowser>,
+    start_w: f32,
+    line_color: gpui::Hsla,
+) -> gpui::AnyElement {
+    let weak_start = weak.clone();
+    let weak_move = weak;
+    h_flex()
+        .id("fm-pane-resize")
+        .w(px(DIVIDER_WIDTH))
+        .h_full()
+        .flex_none()
+        .items_stretch()
+        .justify_center()
+        .cursor_col_resize()
+        .on_drag(PaneResizeDrag, move |_value, point, _window, cx| {
+            let _ = weak_start.update(cx, |view, cx| {
+                view.pane_resize = Some(PaneResizeDragState {
+                    start_x: f32::from(point.x),
+                    start_w,
+                });
+                cx.notify();
+            });
+            cx.new(|_| PaneResizeGhost)
+        })
+        .on_drag_move::<PaneResizeDrag>(move |event, _window, cx| {
+            let mouse_x = f32::from(event.event.position.x);
+            let _ = weak_move.update(cx, |view, cx| {
+                let Some(state) = view.pane_resize else {
+                    return;
+                };
+                let clamped = clamp_local_pane_width(state.start_w + (mouse_x - state.start_x));
+                if (clamped - view.local_pane_width).abs() > 0.5 {
+                    view.local_pane_width = clamped;
+                    cx.notify();
+                }
+            });
+        })
+        .child(div().w(px(1.)).h_full().bg(line_color))
+        .into_any_element()
 }
 
 /// 收集本地常用位置：程序目录 + 用户目录（桌面/文档/下载/主目录）+ Windows 盘符。
@@ -1586,7 +2023,7 @@ fn sort_cmp_local(
 }
 
 impl Render for FileBrowser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_bg = cx.theme().background;
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
@@ -1603,14 +2040,73 @@ impl Render for FileBrowser {
         let device_entries = self.visible_device_entries(cx);
         let local_entries = self.visible_local_entries(cx);
 
-        // 同步行数（虚拟列表）
-        if self.device_list.item_count() != device_entries.len() {
+        // ---- 布局计算（返工 R6 阶段 3：隐藏本地栏 / 栏宽拖拽 / 宫格列数） ----
+        let show_local_pane = self.show_local_pane;
+        let is_grid = self.view_mode == FileViewMode::Grid;
+        let win_w = f32::from(window.viewport_size().width);
+        let sidebar_w = if self.sidebar_collapsed {
+            SIDEBAR_COLLAPSED_W
+        } else {
+            SIDEBAR_EXPANDED_W
+        };
+        let content_w = (win_w - sidebar_w - PAGE_PADDING_X).max(200.0);
+        // 渲染期按可用宽度钳制（持久化值本身不改，窗口恢复后还原）
+        let local_pane_w = if show_local_pane {
+            let max_by_content = (content_w - MIN_DEVICE_PANE_W - DIVIDER_WIDTH)
+                .clamp(MIN_LOCAL_PANE_W, MAX_LOCAL_PANE_W);
+            self.local_pane_width
+                .clamp(MIN_LOCAL_PANE_W, max_by_content)
+        } else {
+            0.0
+        };
+        let device_pane_w = if show_local_pane {
+            (content_w - local_pane_w - DIVIDER_WIDTH).max(120.0)
+        } else {
+            content_w
+        };
+        let device_cols = if is_grid {
+            grid_columns(device_pane_w)
+        } else {
+            1
+        };
+        let local_cols = if is_grid {
+            grid_columns(local_pane_w)
+        } else {
+            1
+        };
+        let device_row_count = if is_grid {
+            device_entries.len().div_ceil(device_cols.max(1))
+        } else {
+            device_entries.len()
+        };
+        let local_row_count = if is_grid {
+            local_entries.len().div_ceil(local_cols.max(1))
+        } else {
+            local_entries.len()
+        };
+
+        // 同步虚拟列表布局（视图模式/列数/行数变化时重置）
+        let device_key = (is_grid, device_cols, device_row_count);
+        if self.device_list_key != device_key {
+            let row_h = if is_grid {
+                GRID_TILE_HEIGHT + GRID_GAP
+            } else {
+                ROW_HEIGHT
+            };
             self.device_list
-                .reset_with_uniform_height(device_entries.len(), px(ROW_HEIGHT));
+                .reset_with_uniform_height(device_row_count, px(row_h));
+            self.device_list_key = device_key;
         }
-        if self.local_list.item_count() != local_entries.len() {
+        let local_key = (is_grid, local_cols, local_row_count);
+        if self.local_list_key != local_key {
+            let row_h = if is_grid {
+                GRID_TILE_HEIGHT + GRID_GAP
+            } else {
+                ROW_HEIGHT
+            };
             self.local_list
-                .reset_with_uniform_height(local_entries.len(), px(ROW_HEIGHT));
+                .reset_with_uniform_height(local_row_count, px(row_h));
+            self.local_list_key = local_key;
         }
 
         let weak = cx.weak_entity();
@@ -1642,90 +2138,181 @@ impl Render for FileBrowser {
             // 故在 render 主体（可变借用内）先克隆选中集供行渲染判断。
             let device_selected = self.device_selected.clone();
 
-            let device_list = list(self.device_list.clone(), move |ix, _window, _cx| {
-                let Some(entry) = device_rows.get(ix) else {
-                    return div().into_any_element();
-                };
-                let name = entry.name.clone();
-                let selected = device_selected.contains(&name);
-                let is_dir = entry.kind == FileKind::Dir;
-                let size_text = if is_dir {
-                    String::new()
-                } else {
-                    human_size(entry.size)
-                };
-                let modified = entry.modified.clone();
-                let icon_color = if is_dir {
-                    dir_icon_color
-                } else {
-                    // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
-                    std::path::Path::new(&name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .and_then(crate::ui::icon_colors::color_for_extension)
-                        .unwrap_or(muted_fg)
-                };
-
-                let click_weak = weak_rows.clone();
-                let click_name = name.clone();
-                // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带**全部**
-                // 选中条目；否则只带当前行。此前恒为单条目导致多选拖拽只传第一个。
-                let drag_payload = if device_selected.len() > 1 && device_selected.contains(&name) {
-                    let mut remote_paths = Vec::new();
-                    let mut is_dirs = Vec::new();
-                    for e in device_rows.iter().filter(|e| device_selected.contains(&e.name)) {
-                        remote_paths.push(device_path_join(&device_base_path, &e.name));
-                        is_dirs.push(e.kind == FileKind::Dir);
+            let device_list = if is_grid {
+                let grid_rows = device_rows.clone();
+                let grid_selected = device_selected.clone();
+                let grid_base = device_base_path.clone();
+                let grid_cols = device_cols.max(1);
+                let grid_weak = weak_rows.clone();
+                list(self.device_list.clone(), move |ix, _window, _cx| {
+                    let start = ix.saturating_mul(grid_cols);
+                    if start >= grid_rows.len() {
+                        return div().into_any_element();
                     }
-                    DeviceDragPayload { remote_paths, is_dirs }
-                } else {
-                    DeviceDragPayload {
-                        remote_paths: vec![device_path_join(&device_base_path, &name)],
-                        is_dirs: vec![is_dir],
+                    let end = (start + grid_cols).min(grid_rows.len());
+                    let mut row = h_flex().w_full().gap_2().items_start().px_2();
+                    for entry in &grid_rows[start..end] {
+                        let name = entry.name.clone();
+                        let selected = grid_selected.contains(&name);
+                        let is_dir = entry.kind == FileKind::Dir;
+                        let icon_color = if is_dir {
+                            dir_icon_color
+                        } else {
+                            // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
+                            std::path::Path::new(&name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .and_then(crate::ui::icon_colors::color_for_extension)
+                                .unwrap_or(muted_fg)
+                        };
+                        let click_weak = grid_weak.clone();
+                        let click_name = name.clone();
+                        // 多选拖拽（返工 G2）：负载携带全部选中条目
+                        let drag_payload =
+                            if grid_selected.len() > 1 && grid_selected.contains(&name) {
+                                let mut remote_paths = Vec::new();
+                                let mut is_dirs = Vec::new();
+                                for e in grid_rows.iter().filter(|e| grid_selected.contains(&e.name)) {
+                                    remote_paths.push(device_path_join(&grid_base, &e.name));
+                                    is_dirs.push(e.kind == FileKind::Dir);
+                                }
+                                DeviceDragPayload { remote_paths, is_dirs }
+                            } else {
+                                DeviceDragPayload {
+                                    remote_paths: vec![device_path_join(&grid_base, &name)],
+                                    is_dirs: vec![is_dir],
+                                }
+                            };
+                        let size_text = if is_dir {
+                            String::new()
+                        } else {
+                            human_size(entry.size)
+                        };
+                        row = row.child(
+                            v_flex()
+                                .id(SharedString::from(format!("dev-grid-{name}")))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(GRID_TILE_HEIGHT))
+                                .p_2()
+                                .gap_1()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(selected, |this| this.bg(accent))
+                                .hover(move |style| style.bg(muted_bg))
+                                .on_click(move |event, window, cx| {
+                                    let _ = click_weak.update(cx, |browser, cx| {
+                                        browser.device_click(click_name.clone(), event, window, cx)
+                                    });
+                                })
+                                .on_drag(
+                                    drag_payload,
+                                    move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                                )
+                                .child(
+                                    Icon::new(kind_icon(entry.kind))
+                                        .size(px(28.))
+                                        .text_color(icon_color),
+                                )
+                                .child(Label::new(name).text_xs().w_full().truncate())
+                                .child(Label::new(size_text).text_xs().text_color(muted_fg)),
+                        );
                     }
-                };
+                    // 补齐末行空位，保持各列等宽
+                    for _ in end..(start + grid_cols) {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    row.into_any_element()
+                })
+                .size_full()
+            } else {
+                list(self.device_list.clone(), move |ix, _window, _cx| {
+                    let Some(entry) = device_rows.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    let name = entry.name.clone();
+                    let selected = device_selected.contains(&name);
+                    let is_dir = entry.kind == FileKind::Dir;
+                    let size_text = if is_dir {
+                        String::new()
+                    } else {
+                        human_size(entry.size)
+                    };
+                    let modified = entry.modified.clone();
+                    let icon_color = if is_dir {
+                        dir_icon_color
+                    } else {
+                        // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
+                        std::path::Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(crate::ui::icon_colors::color_for_extension)
+                            .unwrap_or(muted_fg)
+                    };
 
-                h_flex()
-                    .id(SharedString::from(format!("dev-row-{name}")))
-                    .h(px(ROW_HEIGHT))
-                    .w_full()
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(accent))
-                    .on_click(move |event, window, cx| {
-                        let _ = click_weak.update(cx, |browser, cx| {
-                            browser.device_click(click_name.clone(), event, window, cx)
-                        });
-                    })
-                    // 拖拽设备条目 → 可拖到本地栏下载（预览实体直接克隆负载）
-                    .on_drag(
-                        drag_payload,
-                        move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
-                    )
-                    .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
-                    .child(
-                        Label::new(name)
-                            .text_sm()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(Label::new(size_text).text_xs().text_color(muted_fg))
-                    .child(
-                        Label::new(modified)
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .w(px(120.)),
-                    )
-                    .into_any_element()
-            })
-            .size_full();
+                    let click_weak = weak_rows.clone();
+                    let click_name = name.clone();
+                    // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带**全部**
+                    // 选中条目；否则只带当前行。此前恒为单条目导致多选拖拽只传第一个。
+                    let drag_payload = if device_selected.len() > 1 && device_selected.contains(&name) {
+                        let mut remote_paths = Vec::new();
+                        let mut is_dirs = Vec::new();
+                        for e in device_rows.iter().filter(|e| device_selected.contains(&e.name)) {
+                            remote_paths.push(device_path_join(&device_base_path, &e.name));
+                            is_dirs.push(e.kind == FileKind::Dir);
+                        }
+                        DeviceDragPayload { remote_paths, is_dirs }
+                    } else {
+                        DeviceDragPayload {
+                            remote_paths: vec![device_path_join(&device_base_path, &name)],
+                            is_dirs: vec![is_dir],
+                        }
+                    };
+
+                    h_flex()
+                        .id(SharedString::from(format!("dev-row-{name}")))
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(selected, |this| this.bg(accent))
+                        .on_click(move |event, window, cx| {
+                            let _ = click_weak.update(cx, |browser, cx| {
+                                browser.device_click(click_name.clone(), event, window, cx)
+                            });
+                        })
+                        // 拖拽设备条目 → 可拖到本地栏下载（预览实体直接克隆负载）
+                        .on_drag(
+                            drag_payload,
+                            move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                        )
+                        .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
+                        .child(
+                            Label::new(name)
+                                .text_sm()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(Label::new(size_text).text_xs().text_color(muted_fg))
+                        .child(
+                            Label::new(modified)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .w(px(120.)),
+                        )
+                        .into_any_element()
+                })
+                .size_full()
+            };
 
             v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(200.))
                 .h_full()
                 .border_1()
                 .border_color(border)
@@ -2036,88 +2623,174 @@ impl Render for FileBrowser {
             // 选中集快照（同设备面板理由，KI-011）
             let local_selected = self.local_selected.clone();
 
-            let local_list = list(self.local_list.clone(), move |ix, _window, _cx| {
-                let Some(entry) = local_rows.get(ix) else {
-                    return div().into_any_element();
-                };
-                let name = entry.name.clone();
-                let selected = local_selected.contains(&name);
-                let is_dir = entry.kind == FileKind::Dir;
-                let size_text = if is_dir {
-                    String::new()
-                } else {
-                    human_size(entry.size)
-                };
-                let modified = format_unix_time(entry.modified_unix);
-                let icon_color = if is_dir {
-                    dir_icon_color
-                } else {
-                    // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
-                    std::path::Path::new(&name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .and_then(crate::ui::icon_colors::color_for_extension)
-                        .unwrap_or(muted_fg)
-                };
-
-                let click_weak = weak_rows.clone();
-                let click_name = name.clone();
-                // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带全部选中条目
-                let drag_payload = if local_selected.len() > 1 && local_selected.contains(&name) {
-                    LocalDragPayload {
-                        local_paths: local_rows
-                            .iter()
-                            .filter(|e| local_selected.contains(&e.name))
-                            .map(|e| e.path.clone())
-                            .collect(),
+            let local_list = if is_grid {
+                let grid_rows = local_rows.clone();
+                let grid_selected = local_selected.clone();
+                let grid_cols = local_cols.max(1);
+                let grid_weak = weak_rows.clone();
+                list(self.local_list.clone(), move |ix, _window, _cx| {
+                    let start = ix.saturating_mul(grid_cols);
+                    if start >= grid_rows.len() {
+                        return div().into_any_element();
                     }
-                } else {
-                    LocalDragPayload {
-                        local_paths: vec![entry.path.clone()],
+                    let end = (start + grid_cols).min(grid_rows.len());
+                    let mut row = h_flex().w_full().gap_2().items_start().px_2();
+                    for entry in &grid_rows[start..end] {
+                        let name = entry.name.clone();
+                        let selected = grid_selected.contains(&name);
+                        let is_dir = entry.kind == FileKind::Dir;
+                        let icon_color = if is_dir {
+                            dir_icon_color
+                        } else {
+                            std::path::Path::new(&name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .and_then(crate::ui::icon_colors::color_for_extension)
+                                .unwrap_or(muted_fg)
+                        };
+                        let click_weak = grid_weak.clone();
+                        let click_name = name.clone();
+                        let drag_payload =
+                            if grid_selected.len() > 1 && grid_selected.contains(&name) {
+                                LocalDragPayload {
+                                    local_paths: grid_rows
+                                        .iter()
+                                        .filter(|e| grid_selected.contains(&e.name))
+                                        .map(|e| e.path.clone())
+                                        .collect(),
+                                }
+                            } else {
+                                LocalDragPayload {
+                                    local_paths: vec![entry.path.clone()],
+                                }
+                            };
+                        let size_text = if is_dir {
+                            String::new()
+                        } else {
+                            human_size(entry.size)
+                        };
+                        row = row.child(
+                            v_flex()
+                                .id(SharedString::from(format!("loc-grid-{name}")))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(GRID_TILE_HEIGHT))
+                                .p_2()
+                                .gap_1()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(selected, |this| this.bg(accent))
+                                .hover(move |style| style.bg(muted_bg))
+                                .on_click(move |event, window, cx| {
+                                    let _ = click_weak.update(cx, |browser, cx| {
+                                        browser.local_click(click_name.clone(), event, window, cx)
+                                    });
+                                })
+                                .on_drag(
+                                    drag_payload,
+                                    move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                                )
+                                .child(
+                                    Icon::new(kind_icon(entry.kind))
+                                        .size(px(28.))
+                                        .text_color(icon_color),
+                                )
+                                .child(Label::new(name).text_xs().w_full().truncate())
+                                .child(Label::new(size_text).text_xs().text_color(muted_fg)),
+                        );
                     }
-                };
+                    for _ in end..(start + grid_cols) {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    row.into_any_element()
+                })
+                .size_full()
+            } else {
+                list(self.local_list.clone(), move |ix, _window, _cx| {
+                    let Some(entry) = local_rows.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    let name = entry.name.clone();
+                    let selected = local_selected.contains(&name);
+                    let is_dir = entry.kind == FileKind::Dir;
+                    let size_text = if is_dir {
+                        String::new()
+                    } else {
+                        human_size(entry.size)
+                    };
+                    let modified = format_unix_time(entry.modified_unix);
+                    let icon_color = if is_dir {
+                        dir_icon_color
+                    } else {
+                        // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
+                        std::path::Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(crate::ui::icon_colors::color_for_extension)
+                            .unwrap_or(muted_fg)
+                    };
 
-                h_flex()
-                    .id(SharedString::from(format!("loc-row-{name}")))
-                    .h(px(ROW_HEIGHT))
-                    .w_full()
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(accent))
-                    .on_click(move |event, window, cx| {
-                        let _ = click_weak.update(cx, |browser, cx| {
-                            browser.local_click(click_name.clone(), event, window, cx)
-                        });
-                    })
-                    // 拖拽本地条目 → 可拖到设备栏上传（预览实体直接克隆负载）
-                    .on_drag(
-                        drag_payload,
-                        move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
-                    )
-                    .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
-                    .child(
-                        Label::new(name)
-                            .text_sm()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(Label::new(size_text).text_xs().text_color(muted_fg))
-                    .child(
-                        Label::new(modified)
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .w(px(120.)),
-                    )
-                    .into_any_element()
-            })
-            .size_full();
+                    let click_weak = weak_rows.clone();
+                    let click_name = name.clone();
+                    // 多选拖拽（返工 G2）：当前行属于多选集时，负载携带全部选中条目
+                    let drag_payload = if local_selected.len() > 1 && local_selected.contains(&name) {
+                        LocalDragPayload {
+                            local_paths: local_rows
+                                .iter()
+                                .filter(|e| local_selected.contains(&e.name))
+                                .map(|e| e.path.clone())
+                                .collect(),
+                        }
+                    } else {
+                        LocalDragPayload {
+                            local_paths: vec![entry.path.clone()],
+                        }
+                    };
+
+                    h_flex()
+                        .id(SharedString::from(format!("loc-row-{name}")))
+                        .h(px(ROW_HEIGHT))
+                        .w_full()
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(selected, |this| this.bg(accent))
+                        .on_click(move |event, window, cx| {
+                            let _ = click_weak.update(cx, |browser, cx| {
+                                browser.local_click(click_name.clone(), event, window, cx)
+                            });
+                        })
+                        // 拖拽本地条目 → 可拖到设备栏上传（预览实体直接克隆负载）
+                        .on_drag(
+                            drag_payload,
+                            move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
+                        )
+                        .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
+                        .child(
+                            Label::new(name)
+                                .text_sm()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(Label::new(size_text).text_xs().text_color(muted_fg))
+                        .child(
+                            Label::new(modified)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .w(px(120.)),
+                        )
+                        .into_any_element()
+                })
+                .size_full()
+            };
 
             v_flex()
-                .flex_1()
-                .min_w_0()
+                .w(px(local_pane_w))
+                .flex_none()
                 .h_full()
                 .border_1()
                 .border_color(border)
@@ -2406,6 +3079,8 @@ impl Render for FileBrowser {
             let weak_hidden = weak.clone();
             let weak_sort = weak.clone();
             let weak_download = weak.clone();
+            let weak_toggle_local = weak.clone();
+            let weak_toggle_view = weak.clone();
             h_flex()
                 .w_full()
                 .gap_2()
@@ -2425,6 +3100,38 @@ impl Render for FileBrowser {
                         }),
                 )
                 .child(div().flex_1())
+                // 返工 R6 阶段 3：显示/隐藏本地文件栏
+                .child(
+                    Button::new("toggle-local-pane")
+                        .small()
+                        .ghost()
+                        .icon(IconName::PanelLeft)
+                        .label(if show_local_pane {
+                            "隐藏本地栏"
+                        } else {
+                            "显示本地栏"
+                        })
+                        .tooltip("切换本地文件栏显示/隐藏")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle_local.update(cx, |b, cx| b.toggle_local_pane(cx));
+                        }),
+                )
+                // 返工 R6 阶段 3：列表 ↔ 宫格视图（设备端与本地同时生效）
+                .child(
+                    Button::new("toggle-view-mode")
+                        .small()
+                        .ghost()
+                        .icon(if is_grid {
+                            IconName::List
+                        } else {
+                            IconName::LayoutGrid
+                        })
+                        .label(if is_grid { "列表视图" } else { "宫格视图" })
+                        .tooltip("切换列表/宫格视图")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle_view.update(cx, |b, cx| b.toggle_view_mode(cx));
+                        }),
+                )
                 .child(
                     Button::new("toggle-hidden")
                         .small()
@@ -2502,6 +3209,86 @@ impl Render for FileBrowser {
                                 .bg(muted_bg)
                                 .overflow_y_scrollbar()
                                 .child(div().text_xs().font_family(mono_font).child(content.clone())),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Preview::Editor(ed) => {
+                let weak_close = weak.clone();
+                let weak_save = weak.clone();
+                let state = ed.state.clone();
+                let search_state = ed.state.clone();
+                let saving = ed.saving;
+                let dirty = ed.dirty;
+                let title = match &ed.target {
+                    EditTarget::Local(_) => format!("{}（本地）", ed.name),
+                    EditTarget::Device { serial, .. } => format!("{}（设备 {serial}）", ed.name),
+                };
+                Some(
+                    v_flex()
+                        .w(px(860.))
+                        .h(px(580.))
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new(title)
+                                        .font_semibold()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                                .when(dirty, |this| {
+                                    this.child(Label::new("● 未保存").text_xs().text_color(danger))
+                                })
+                                .child(
+                                    Button::new("editor-search")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Search)
+                                        .label("搜索")
+                                        .tooltip("在文本中搜索（Ctrl+F / Cmd+F）")
+                                        .on_click(move |_, _, cx| {
+                                            search_state.update(cx, |state, cx| {
+                                                state.open_search(false, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("editor-save")
+                                        .small()
+                                        .outline()
+                                        .icon(IconName::Save)
+                                        .label(if saving { "保存中…" } else { "保存" })
+                                        .disabled(saving)
+                                        .tooltip("保存回写（设备端文件覆盖前二次确认）")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_save.update(cx, |b, cx| {
+                                                b.request_save_editor(window, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("close-preview-editor")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_close.update(cx, |b, cx| {
+                                                b.request_close_preview(window, cx)
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(Textarea::new(&state).small().h_full()),
                         )
                         .into_any_element(),
                 )
@@ -2591,16 +3378,23 @@ impl Render for FileBrowser {
                         ),
                 )
             })
-            .child(
-                h_flex()
+            .child({
+                let mut panes = h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .gap_3()
-                    .items_stretch()
-                    .child(local_pane)
-                    .child(device_pane),
-            );
+                    .gap_0()
+                    .items_stretch();
+                if show_local_pane {
+                    panes = panes
+                        .child(local_pane)
+                        .child(pane_resize_handle(weak.clone(), local_pane_w, border))
+                        .child(device_pane);
+                } else {
+                    panes = panes.child(device_pane);
+                }
+                panes
+            });
 
         // 预览浮层：绝对定位覆盖整页
         match preview_overlay {
@@ -2636,7 +3430,26 @@ impl Render for FileBrowser {
 
 #[cfg(test)]
 mod tests {
-    use super::transfer_queue_message;
+    use super::{clamp_local_pane_width, grid_columns, transfer_queue_message};
+
+    #[test]
+    fn 本地栏宽度钳制() {
+        assert_eq!(clamp_local_pane_width(480.0), 480.0);
+        assert_eq!(clamp_local_pane_width(10.0), 240.0);
+        assert_eq!(clamp_local_pane_width(9999.0), 720.0);
+        // 非有限值回退默认宽度
+        assert_eq!(clamp_local_pane_width(f32::NAN), 480.0);
+    }
+
+    #[test]
+    fn 宫格列数计算() {
+        // 栏宽 1000：(986 + 8) / (96 + 8) = 9.55 → 9 列
+        assert_eq!(grid_columns(1000.0), 9);
+        // 极窄栏宽至少 1 列
+        assert_eq!(grid_columns(40.0), 1);
+        // 宽 500：(486 + 8) / 104 = 4.75 → 4 列
+        assert_eq!(grid_columns(500.0), 4);
+    }
 
     #[test]
     fn 入队消息组装_常规() {

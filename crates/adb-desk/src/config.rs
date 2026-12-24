@@ -208,6 +208,46 @@ impl Default for NetworkMonitorConfig {
     }
 }
 
+/// 文件管理页视图模式（返工 R6 阶段 3）：列表 / 宫格。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileViewMode {
+    /// 紧凑列表（虚拟滚动行）
+    #[default]
+    List,
+    /// 图标宫格（虚拟滚动行 × N 列）
+    Grid,
+}
+
+/// 文件管理页样式设置（返工 R6 阶段 3）：隐藏本地栏 / 列表↔宫格 /
+/// 左右栏宽。拖拽中只更新内存，窗口关闭 save_on_close 统一落盘
+/// （与 NetworkMonitorConfig 同先例）。读取侧由 UI 层钳制到合法范围。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileManagerConfig {
+    /// 是否显示本地文件栏（隐藏后设备栏占满整页）
+    pub show_local_pane: bool,
+    /// 视图模式：列表 / 宫格
+    pub view_mode: FileViewMode,
+    /// 本地栏宽度（px；拖拽分隔条调整，UI 层钳制 240~720）
+    pub local_pane_width: f32,
+}
+
+impl Default for FileManagerConfig {
+    fn default() -> Self {
+        Self {
+            show_local_pane: true,
+            view_mode: FileViewMode::List,
+            local_pane_width: default_file_manager_local_pane_width(),
+        }
+    }
+}
+
+/// 本地栏默认宽度（px）。
+fn default_file_manager_local_pane_width() -> f32 {
+    480.0
+}
+
 /// 应用配置根结构。后续阶段在此追加字段，
 /// 新增字段必须使用 #[serde(default)] 保证旧配置文件兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +285,8 @@ pub struct AppConfig {
     pub scrcpy: ScrcpyConfig,
     /// 网络监控视图设置（列宽持久化，第十一阶段 M5）
     pub network_monitor: NetworkMonitorConfig,
+    /// 文件管理页样式设置（返工 R6 阶段 3）
+    pub file_manager: FileManagerConfig,
     /// 设备本地信息：序列号 → 别名/收藏
     pub devices: HashMap<String, DeviceEntry>,
 }
@@ -267,6 +309,7 @@ impl Default for AppConfig {
             scrcpy_path: None,
             scrcpy: ScrcpyConfig::default(),
             network_monitor: NetworkMonitorConfig::default(),
+            file_manager: FileManagerConfig::default(),
             devices: HashMap::new(),
         }
     }
@@ -430,5 +473,36 @@ record = false
         assert_eq!(parsed.max_size, Some(1280));
         assert!(parsed.grid_auto_refresh, "缺失字段应补默认开");
         assert_eq!(parsed.grid_refresh_secs, 5);
+    }
+
+    #[test]
+    fn 文件管理配置默认值与旧文件兼容() {
+        // 返工 R6 阶段 3：默认显示本地栏、列表视图、本地栏宽 480
+        let cfg = FileManagerConfig::default();
+        assert!(cfg.show_local_pane);
+        assert_eq!(cfg.view_mode, FileViewMode::List);
+        assert_eq!(cfg.local_pane_width, 480.0);
+
+        // 旧配置文件（无 [file_manager] 段）反序列化：serde(default) 补默认值
+        let old_toml = r#"
+theme_mode = "dark"
+sidebar_collapsed = true
+"#;
+        let parsed: AppConfig = toml::from_str(old_toml).expect("旧配置应可解析");
+        assert!(parsed.file_manager.show_local_pane);
+        assert_eq!(parsed.file_manager.view_mode, FileViewMode::List);
+        assert_eq!(parsed.file_manager.local_pane_width, 480.0);
+
+        // 新配置段完整解析（含 snake_case 枚举）
+        let new_toml = r#"
+[file_manager]
+show_local_pane = false
+view_mode = "grid"
+local_pane_width = 360.0
+"#;
+        let parsed: AppConfig = toml::from_str(new_toml).expect("新配置段应可解析");
+        assert!(!parsed.file_manager.show_local_pane);
+        assert_eq!(parsed.file_manager.view_mode, FileViewMode::Grid);
+        assert_eq!(parsed.file_manager.local_pane_width, 360.0);
     }
 }

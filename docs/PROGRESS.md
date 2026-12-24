@@ -2612,6 +2612,56 @@ run_bytes_for_device(serial, exec-out screencap -p, 30s)，D-028 二进制
   本实例会话表；第一次停止全部后该进程仍存活，其后设备掉线才退出）。
 - 阶段 2 无遗留问题。
 
+## 返工 R6 阶段 3：文件管理改造（2026-12-24）
+
+按用户反馈第 7 点（D-045）：隐藏本地栏 / 列表↔宫格 / 左右栏宽拖拽 /
+txt 预览编辑+搜索+保存回写 / 记住样式。
+
+**实现：**
+- **配置段 `[file_manager]`**：`FileManagerConfig { show_local_pane,
+  view_mode(list/grid), local_pane_width }`，serde(default) 旧配置兼容；
+  UI 层钳制 240~720，渲染再按可用宽度钳制（设备栏保底 280）。
+- **隐藏本地栏**：顶部工具条「隐藏本地栏/显示本地栏」按钮，隐藏后设备栏
+  占满整页（分隔条与本地栏不渲染）。
+- **列表 ↔ 宫格**：顶部「宫格视图/列表视图」按钮，设备栏与本地栏同时生效；
+  宫格复用虚拟 ListState 按「行 × 列」渲染（行高 92+8），列数按栏宽估算
+  （最小格 96 + 间距 8，扣侧栏 220/折叠 48 与页内边距 32），末行补空位
+  保持等宽；点击/选中/多选拖拽与列表一致；布局键变化才重置列表。
+- **左右栏宽拖拽**：本地栏与设备栏之间 6px 分隔条（复用 network_monitor
+  col_resize_handle 模式：on_drag 记起点，on_drag_move 只改内存宽度），
+  Root::save_on_close 读 FileBrowser::style() 写 config.file_manager 落盘。
+- **txt 预览编辑+搜索+保存回写**：TextareaState + searchable(true)
+  （gpui-kit 0.13.0 实际 API 核对；Ctrl+F/Cmd+F 或「搜索」按钮
+  open_search 打开内建搜索面板）；含 NUL 回退只读；不截断内容（防保存
+  丢数据）；订阅 InputEvent::Change 维护 dirty；本地保存 background
+  executor 写文件，设备端写临时文件 → 新增 `file_service::push_oneshot`
+  （adb push argv 直传 60s 超时，仿 pull_oneshot）→ 删临时文件；覆盖设备
+  文件前 AlertDialog Danger 二次确认；有未保存修改关闭时二次确认。
+- **Root 接线**：FileBrowser::new 传入样式与 sidebar_collapsed；
+  save_on_close 落盘；toggle_sidebar 同步（宫格列数估算用）。
+
+**修改文件：**
+- crates/adb-desk/src/config.rs（FileManagerConfig/FileViewMode + 单测）
+- crates/adb-desk/src/services/file_service.rs（push_oneshot）
+- crates/adb-desk/src/ui/pages/file_manager.rs（样式/双视图/拖拽/编辑器）
+- crates/adb-desk/src/ui/root.rs（传参/save_on_close/侧栏同步）
+- docs/DECISIONS.md（D-045）、docs/DEVELOPMENT_PLAN.md、docs/PROGRESS.md
+
+**验证（2026-12-24，本机 macOS）：**
+- `cargo check --all-targets`、`cargo test`：**245/245 通过**（新增 3：
+  文件管理配置默认值与旧文件兼容 / 本地栏宽度钳制 / 宫格列数计算）；
+- `cargo clippy --all-targets`：0 警告；debug/release 双构建成功（零
+  rustc 警告；release 仅既有 build.rs 解压自带工具提示）；
+- 启动实测：应用在 macOS 正常启动，退出落盘 config.toml 出现
+  `[file_manager]` 默认段（show_local_pane=true / view_mode="list" /
+  local_pane_width=480.0），旧配置兼容与序列化实证；
+- **未完成项（如实说明）**：本机为 macOS 且无任何 ADB 设备连接（adb
+  devices 为空），**无法执行真机实测**；GUI 交互验证因本机多显示器/另一
+  实例干扰未完成，不以启动/配置落盘冒充界面验收。以下项目待用户在
+  Windows 真机环境实测验收：隐藏本地栏布局、宫格/列表切换与多选拖拽、
+  分隔条拖拽与 save_on_close 落盘、设备端 txt 编辑保存回写（push_oneshot
+  + 二次确认）、本地 txt 编辑保存与内建搜索面板。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2645,8 +2695,9 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 ## 下一步（唯一）
 
 **返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（②④⑤⑧⑩①，含 ⑤
-反馈修正 D-041）与阶段 2（第 3+6 点，D-044）已完成真机实测，等待用户
-验收阶段 2 后进入阶段 3**。
+反馈修正 D-041）与阶段 2（第 3+6 点，D-044）已完成真机实测；阶段 3
+（第 7 点，D-045）已完成编码与 macOS 构建验证，等待用户真机验收；
+验收后进入阶段 4**。
 
 - R5 九点已全部实装并真机验证（用户验收通过）。
 - **R6 阶段 1 已完成并验收**（「返工 R6 阶段 1」+「反馈修正」两节）。
@@ -2660,12 +2711,14 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
   242/242 测试、双构建零警告、clippy 零新增、真机十点全通过（含用户
   要求核验的「投屏中 screencap 无冲突」实证与 scrcpy 命令行
   `--max-fps 30 --no-audio` 参数生效实证）、1280 布局回归、零残留。
-- **待执行（用户验收阶段 2 后）**：
-  - 阶段 3（第 7 点）：文件管理——隐藏本地栏/列表↔宫格视图/左右栏宽拖拽
-    （复用 network_monitor.rs col_resize_handle 模式）/txt 预览编辑+搜索+
-    保存回写（设备端需新增 file_service::push_oneshot，仿 pull_oneshot；
-    图片预览已有不重做）/记住样式（[file_manager] 配置段 + save_on_close
-    落盘，仿 M5 列宽）。
+- **R6 阶段 3 已完成编码（待用户真机验收）**（本节上方「返工 R6 阶段 3」）：
+  文件管理——隐藏本地栏 + 列表↔宫格（设备端/本地，虚拟行×列）+
+  左右栏宽拖拽（save_on_close 落盘）+ txt 预览编辑/内建搜索/保存回写
+  （设备端新增 push_oneshot，覆盖前二次确认）+ `[file_manager]` 配置段
+  （serde(default) 旧配置兼容）。245/245 测试（新增 3）、clippy 0 警告、
+  debug 构建成功；**本机 macOS 无 ADB 设备，真机实测项待用户 Windows
+  环境验收**（详见该节「验证」与「未完成项」）。
+- **待执行（用户验收阶段 3 后）**：
   - 阶段 4（第 9 点）：自带工具精简——**先解包核验 Linux/mac scrcpy 包内
     是否真含 adb**（用户称三平台都自带；Windows 已实证含 adb.exe）；若某
     平台不含则如实汇报、只为该平台保留 platform-tools 兜底，不擅自决定；

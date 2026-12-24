@@ -105,7 +105,7 @@ ADB_Desk/
                     ├── mod.rs           # ModulePage 枚举 + PageContext/RootSnapshot + render 分发
                     ├── placeholder.rs   # 占位页公共构建（明确标注未实现）
                     ├── devices.rs       # 模块A（第二阶段：真实设备列表/无线连接/配对/重启Server）
-                    ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表）
+                    ├── file_manager.rs  # 模块B（第三阶段：FileBrowser 实体页面，双栏+虚拟列表；返工R6阶段3：隐藏本地栏/列表↔宫格/栏宽拖拽/txt编辑+内建搜索+保存回写，[file_manager] 样式配置）
                     ├── logcat.rs        # 模块C（第四阶段：LogcatView 实体页面，虚拟列表+过滤+导出）
                     ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
                     ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+Win11风格4栏监控条+进程列表+自动刷新1~30秒默认开启）
@@ -227,6 +227,25 @@ walk（`local_dir_size`）、设备目录 `du -sk`（`remote_dir_size`，60s 超
   单一实现，通吃 Magisk 与 AOSP 简单 su——AOSP su 不认 Magisk 的 `su -c`，
   真机 172.16.14.18 实证）。仅覆盖 shell 命令；adb push/pull 不经 shell，
   其权限失败如实报错。
+
+### 3.3b 文件管理样式与文本编辑（返工 R6 阶段 3，D-045）
+
+- **样式配置**：`[file_manager]`（`FileManagerConfig`：show_local_pane /
+  view_mode(list|grid) / local_pane_width），serde(default) 兼容旧配置；
+  栏宽钳制 240~720，渲染期再按可用宽度钳制（设备栏保底 280）；拖拽/切换
+  只改内存，`Root::save_on_close` 读 `FileBrowser::style()` 统一落盘。
+- **双视图**：列表与宫格共用同一 `ListState` 虚拟列表，宫格按「行 × 列」
+  渲染（行高 92+8，列数 `grid_columns(栏宽)` 估算，末行补空占位）；布局键
+  （是否宫格/列数/行数）变化才重置列表；点击/选中/多选拖拽与列表一致。
+- **栏宽拖拽**：本地栏与设备栏之间 6px 分隔条，`on_drag` 记起点、
+  `on_drag_move` 只更新内存宽度（复用 network_monitor col_resize_handle 模式）。
+- **文本编辑与保存回写**：文本预览改为 `TextareaState` + `searchable(true)`
+  （内建搜索面板 Ctrl+F/Cmd+F / 「搜索」按钮 `open_search`）；含 NUL 回退
+  只读；不截断（≤1MB 上限内完整加载）；订阅 `InputEvent::Change` 维护
+  dirty。本地保存 background executor 写文件；设备端写临时文件 →
+  `FileManagerService::push_oneshot`（adb push argv 直传，60s 超时，仿
+  pull_oneshot）→ 删临时文件；覆盖设备文件前 AlertDialog Danger 二次确认，
+  有未保存修改关闭时亦二次确认。
 
 
 ### 3.4 Logcat 数据流（第四阶段已实现，与先行约定一致）

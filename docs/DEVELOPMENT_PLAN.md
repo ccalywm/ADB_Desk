@@ -666,10 +666,14 @@ clippy 零新增；真机端到端实证：构造含 Authorization/Cookie 的 pc
   --no-audio`、1280 布局 max_x=1248、零残留（孤儿 adb 按父进程已死判据
   清理，用户实例与其 scrcpy 会话未受影响——用户 49.97 会话退出系该设备
   自行离线所致，已核查日志实证）。）
-- 阶段 3（第 7 点，待用户验收阶段 2 后执行）：文件管理——隐藏本地栏/
-  列表↔宫格/左右栏宽拖拽/txt 预览编辑+搜索+保存回写（设备端新增
-  push_oneshot）/记住样式（[file_manager] 段 + save_on_close）；
-  图片预览已有不重做；
+- **阶段 3（第 7 点）已完成编码与 macOS 构建验证（D-045），待用户真机验收**：
+  文件管理——隐藏本地栏（可切换）+ 列表↔宫格（设备端/本地同时生效，
+  虚拟列表按行×列渲染）+ 左右栏宽拖拽（分隔条拖拽只改内存，save_on_close
+  统一落盘）+ txt 预览编辑+内建搜索+保存回写（TextareaState searchable；
+  设备端新增 `file_service::push_oneshot` 写临时文件后 adb push，覆盖前
+  二次确认）+ 记住样式（`[file_manager]` 段 serde(default) 旧配置兼容）；
+  图片预览已有不重做。本机 macOS 无 ADB 设备连接，真机实测项（设备端
+  宫格/编辑回写/拖拽落盘）待用户在 Windows 真机环境验证后验收。
 - 阶段 4（第 9 点）：自带工具精简——先核验 Linux/mac scrcpy 包内 adb，
   成立则去掉 platform-tools（build.rs 只解 scrcpy，AdbLocator 加 scrcpy
   目录 adb 候选仍排系统之后兜底），不成立则如实汇报按平台保留。
