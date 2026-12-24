@@ -113,6 +113,9 @@ pub struct Root {
     device_control_service: crate::services::device_control::DeviceControlService,
     /// 快捷操作页面实体（首次进入时在 set_module 中懒创建）。
     quick_actions_view: Option<Entity<crate::ui::pages::quick_actions::QuickActionsView>>,
+    /// 设备发现页面实体（第十三阶段 N1，模块 M；首次进入时在 set_module 中懒创建）。
+    device_discovery_view:
+        Option<Entity<crate::ui::pages::device_discovery::DeviceDiscoveryView>>,
     /// 设备信息页面实体（首次进入设备信息页时在 set_module 中懒创建）。
     device_info_view: Option<Entity<crate::ui::pages::device_info::DeviceInfoView>>,
     /// ADB 终端命令服务（阶段六，无状态 Clone 共享 adb 路径）。
@@ -327,6 +330,7 @@ impl Root {
             device_info_service,
             device_control_service,
             quick_actions_view: None,
+            device_discovery_view: None,
             device_info_view: None,
             command_service,
             terminal_view: None,
@@ -1052,6 +1056,15 @@ impl Root {
                 view.update(cx, |view, cx| view.deactivate(cx));
             }
         }
+        // 离开设备发现页：取消进行中的 UDP 发现并丢弃结果（约束 3.4-9，
+        // 第十三阶段 N1）
+        if self.active_module == ModulePage::DeviceDiscovery
+            && module != ModulePage::DeviceDiscovery
+        {
+            if let Some(view) = &self.device_discovery_view {
+                view.update(cx, |view, cx| view.deactivate(cx));
+            }
+        }
         self.active_module = module;
         if module == ModulePage::FileManager && self.file_browser.is_none() {
             let serial = self.selected_device_serial(cx);
@@ -1146,6 +1159,15 @@ impl Root {
             } else if let Some(view) = &self.quick_actions_view {
                 view.update(cx, |view, cx| view.sync_serial(serial, cx));
             }
+        }
+        // 设备发现页（第十三阶段 N1，模块 M）：懒创建；进页不自动发送发现
+        // 报文（合规约束：绝不静默发送，须用户显式点击「开始发现」）
+        if module == ModulePage::DeviceDiscovery && self.device_discovery_view.is_none() {
+            let devices = self.device_service.clone();
+            let view = cx.new(|cx| {
+                crate::ui::pages::device_discovery::DeviceDiscoveryView::new(devices, window, cx)
+            });
+            self.device_discovery_view = Some(view);
         }
         // ADB 终端页（阶段六）：懒创建（历史/收藏来自配置）
         if module == ModulePage::Terminal && self.terminal_view.is_none() {
@@ -1469,6 +1491,10 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::QuickActions => match &self.quick_actions_view {
+                Some(view) => view.clone().into_any_element(),
+                None => pages::render(self.active_module, &ctx, window, cx),
+            },
+            ModulePage::DeviceDiscovery => match &self.device_discovery_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

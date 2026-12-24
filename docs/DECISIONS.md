@@ -1252,3 +1252,50 @@
   之后按固定起点实时计算（修复拖拽失败/不跟手）；宫格名称与大小两行
   `.text_center()` 居中。network_monitor 的 `col_resize_handle` 为同源
   写法，暂未改动。
+
+## D-046 设备发现 N1 实现决策（模块 M：协议落地形态、触发与安全边界）
+
+- **日期：** 2026-12-24（第十三阶段 N1 编码，用户指示「先启动第十三阶段」）
+- **问题：** N1 协议验证已通过，落地为 Rust 服务 + UI 时需确定：服务形态与
+  依赖、socket 生命周期、发现触发方式、取消/离页语义、非 Android 判定实现、
+  批量选择先落地到哪一步。
+- **决定：**
+  1. **零新增依赖**：仅用 `std::net::UdpSocket`（bind 0.0.0.0:16666、
+     `set_broadcast(true)`、100ms 读超时），符合 D-042；不引入任何新 crate。
+  2. **服务无状态 Clone + 单次发现独立 socket**：`DeviceDiscoveryService`
+     不持有常驻 socket；每次发现 bind → 发送 → 收集 → Drop 释放，避免资源
+     长期占用与跨页面残留。阻塞 socket 操作经 `background_executor().spawn`
+     执行（D-031 先例），不阻塞 UI 主线程。
+  3. **发现只由用户显式点击触发**：进页不自动扫描、不静默发送（合规要求
+     「绝不静默发送」）；扫描开始与结果写 operation_log（`record` 只记录不
+     弹通知），失败走 `notify_error` 中文提示。
+  4. **默认受限广播 + 可选单播**：目标默认 `255.255.255.255:16666`（N1 实证
+     子网定向广播无响应）；UI 提供可选 IPv4 输入框，填写即单播
+     `<ip>:16666`（已知 IP 优先单播，最干净），非法 IP 中文警告不发送。
+  5. **软取消 + 代际号**：`Arc<AtomicBool>` 取消标志置位后收集循环最多
+     100ms 内结束（返回已收集部分，状态提示「已取消发现」）；重新发起/离页
+     （`deactivate`）递增代际号使旧结果被丢弃。收集窗口 2.5s。
+  6. **方向过滤与去重在 domain 纯函数层完成**：只接受 ACTIONCODE=
+     `MedicalRequestNet` 且 CMD=`MedicalClient` 的响应（丢弃自身广播回环与
+     其它命令回执）；按 MAC 归一去重、保留首次顺序、以最新为准；缺 MAC 或
+     IP 不产出设备条目；`DEVICE_TYPE` 原样保留不白名单校验。
+  7. **非 Android 判定**：`classify_chip(CHIP_INFORMATION)` 前缀表——已知
+     非 Android（ESP32/ESP8266/ESP8285/STM32/STM8/GD32/CH32/NRF/CC2530/
+     MSP430/ATMEGA/ARDUINO）→ 灰显；已知 Android SoC（RK/MT/MSM/SDM/QCOM/
+     EXYNOS/AMLOGIC/ALLWINNER/SUN/HI）→ Android；未知 → Unknown 默认可操作。
+     前缀表须真机采样校准，未知放行原则遵循 D-043；**禁止** TCP 探测 5555。
+  8. **批量选择条先落地**（N1 含批量选择）：复选框多选 + 全选可操作设备/
+     清空 + 已选台数 + 已跳过非 Android 台数提示，复用 apps.rs 批量卸载
+     交互模式；非 Android 行灰显、复选框禁用 + tooltip。具体批量动作按钮
+     （OPEN_ADB 等）随 N2/N3 接入该条。
+  9. **导航与架构文档**：`ModulePage::DeviceDiscovery` 导航项 10→11（排在
+     设备管理之后，图标 Radar）；ARCHITECTURE.md 核心原则第 2 条按通路限定
+     修订（ADB 通路只由 DeviceService；模块 M UDP 发现通路独立，两者仅在
+     `adb connect` 成功后汇合到 DeviceService）。
+- **原因：** 保持 D-042/D-043 的合规与安全边界；socket 生命周期最短化；
+  发现为只读操作，显式点击即用户意图，写操作（N2/N3）仍强制二次确认。
+- **影响（实施时）：** 新增 3 文件（domain/services/ui 各一）+ mod 声明 +
+  root 懒创建/离页 deactivate/render 分发；ARCHITECTURE.md 同步。N2/N3 在
+  `services/device_discovery.rs` 增加带 MAC 的写操作（重试间隔 ≥2s）与
+  `ui/pages/device_discovery.rs` 批量动作条；N3 的 UPDATE_IP 批量方案仍须
+  先与用户确认。

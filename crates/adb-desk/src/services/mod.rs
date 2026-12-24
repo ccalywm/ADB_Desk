@@ -2,6 +2,7 @@
 pub mod adb;
 pub mod command_service;
 pub mod device_control;
+pub mod device_discovery;
 pub mod device_info_service;
 pub mod device_service;
 pub mod file_service;

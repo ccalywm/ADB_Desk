@@ -12,6 +12,7 @@ use crate::ui::root::{AdbInfo, Root};
 
 pub mod apps;
 pub mod api_debug;
+pub mod device_discovery;
 pub mod device_info;
 pub mod devices;
 pub mod file_manager;
@@ -77,6 +78,8 @@ pub enum ModulePage {
     NetworkMonitor,
     /// 模块 L：快捷操作（返工 R5，D-040：设备控制大按钮面板）
     QuickActions,
+    /// 模块 M：设备发现与 UDP 救援（第十三阶段，D-042/D-043：ITC 专用 UDP 协议）
+    DeviceDiscovery,
     /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
 }
@@ -95,6 +98,7 @@ impl ModulePage {
             Self::ApiDebug => "API 调试",
             Self::NetworkMonitor => "网络监控",
             Self::QuickActions => "快捷操作",
+            Self::DeviceDiscovery => "设备发现",
             Self::Settings => "设置",
         }
     }
@@ -112,6 +116,7 @@ impl ModulePage {
             Self::ApiDebug => IconName::Braces,
             Self::NetworkMonitor => IconName::Network,
             Self::QuickActions => IconName::Zap,
+            Self::DeviceDiscovery => IconName::Radar,
             Self::Settings => IconName::Settings,
         }
     }
@@ -141,16 +146,20 @@ impl ModulePage {
             Self::NetworkMonitor => hsla(0.55, 0.7, 0.52, 1.0),
             // 金黄：快捷操作（闪电/快捷语义）
             Self::QuickActions => hsla(0.13, 0.85, 0.55, 1.0),
+            // 玫红：设备发现（雷达探测语义，与其它模块色相错开）
+            Self::DeviceDiscovery => hsla(0.88, 0.62, 0.58, 1.0),
             // 灰：设置
             Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
         }
     }
 
     /// 左侧导航展示的模块（不含设置页）。
-    /// 返工 R6 阶段 2：截图与录屏并入 scrcpy 投屏页，导航项 11→10。
-    pub fn nav_items() -> [ModulePage; 10] {
+    /// 返工 R6 阶段 2：截图与录屏并入 scrcpy 投屏页，导航项 11→10；
+    /// 第十三阶段（D-042）：新增模块 M「设备发现」，导航项 10→11。
+    pub fn nav_items() -> [ModulePage; 11] {
         [
             Self::Devices,
+            Self::DeviceDiscovery,
             Self::FileManager,
             Self::Logcat,
             Self::Apps,
@@ -225,6 +234,12 @@ pub fn render(
             "快捷操作",
             "返工 R5",
             &["快捷操作页加载中……"],
+        ),
+        // DeviceDiscovery 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        ModulePage::DeviceDiscovery => placeholder::placeholder(
+            "设备发现",
+            "第十三阶段",
+            &["设备发现页加载中……"],
         ),
         ModulePage::Settings => settings::render(ctx, window, cx),
     }

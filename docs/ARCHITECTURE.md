@@ -17,6 +17,7 @@
 │   LogcatService / ApkManager / DeviceInfo    │
 │   CommandService / ScreenCapture / Scrcpy    │
 │   ApiDebug / NetworkMonitor（代理+CA）        │
+│   DeviceDiscovery（UDP 发现，独立于 ADB）      │
 ├─────────────────────────────────────────────┤
 │ Domain(业务模型与规则)                        │  src/domain/
 │   Device / LogEntry / ApkInfo / FileEntry…   │
@@ -31,7 +32,9 @@
 核心原则：
 
 1. UI 不直接执行 ADB 命令，全部经 `AdbService`。
-2. 设备发现与状态只由 `DeviceService` 负责，其他服务向其订阅/查询。
+2. **ADB 通路的**设备发现与状态只由 `DeviceService` 负责，其他服务向其订阅/查询；
+   模块 M 的 UDP 发现通路（`DeviceDiscoveryService`，第十三阶段，前提恰是 adb 不可用）
+   独立于 ADB，两者仅在 `adb connect` 成功后汇合到 `DeviceService`（D-042）。
 3. 所有耗时操作异步执行（gpui 执行器 spawn），结果通过 `AsyncApp` 回投 UI 线程。
 4. 长任务（logcat、track-devices、push/pull、screenrecord、scrcpy）必须有句柄可取消，
    设备断开时由对应 Service 清理。
@@ -67,7 +70,8 @@ ADB_Desk/
             │   ├── mqtt.rs          # MQTT 14 类报文增量解析（粘包/分片/remaining length 变长/中途接入重同步/CONNECT 凭据字段刻意不落记录，M3）
             │   ├── http_stream.rs   # 被动方向 HTTP 流解析（上行请求/下行响应/keep-alive/EOF 界定 finish 冲刷/中途接入特征扫描重同步，M4）
             │   ├── tls_hello.rs     # TLS ClientHello 明文探测（SNI/ALPN；TLS 流只记元数据不解密，M4）
-            │   └── root_capture.rs  # RootCapturePipeline：pcap→流重组→协议分派（MQTT 端口/TLS 特征/HTTP）→CaptureRecord(Tcpdump)；请求响应顺序配对/孤立响应如实标注/统计可观测（M4）
+            │   ├── root_capture.rs  # RootCapturePipeline：pcap→流重组→协议分派（MQTT 端口/TLS 特征/HTTP）→CaptureRecord(Tcpdump)；请求响应顺序配对/孤立响应如实标注/统计可观测（M4）
+            │   └── udp_rescue.rs    # 设备发现域模型（第十三阶段 N1）：ITC UDP 协议常量/发现包构造（85 字节）/ITC 报文解析/方向过滤（CMD）/按 MAC 去重/芯片类型启发式判定（ESP32 等非 Android 灰显，未知默认可操作，D-043）
             ├── infra/           # Infrastructure 层：外部进程与平台工具
             │   ├── mod.rs
             │   └── process.rs       # run() 一次性命令 + run_bytes() 二进制安全通道（D-028）+ spawn_streaming() 长驻流 + spawn_streaming_env() 环境变量注入（D-029）+ request_graceful_exit() WM_CLOSE/SIGINT 优雅退出（D-030）+ ProcessHandle + quote_device_arg
@@ -78,6 +82,7 @@ ADB_Desk/
             │   │   ├── locator.rs   # AdbLocator：多候选路径收集 + 版本解析（KI-002）
             │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server/executor
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
+            │   ├── device_discovery.rs # DeviceDiscoveryService：设备发现（第十三阶段 N1）——std::net::UdpSocket 绑定 16666/受限广播或单播 FIND_DEVICE/收集窗口内解析去重/软取消；无状态 Clone，不经 AdbService
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
             │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）+ local_quick_roots（程序目录，两处共用）
@@ -94,9 +99,9 @@ ADB_Desk/
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/ScrcpyView/ApiDebugView/NetworkMonitorView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService/NetworkMonitorService 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/ScrcpyView/ApiDebugView/NetworkMonitorView/DeviceDiscoveryView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService/NetworkMonitorService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
-                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，10 模块彩色图标 + 设置）
+                ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，11 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
                 ├── dir_picker.rs    # 自绘目录选择器浮层（Root 长驻持有，应用管理导出/设置页共用，整改 #6/#8）
                 ├── icon_colors.rs   # 文件类型图标调色板（按扩展名分类着色，返工 G3）
@@ -113,6 +118,7 @@ ADB_Desk/
                     ├── scrcpy.rs        # 模块I（第八阶段；返工R6阶段2并入模块G截图录屏：ScrcpyView 实体页面，多设备宫格（screencap缩略图+复选框+3/5/10秒定时刷新默认开可暂停+代际号/inflight防堆积/离页deactivate）+ 多选/单选投屏 + 会话列表 + 截图预览/保存 + 录屏控制/拉取闭环 + 历史20条；投屏参数移设置页）
                     ├── api_debug.rs     # 模块J（第十阶段：ApiDebugView 实体页面，方法/URL/Params/Headers/Body/认证/设置 5 Tab + 响应三视图 + 历史/收藏/环境右栏 + Cookie 面板）
                     ├── network_monitor.rs # 模块K（第十一阶段：NetworkMonitorView 实体页面，能力边界横幅 + 开始/停止监控 + CA 引导对话框 + 过滤行六维 + 统计条 + 虚拟列表 + 详情面板（HTTP 请求/响应 Tab、TLS 元数据视图）+ 导出 JSON/HAR + 探测 Root 能力）
+                    ├── device_discovery.rs # 模块M（第十三阶段 N1：DeviceDiscoveryView 实体页面，能力边界常驻提示 + 开始发现/取消 + 可选单播 IP + 发现列表（非 Android 灰显+禁用复选框+tooltip）+ 批量选择条（已选台数/已跳过非 Android 台数）+ ADB 在线辅助标记）
                     └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ scrcpy 投屏参数（返工R6阶段2：分辨率/码率/帧率[不限制/60/30/20/15]/只读/静音/同时录屏/宫格刷新）+ 导出目录 + 后台任务演示）
 ```
 
@@ -136,6 +142,9 @@ ADB_Desk/
     + `api_debug_view: Option<Entity<ApiDebugView>>`（懒创建）
   - `network_monitor_service: Entity<NetworkMonitorService>`（阶段十一，长驻：监控会话/记录缓存跨页面保留——切走页面代理与捕获继续）
     + `network_monitor_view: Option<Entity<NetworkMonitorView>>`（懒创建）；设备断开联动停止监控（observe 回调检查在线状态）
+  - `device_discovery_view: Option<Entity<DeviceDiscoveryView>>`（阶段十三 N1，懒创建；
+    进页不自动发送发现报文，用户显式点击「开始发现」；离开页 deactivate 取消进行中的
+    UDP 收集并丢弃结果；服务无状态 Clone，socket 仅在单次发现期间存活）
   - `adb_info: AdbInfo`（检测快照：选定路径/版本/候选列表/版本冲突）
   - `_subscriptions`（observe DeviceService notify → 刷新 UI 并同步各页面设备序列号 + scrcpy 断开联动清理；持有防释放）
 - 两种页面形态：
@@ -737,6 +746,33 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
   证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
   脱敏存储（与第十阶段同规则）。
 
+### 3.4j 设备发现 UDP 数据流（udp_rescue.rs + device_discovery.rs + device_discovery.rs 页面，第十三阶段 N1 已实现）
+
+```
+用户点击「开始发现」
+  → DeviceDiscoveryView.start_scan：解析可选单播 IP（留空=受限广播 255.255.255.255:16666）
+  → 代际号 +1、取消标志重置 → cx.spawn（前台）→ background_executor.spawn（阻塞 socket）
+  → DeviceDiscoveryService.discover_blocking：
+      UdpSocket::bind(0.0.0.0:16666) → set_broadcast(true) → set_read_timeout(100ms)
+      → 发送 FIND_DEVICE（85 字节，CMD: MedicalServer + DEVICE_TYPE: ANY）
+      → 收集窗口 2.5s 内 recv_from 循环（取消标志置位即退出）
+      → parse_device_response：ITC 开头 + ACTIONCODE=MedicalRequestNet + CMD=MedicalClient
+        （过滤自身广播回环与其它命令回执）→ 按 MAC 去重（upsert_device）
+      → socket Drop 释放（仅单次发现期间存活）
+  → 结果经 update_in 回投页面：代际号不符则丢弃；更新列表/状态/勾选集合（仅保留可操作设备）
+  → operation_log 记录扫描开始与结果（只读发现不弹危险确认；写操作属 N2/N3 必须二次确认）
+```
+
+- 非 Android 灰显（D-043）：`classify_chip(CHIP_INFORMATION)`——已知非 Android 前缀
+  （ESP32/ESP8266/STM32 等）→ 行灰显、复选框禁用 + tooltip「非 Android 设备，不支持
+  ADB 操作」、全选自动跳过并在批量条提示台数；Android SoC 前缀（rk/msm/...）与未知前缀
+  均可操作（未知默认放行，避免误灰显等于功能不可用）。**禁止**用 TCP 探测 5555 作判定。
+- `DEVICE_TYPE` 自由字符串原样展示，不做枚举白名单校验；「ADB 已在线」仅作辅助标记
+  （读取 `DeviceService` 在线设备的 IP，不参与灰显判定）。
+- 能力边界与风险常驻横幅（ITC 专用协议/App 未运行无效/协议无鉴权/广播仅同子网/
+  Windows 防火墙入站 16666）。协议细节见 DEVELOPMENT_PLAN.md 第十三阶段与 PROGRESS.md
+  「第十三阶段 N1 协议验证记录」。
+
 ### 3.5 配置持久化（第六阶段实际实现）
 
 - TOML 文件（serde + toml + directories），实际路径：
@@ -935,6 +971,9 @@ NetworkMonitorView(实体页) ──► NetworkMonitorService(Entity, Root 长�
         └──► RootCapturePipeline(M4 被动抓包管线，domain 纯函数：
              pcap 解帧 → TcpFlowTable 流重组 → MQTT/HTTP/TLS ClientHello
              协议分派 → CaptureRecord(Tcpdump) 统一模型)
+DeviceDiscoveryView(实体页) ──► DeviceDiscoveryService（std::net::UdpSocket，
+                     不经 AdbService——UDP 发现通路独立于 ADB，D-042；
+                     仅读取 DeviceService 在线状态作辅助标记）
 ```
 
 - AdbService 不依赖任何上层服务，内部 adb_path 为 `Arc<Mutex<Option<PathBuf>>>`，

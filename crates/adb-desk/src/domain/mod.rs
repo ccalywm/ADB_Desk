@@ -16,3 +16,4 @@ pub mod root_capture;
 pub mod scrcpy;
 pub mod tcp_stream;
 pub mod tls_hello;
+pub mod udp_rescue;

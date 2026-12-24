@@ -2707,6 +2707,65 @@ txt 预览编辑+搜索+保存回写 / 记住样式。
   （含 `adb` 与 `scrcpy`），无 platform-tools 目录；
 - `cargo build`（debug）通过。
 
+## 第十三阶段 N1 实现：设备发现（模块 M，2026-12-24）
+
+用户确认 R6 阶段 4 后指示「先启动第十三阶段」。按 DEVELOPMENT_PLAN.md 里程碑
+拆分（N1 发现 / N2 开 adb / N3 改 IP+重启 / N4 平台信息默认不做），本次落地
+**N1 协议验证后的 Rust 服务 + UI 发现列表**（D-042/D-043，决策见 D-046）。
+N2/N3 未开工（等 N1 真机验收后继续；N3 批量改 IP 方案须先与用户确认）。
+
+**新增/修改文件：**
+- 新增 `domain/udp_rescue.rs`：协议常量（UDP_PORT=16666、五个 ACTIONCODE、
+  CMD 方向常量、HEADER_LINE）；`parse_itc_message`（ITC 开头校验/键值解析/
+  END 终止/空值容错/首键保留）；`build_message` + `build_find_device_packet`
+  （与 N1 真机实证 85 字节逐字节一致）；`parse_device_response`（ACTIONCODE=
+  MedicalRequestNet + **CMD=MedicalClient 方向过滤**——丢弃自身广播回环与
+  其它命令回执 + 必需 MAC/IP）；`upsert_device`（按 MAC 归一去重、保留首次
+  顺序、以最新为准）；`classify_chip`（非 Android 前缀 ESP32/ESP8266/STM32 等
+  →灰显；Android SoC 前缀 rk/msm 等；未知→默认可操作）；`DEVICE_TYPE` 自由
+  字符串原样保留不白名单校验。
+- 新增 `services/device_discovery.rs`：`DeviceDiscoveryService`（无状态 Clone）
+  ——`discover`（阻塞 socket 操作经 `background_executor().spawn`，D-031 先例）
+  / `discover_blocking`（bind 0.0.0.0:16666 → set_broadcast → read_timeout 100ms
+  → 发送 → 2.5s 收集窗口内 recv_from 解析去重 → socket 释放）/ 软取消
+  `Arc<AtomicBool>`（最多 100ms 响应）/ `broadcast_target()` 受限广播
+  255.255.255.255:16666（N1 实证子网定向广播无效）/ `unicast_target(ip)`；
+  `DiscoveryError` 中文错误（绑定失败说明端口被占用可能）。
+- 新增 `ui/pages/device_discovery.rs`：`DeviceDiscoveryView` 实体页面——
+  能力边界与风险常驻横幅（ITC 专用协议/App 未运行无效/协议无鉴权/广播仅
+  同子网/Windows 防火墙 16666 入站/非 Android 如实展示但不可操作）；「开始
+  发现」/「取消发现」+ 可选单播 IP 输入（留空=受限广播，非法 IP 中文警告）；
+  发现列表（名称/芯片+类型标签/类型/ADB 已在线辅助标记/IP/MAC/掩码/网关/DNS/
+  来源 IP）；非 Android 行灰显 + 复选框禁用 + tooltip「非 Android 设备，
+  不支持 ADB 操作」；批量选择条（全选可操作设备/清空勾选/已选 N 台/已跳过
+  M 台非 Android 设备提示，复用应用管理页批量卸载交互模式）；代际号丢弃旧
+  结果 + 离页 `deactivate` 取消；扫描开始/结果写 operation_log（record）；
+  进页不自动发送（合规：绝不静默发送）。
+- `ui/pages/mod.rs`：新增 `ModulePage::DeviceDiscovery`（标题「设备发现」、
+  图标 Radar、玫红色相）；`nav_items` 10→11（排在设备管理之后）；render 占位分支。
+- `ui/root.rs`：`device_discovery_view` 字段 + set_module 懒创建（KI-012）+
+  离开页 deactivate + render 分发。
+- `domain/mod.rs` / `services/mod.rs`：模块声明。
+- `docs/ARCHITECTURE.md`：核心原则第 2 条按通路限定修订（ADB 通路只由
+  DeviceService；模块 M UDP 发现通路独立，仅 adb connect 后汇合）；目录树、
+  状态管理、3.4j 数据流、服务依赖关系同步。
+- `docs/DEVELOPMENT_PLAN.md`：第十三阶段 N1 标记编码完成待验证；D-046 记录。
+- `docs/DECISIONS.md`：新增 D-046。
+
+**验证（本机 macOS arm64，无 ADB 真机；界面/真机验证按新分工由用户执行）：**
+- `cargo test --offline`：**258/258 通过**（新增 11：domain 8 个——发现包
+  85 字节逐字节一致/真机 Android 响应解析/ESP32 响应类型保留与灰显/方向过滤
+  自身回环与非发现报文/畸形报文与缺 MAC、IP 忽略/通用报文容错/按 MAC 去重/
+  芯片类型判定；service 3 个——本地回环模拟设备端到端收集过滤回环并按 MAC
+  去重且 ESP32 不可操作/取消标志立即结束/广播与单播目标端口一致）。
+- `cargo build --offline`（debug）与 `cargo build --offline --release`：均通过、
+  rustc 零警告。
+- `cargo clippy --offline --all-targets`：本次新增代码零警告（顺带修正初版
+  2 条 question_mark / enum_variant_names）；总数 39（与 R6 阶段 2 基线一致）。
+- **未做真机与界面验证**（本机 macOS 无设备，且按 AGENTS.md 5.10 验证分工
+  由用户执行）——真机发现列表、非 Android 灰显、Windows 防火墙入站 16666
+  等见汇报中的「用户验证清单」。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2739,56 +2798,31 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**返工 R6（用户新反馈十点）分 4 阶段执行：阶段 1（②④⑤⑧⑩①，含 ⑤
-反馈修正 D-041）与阶段 2（第 3+6 点，D-044）已完成真机实测；阶段 3
-（第 7 点，D-045，用户已确认「可以了」）与阶段 4（第 9 点，D-039 修订）
-已完成编码与 macOS 构建验证，等待用户验证阶段 4**。
+**第十三阶段「设备发现与 UDP 救援」（模块 M）：N1 编码已完成（Rust 服务 +
+UI 发现列表，见上方「第十三阶段 N1 实现」章节），等待用户真机验证；验收
+通过后进入 N2（OPEN_ADB + 自动 adb connect）**。
 
-- R5 九点已全部实装并真机验证（用户验收通过）。
-- **R6 阶段 1 已完成并验收**（「返工 R6 阶段 1」+「反馈修正」两节）。
-  遗留：Linux **运行时**行为待用户 Linux 环境实测（类型检查已过，
-  不以类型检查通过冒充运行时验收）。
-- **R6 阶段 2 已完成**（本节上方「返工 R6 阶段 2」）：截图录屏并入
-  scrcpy 投屏单页（导航 11→10，capture.rs 删除，screen_capture_service
-  保留）+ 多设备宫格（screencap 缩略图+复选框+3/5/10 秒定时刷新默认开
-  可暂停+立即刷新，代际号/inflight/离页 deactivate）+ 多选/单选投屏 +
-  投屏参数移设置模块（fps 五档默认不限制/--no-audio/宫格刷新）。
-  242/242 测试、双构建零警告、clippy 零新增、真机十点全通过（含用户
-  要求核验的「投屏中 screencap 无冲突」实证与 scrcpy 命令行
-  `--max-fps 30 --no-audio` 参数生效实证）、1280 布局回归、零残留。
-- **R6 阶段 3 已完成编码 + 用户反馈修正（待用户验证）**（本节上方
-  「返工 R6 阶段 3」）：文件管理——隐藏本地栏 + 列表↔宫格（设备端/本地，
-  虚拟行×列）+ 左右栏宽拖拽（save_on_close 落盘；已修 gpui on_drag
-  相对坐标导致拖拽失败/非实时）+ txt 预览编辑/内建搜索/保存回写
-  （设备端新增 push_oneshot，覆盖前二次确认）+ `[file_manager]` 配置段
-  （serde(default) 旧配置兼容）+ 宫格名称居中。246/246 测试（新增 4）、
-  debug/release 双构建成功、本次改动 clippy 零新增；**验证分工已按用户
-  指示写入 AGENTS.md（AI 只写并跑单元测试，界面/真机验证由用户执行，
-  汇报附「用户验证清单」）**。
-- **R6 阶段 4 已完成编码（待用户验证）**（本节上方「返工 R6 阶段 4」）：
-  解包核验三平台 scrcpy 包均含真实 adb → build.rs 只解压 scrcpy、
-  AdbLocator 最后兜底改为 `tools/scrcpy/` 内 adb（排全部系统候选之后）、
-  删除 `bundled_platform_tools_dir()`、D-039 修订 + AGENTS.md 3.1-2/3 同步。
-  247/247 测试（新增 1）、清空产物工具目录重跑验证只产出 `tools/scrcpy/`
-  （含 adb+scrcpy）、debug 构建通过。
-- **待用户验证后**：R6 四个阶段全部完成；后续可选：第十三阶段「设备发现
-  与 UDP 救援」（N1 协议验证已完成，编码未开工）或第十二阶段整合优化，
-  实施时机由用户决定。
+- 返工 R6 阶段 1~4 已全部完成（阶段 4 由用户验收通过后启动第十三阶段）。
+- 第十三阶段里程碑（D-042）：N1 设备发现（**已完成编码待用户验证**）→
+  N2 打开 ADB + 自动连接 → N3 改 IP + 重启（均必然重启设备；**UPDATE_IP
+  批量方案实现前须与用户确认**：基准 IP+递增逐台预览 vs 禁用批量）→
+  N4 下发平台信息默认不做（待用户明确要求）。
+- 仍待用户补测的协议未知项：`openADBStartTimer` 是否限时自动关闭 adb
+  须在 **adb 处于关闭状态**的设备上实测（影响 N2 救援窗口 UX）。
+- 用户验证清单与结果待用户反馈后回填本文件。
 
-**已规划、N1 协议验证已完成、编码未开工（用户 2026-12-24 提出）：
-第十三阶段「设备发现与 UDP 救援」（模块 M）**——利用 ITC 医护 App 自带的
-UDP 广播协议（监听 16666），在 adb 关闭失联时发现设备并远程开 adb/改 IP/
-重启。协议规格、五命令 ACTIONCODE 常量、各命令必需字段与副作用、方向判别
-（CMD 区分）、四里程碑拆分（N1 发现 / N2 开 adb / N3 改 IP+重启 / N4 平台
-信息默认不做）、合规与风险提示已写入 DEVELOPMENT_PLAN.md 第十三阶段，
-模块归属见 D-042，非 Android 灰显策略与批量操作安全规则见 D-043。
-**N1 协议验证的完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」章节**
-（FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
-
-**编码尚未开工**，实施时机由用户决定（不占用 R6 阶段 2~4 的「下一步」
-位置）；开工即 N1 剩余的 Rust/UI 落地（含用户新增的非 Android 灰显与
-批量操作需求，见 D-043）。N3 改 IP/重启会真实重启医疗终端，须在用户在
-场时实测；openADBStartTimer 是否限时自动关 adb 须在 adb 关闭的设备上补测。
+- 历史进度：R5 九点已验收通过；返工 R6 四个阶段全部完成（阶段 1 验收通过，
+  阶段 2~4 已完成并验收，用户随后指示启动第十三阶段）。
+- 第十三阶段协议规格、五命令 ACTIONCODE 常量、各命令必需字段与副作用、
+  方向判别（CMD 区分）、四里程碑拆分（N1 发现 / N2 开 adb / N3 改 IP+重启 /
+  N4 平台信息默认不做）、合规与风险提示见 DEVELOPMENT_PLAN.md 第十三阶段；
+  模块归属 D-042、非 Android 灰显与批量操作安全规则 D-043、N1 实现决策
+  D-046。**N1 协议验证完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」
+  章节**（FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
+- N3 改 IP/重启会真实重启医疗终端，须在用户在场时实测；N2 前须在 adb
+  关闭的设备上补测 `openADBStartTimer` 是否限时自动关 adb。
+- Linux 运行时行为（R6 阶段 1 遗留）与 macOS 跨平台验证（第八/九/十阶段
+  遗留）待用户具备条件后执行。
 
 红线全程有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密
 数据不伪装明文；停止恢复设备原代理；被动抓包零防火墙改动（D-033）、

@@ -1,0 +1,500 @@
+// 设备发现与 UDP 救援域模型（第十三阶段 N1，D-042/D-043）。
+// 纯函数，无 gpui 依赖，可独立单元测试。
+//
+// 协议来源（禁止凭记忆修改，改动前必须对照 DEVELOPMENT_PLAN.md 第十三阶段
+// 与 PROGRESS.md「第十三阶段 N1 协议验证记录」）：
+// - 反编译 `com.itc.basemodule.receiver.UdpBroadcastThread` + 用户提供
+//   `com.itc.basemodule.constants.UDP` 常量类；
+// - 2026-12-24 真机脚本实证（桌面 172.16.14.212 ↔ 设备 172.16.14.9:5555，
+//   FIND_DEVICE 85 字节请求 → 383 字节响应；OPEN_ADB 76 字节回执）。
+//
+// 关键陷阱（实现时逐条遵守）：
+// 1. 命令与响应共用同一个 ACTIONCODE，方向**只看 CMD 字段**：
+//    发命令必带 `CMD: MedicalServer`，设备回发响应一律 `CMD: MedicalClient`。
+//    桌面 bind 16666 后会收到自己发出的广播回环（CMD: MedicalServer），
+//    必须按 MedicalClient 过滤，否则设备列表会混入"桌面机"幽灵条目。
+// 2. 报文首行占位（如 `ITC/1.1 200 OK`），第 2 行（index 1）必须是
+//    `ACTIONCODE: <值>`——设备端解析循环每轮都读 stringArray[1]。
+// 3. `DEVICE_TYPE` 是自由字符串（实测出现 slave / switch_new，均不在源码
+//    typeList 内）——解析须原样保留，**不得用枚举白名单校验**。
+// 4. `PLATFORMIP` 源码拼写不一致（判断 contains("PLATFORMIP")、截值用
+//    "PLATFIRMIP: ".length()，两串等长故无害）——后续 N4 若实现不得"修正"。
+
+/// 设备端 UDP 监听端口（`init(16666)`）；桌面绑定同一端口收发。
+pub const UDP_PORT: u16 = 16666;
+
+/// 报文首行占位（设备端解析循环固定从 index 1 读 ACTIONCODE，首行须占位）。
+pub const HEADER_LINE: &str = "ITC/1.1 200 OK";
+
+/// ACTIONCODE 常量（`com.itc.basemodule.constants.UDP`，五个全部已确认）。
+pub mod action {
+    /// 发现设备（FIND_DEVICE，只读，不重启设备）
+    pub const FIND_DEVICE: &str = "MedicalRequestNet";
+    /// 打开 ADB（OPEN_ADB，N2 实现；回执后调 openADBStartTimer）
+    #[allow(dead_code)]
+    pub const OPEN_ADB: &str = "MedicalRequestOpenAdb";
+    /// 修改 IP（UPDATE_IP，N3 实现；必然重启设备）
+    #[allow(dead_code)]
+    pub const UPDATE_IP: &str = "MedicalModifyNet";
+    /// 下发平台信息（SEND_INFORMATION，N4 默认不做；必然重启设备）
+    #[allow(dead_code)]
+    pub const SEND_INFORMATION: &str = "MedicalRequestPlatformInfo";
+    /// 重启设备（RESTART_DEVICE，N3 实现；必然重启设备）
+    #[allow(dead_code)]
+    pub const RESTART_DEVICE: &str = "MedicalRequestReboot";
+}
+
+/// CMD 字段取值：方向判别唯一依据（设备端仅处理 MedicalServer）。
+pub mod cmd {
+    /// 命令（桌面 → 设备）
+    pub const SERVER: &str = "MedicalServer";
+    /// 响应（设备 → 桌面）
+    pub const CLIENT: &str = "MedicalClient";
+}
+
+/// 解析后的 ITC 报文（通用键值结构，供发现响应与 N2/N3 回执共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItcMessage {
+    /// 键值对（保持报文顺序；键重复时保留首个，后续同键忽略）
+    pub fields: Vec<(String, String)>,
+}
+
+impl ItcMessage {
+    /// 取字段值（首个匹配；不存在返回 None）。
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// ACTIONCODE 字段值。
+    pub fn action_code(&self) -> Option<&str> {
+        self.get("ACTIONCODE")
+    }
+
+    /// CMD 字段值（方向判别）。
+    pub fn cmd(&self) -> Option<&str> {
+        self.get("CMD")
+    }
+}
+
+/// 解析 ITC 报文文本。返回 None 表示不是合法 ITC 报文（首行不以 ITC 开头
+/// 或缺少 ACTIONCODE）。
+///
+/// 容错：行分隔兼容 `\r\n` 与 `\n`；忽略空行；遇到 `END` 即停止；
+/// 键值按首个 `:` 切分，值去除首尾空白（设备端有 `KEY:` 空值形态）。
+pub fn parse_itc_message(text: &str) -> Option<ItcMessage> {
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    let first = lines.next()?.trim();
+    // 首行必须是 ITC 占位行（设备端 `msg.startsWith("ITC")`）
+    if !first.starts_with("ITC") {
+        return None;
+    }
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "END" {
+            break;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || fields.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        fields.push((key.to_string(), value.trim().to_string()));
+    }
+    let message = ItcMessage { fields };
+    // 缺少 ACTIONCODE 的报文设备端会解析失败（NPE），桌面同样视为无效
+    message.action_code()?;
+    Some(message)
+}
+
+/// 组包：ITC 骨架 + ACTIONCODE + 追加字段（`\r\n` 行结束，末行也带 `\r\n`）。
+/// 调用方保证 `action_code` 与各字段值不含换行（全部为内部常量/校验后输入）。
+pub fn build_message(action_code: &str, fields: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str(HEADER_LINE);
+    out.push_str("\r\n");
+    out.push_str("ACTIONCODE: ");
+    out.push_str(action_code);
+    out.push_str("\r\n");
+    for (key, value) in fields {
+        out.push_str(key);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// 构造 FIND_DEVICE 发现包（真机实证 85 字节）：
+/// ```
+/// ITC/1.1 200 OK\r\n
+/// ACTIONCODE: MedicalRequestNet\r\n
+/// CMD: MedicalServer\r\n
+/// DEVICE_TYPE: ANY\r\n
+/// ```
+/// `DEVICE_TYPE: ANY` 必须显式携带（设备端 `appType.equals(deviceType)`，
+/// 缺字段即 NPE → 监听线程重启约 2 秒空窗）。
+pub fn build_find_device_packet() -> Vec<u8> {
+    build_message(
+        action::FIND_DEVICE,
+        &[("CMD", cmd::SERVER), ("DEVICE_TYPE", "ANY")],
+    )
+    .into_bytes()
+}
+
+/// 芯片类型判定结果（非 Android 灰显策略，D-043）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipKind {
+    /// 已知 Android SoC 前缀（实测 rk3568_11）→ 可操作
+    Android,
+    /// 已知非 Android 单片机前缀（实测 ESP32-3.2.3-12222）→ 操作灰显
+    NonAndroid,
+    /// 未知前缀 → **默认可操作**（误灰显等于功能不可用，误放行代价只是
+    /// 点击后得到明确错误提示——D-043 决策一）
+    Unknown,
+}
+
+impl ChipKind {
+    /// 中文标签（UI 展示判定依据，便于人工复核）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Android => "Android SoC",
+            Self::NonAndroid => "非 Android",
+            Self::Unknown => "类型未知",
+        }
+    }
+}
+
+/// 已知非 Android 单片机前缀（不区分大小写）。
+/// 实测 ESP32（`ESP32-3.2.3-12222`）；其余为同类常见 MCU 前缀。
+/// 新机型需真机采样校准后追加，未知前缀一律按可操作处理。
+const NON_ANDROID_PREFIXES: &[&str] = &[
+    "ESP32", "ESP8266", "ESP8285", "STM32", "STM8", "GD32", "CH32", "NRF", "CC2530", "MSP430",
+    "ATMEGA", "ARDUINO",
+];
+
+/// 已知 Android SoC 前缀（不区分大小写；实测 `rk3568_11`）。
+/// 仅用于 UI 展示"判定依据"，行为上与 Unknown 一致（均可操作）。
+const ANDROID_PREFIXES: &[&str] = &[
+    "RK", "MT", "MSM", "SDM", "QCOM", "EXYNOS", "AMLOGIC", "ALLWINNER", "SUN", "HI",
+];
+
+/// 按 `CHIP_INFORMATION` 启发式判定设备类型（D-043）。
+/// 注意：**禁止**改用"TCP 探测 5555 是否开放"作判定依据——adb 关闭正是
+/// 救援场景，那样会把最需要救援的设备灰掉（设计陷阱，写进文档防误改）。
+pub fn classify_chip(chip_information: &str) -> ChipKind {
+    let upper = chip_information.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return ChipKind::Unknown;
+    }
+    if NON_ANDROID_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return ChipKind::NonAndroid;
+    }
+    if ANDROID_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return ChipKind::Android;
+    }
+    ChipKind::Unknown
+}
+
+/// 发现到的设备（FIND_DEVICE 响应解析结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDevice {
+    /// DEVICE_NAME（如 dev / Controller_0000）
+    pub name: String,
+    /// DEVICE_TYPE（自由字符串，原样保留：slave / switch_new / ...）
+    pub device_type: String,
+    /// CHIP_INFORMATION（如 rk3568_11 / ESP32-3.2.3-12222）
+    pub chip_information: String,
+    /// IP_0（设备 IP；开 adb 后 adb connect <ip>:5555 所需）
+    pub ip: String,
+    /// MASK_0
+    pub mask: String,
+    /// GATEWAY_0
+    pub gateway: String,
+    /// PHYSICAL_ADDRESS_0（设备 MAC；所有写操作按此 MAC 定向，原样回传）
+    pub mac: String,
+    /// DNS_0
+    pub dns: String,
+    /// 收到响应的来源 IP（UDP 源地址，排查用）
+    pub source_ip: String,
+}
+
+impl DiscoveredDevice {
+    /// 芯片类型判定（D-043 启发式）。
+    pub fn chip_kind(&self) -> ChipKind {
+        classify_chip(&self.chip_information)
+    }
+
+    /// 是否允许执行 ADB 相关操作（非 Android 灰显，未知默认放行）。
+    pub fn is_operable(&self) -> bool {
+        self.chip_kind() != ChipKind::NonAndroid
+    }
+
+    /// 去重键：MAC 归一（去空白 + 大写；原值仍原样保存在 `mac` 字段，
+    /// 下发命令时回传原值不做冒号/短横线转换）。
+    pub fn dedup_key(&self) -> String {
+        self.mac.trim().to_ascii_uppercase()
+    }
+}
+
+/// 解析 FIND_DEVICE 响应报文。返回 None 的情况：
+/// - 非 ITC 报文 / 缺少 ACTIONCODE；
+/// - ACTIONCODE 不是 `MedicalRequestNet`（不是发现响应）；
+/// - CMD 不是 `MedicalClient`（**方向过滤**：桌面自己发出的广播回环
+///   CMD=MedicalServer 必须丢弃，否则列表混入桌面机幽灵条目）；
+/// - 缺少 `PHYSICAL_ADDRESS_0`（MAC）或 `IP_0`（设备 IP）——二者是后续
+///   定向操作与 adb connect 的硬前提，缺任一不产出设备条目。
+///
+/// `DEVICE_TYPE` 自由字符串原样保留，不做枚举白名单校验。
+pub fn parse_device_response(text: &str, source_ip: &str) -> Option<DiscoveredDevice> {
+    let message = parse_itc_message(text)?;
+    if message.action_code()? != action::FIND_DEVICE {
+        return None;
+    }
+    if message.cmd()? != cmd::CLIENT {
+        return None;
+    }
+    let mac = message.get("PHYSICAL_ADDRESS_0").unwrap_or("").to_string();
+    let ip = message.get("IP_0").unwrap_or("").to_string();
+    if mac.trim().is_empty() || ip.trim().is_empty() {
+        return None;
+    }
+    Some(DiscoveredDevice {
+        name: message.get("DEVICE_NAME").unwrap_or("").to_string(),
+        device_type: message.get("DEVICE_TYPE").unwrap_or("").to_string(),
+        chip_information: message.get("CHIP_INFORMATION").unwrap_or("").to_string(),
+        ip,
+        mask: message.get("MASK_0").unwrap_or("").to_string(),
+        gateway: message.get("GATEWAY_0").unwrap_or("").to_string(),
+        mac,
+        dns: message.get("DNS_0").unwrap_or("").to_string(),
+        source_ip: source_ip.to_string(),
+    })
+}
+
+/// 按 MAC 去重写入设备列表：同 MAC 已存在则原地更新（保留首次出现顺序，
+/// 以最新响应为准）；否则追加。多台同型号设备同时应答时按 MAC 区分。
+pub fn upsert_device(devices: &mut Vec<DiscoveredDevice>, device: DiscoveredDevice) {
+    let key = device.dedup_key();
+    if let Some(existing) = devices.iter_mut().find(|d| d.dedup_key() == key) {
+        *existing = device;
+    } else {
+        devices.push(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真机实测响应（2026-12-24，172.16.14.9，rk3568 + medicalcare，383 字节）。
+    const REAL_ANDROID_RESPONSE: &str = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+REQUESTDESCRI: success\r\n\
+NETNUM: 1\r\n\
+CMD: MedicalClient\r\n\
+DEVICE_NAME: dev\r\n\
+DEVICE_TYPE: slave\r\n\
+CHIP_INFORMATION: rk3568_11\r\n\
+IP_0: 172.16.14.9\r\n\
+MASK_0: 255.255.255.0\r\n\
+GATEWAY_0: 172.16.15.254\r\n\
+PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n\
+DNS_0: 8.8.8.8\r\n\
+IP_1: 0\r\n\
+MASK_1: 0\r\n\
+GATEWAY_1: 0\r\n\
+PHYSICAL_ADDRESS_1: 0\r\n\
+DNS_1: 0\r\n\
+Content-Length: 1\r\n\
+END";
+
+    /// 真机实测广播扫到的 ESP32 交换机响应（非 Android，CHIP_INFORMATION
+    /// 以 ESP32 开头，DEVICE_TYPE=switch_new 不在源码 typeList 内）。
+    const REAL_ESP32_RESPONSE: &str = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+REQUESTDESCRI: success\r\n\
+NETNUM: 1\r\n\
+CMD: MedicalClient\r\n\
+DEVICE_NAME: Controller_0000\r\n\
+DEVICE_TYPE: switch_new\r\n\
+CHIP_INFORMATION: ESP32-3.2.3-12222\r\n\
+IP_0: 172.16.13.165\r\n\
+MASK_0: 255.255.248.0\r\n\
+GATEWAY_0: 172.16.13.1\r\n\
+PHYSICAL_ADDRESS_0: 30-3a-ba-11-79-cc\r\n\
+DNS_0: 8.8.8.8\r\n\
+IP_1: 0\r\n\
+MASK_1: 0\r\n\
+GATEWAY_1: 0\r\n\
+PHYSICAL_ADDRESS_1: 0\r\n\
+DNS_1: 0\r\n\
+Content-Length: 1\r\n\
+END";
+
+    #[test]
+    fn 发现包与真机实证85字节逐字节一致() {
+        let packet = build_find_device_packet();
+        // N1 真机脚本实证：发送 85 字节发现包
+        assert_eq!(packet.len(), 85);
+        let text = String::from_utf8(packet).unwrap();
+        assert_eq!(
+            text,
+            "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+CMD: MedicalServer\r\n\
+DEVICE_TYPE: ANY\r\n"
+        );
+        // 第 2 行（index 1）必须是 ACTIONCODE（设备端解析循环固定读该下标）
+        let second_line = text.split("\r\n").nth(1).unwrap();
+        assert!(second_line.starts_with("ACTIONCODE: "));
+    }
+
+    #[test]
+    fn 解析真机android发现响应() {
+        let device = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9")
+            .expect("真机响应应解析成功");
+        assert_eq!(device.name, "dev");
+        assert_eq!(device.device_type, "slave");
+        assert_eq!(device.chip_information, "rk3568_11");
+        assert_eq!(device.ip, "172.16.14.9");
+        assert_eq!(device.mask, "255.255.255.0");
+        assert_eq!(device.gateway, "172.16.15.254");
+        assert_eq!(device.mac, "42-4C-45-fc-23-63");
+        assert_eq!(device.dns, "8.8.8.8");
+        assert_eq!(device.source_ip, "172.16.14.9");
+        assert_eq!(device.chip_kind(), ChipKind::Android);
+        assert!(device.is_operable());
+    }
+
+    #[test]
+    fn 解析esp32响应_类型原样保留且灰显() {
+        let device = parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165")
+            .expect("ESP32 响应应解析成功");
+        // DEVICE_TYPE 自由字符串：switch_new 不在源码 typeList 内也必须保留
+        assert_eq!(device.device_type, "switch_new");
+        assert_eq!(device.name, "Controller_0000");
+        assert_eq!(device.chip_information, "ESP32-3.2.3-12222");
+        assert_eq!(device.mask, "255.255.248.0");
+        assert_eq!(device.mac, "30-3a-ba-11-79-cc");
+        assert_eq!(device.chip_kind(), ChipKind::NonAndroid);
+        assert!(!device.is_operable(), "非 Android 设备不可操作（按钮灰显）");
+    }
+
+    #[test]
+    fn 方向过滤_自身广播回环被丢弃() {
+        // 桌面自己发出的发现包（CMD: MedicalServer）被自己收到 → 必须丢弃
+        let request = String::from_utf8(build_find_device_packet()).unwrap();
+        assert!(
+            parse_device_response(&request, "172.16.14.212").is_none(),
+            "CMD=MedicalServer 的回环不能当设备响应"
+        );
+        // 即使带齐设备字段，CMD 不是 MedicalClient 也不接受
+        let spoof = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+CMD: MedicalServer\r\n\
+DEVICE_NAME: ghost\r\n\
+IP_0: 172.16.14.212\r\n\
+PHYSICAL_ADDRESS_0: AA-BB-CC-DD-EE-FF\r\n\
+END";
+        assert!(parse_device_response(spoof, "172.16.14.212").is_none());
+        // 缺少 CMD 字段也不接受（方向不明）
+        let no_cmd = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+IP_0: 172.16.14.9\r\n\
+PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n\
+END";
+        assert!(parse_device_response(no_cmd, "172.16.14.9").is_none());
+    }
+
+    #[test]
+    fn 非发现响应与畸形报文被忽略() {
+        // 其他 ACTIONCODE（如开 adb 回执）不是发现响应
+        let open_adb_receipt = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestOpenAdb\r\n\
+CMD: MedicalClient\r\n\
+END";
+        assert!(parse_device_response(open_adb_receipt, "172.16.14.9").is_none());
+        // 非 ITC 开头
+        assert!(parse_itc_message("HTTP/1.1 200 OK\r\nACTIONCODE: X\r\n").is_none());
+        // 缺少 ACTIONCODE
+        assert!(parse_itc_message("ITC/1.1 200 OK\r\nCMD: MedicalClient\r\nEND").is_none());
+        // 空报文
+        assert!(parse_itc_message("").is_none());
+        // 缺 MAC 或 IP 不产出设备条目
+        let no_mac = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+CMD: MedicalClient\r\n\
+IP_0: 172.16.14.9\r\n\
+END";
+        assert!(parse_device_response(no_mac, "172.16.14.9").is_none());
+        let no_ip = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestNet\r\n\
+CMD: MedicalClient\r\n\
+PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n\
+END";
+        assert!(parse_device_response(no_ip, "172.16.14.9").is_none());
+    }
+
+    #[test]
+    fn 通用报文解析支持空值与换行容错() {
+        // \n 分隔 + KEY: 空值 + 重复键保留首个 + END 之后忽略
+        let text = "ITC/1.1 200 OK\n\
+ACTIONCODE: MedicalRequestOpenAdb\n\
+CMD: MedicalClient\n\
+DEVICE_NAME:\n\
+DEVICE_NAME: 第二份\n\
+END\n\
+GARBAGE: 1\n";
+        let message = parse_itc_message(text).expect("应可解析");
+        assert_eq!(message.action_code(), Some("MedicalRequestOpenAdb"));
+        assert_eq!(message.cmd(), Some("MedicalClient"));
+        assert_eq!(message.get("DEVICE_NAME"), Some(""));
+        assert_eq!(message.get("GARBAGE"), None);
+    }
+
+    #[test]
+    fn 按mac去重_保留顺序且以最新为准() {
+        let first = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9").unwrap();
+        let mut second = first.clone();
+        second.name = "dev-renamed".to_string();
+        let esp32 = parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165").unwrap();
+
+        let mut list = Vec::new();
+        upsert_device(&mut list, first.clone());
+        upsert_device(&mut list, esp32.clone());
+        upsert_device(&mut list, second);
+        // 同 MAC 只保留一条，顺序按首次出现
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].mac, "42-4C-45-fc-23-63");
+        assert_eq!(list[0].name, "dev-renamed");
+        assert_eq!(list[1].mac, "30-3a-ba-11-79-cc");
+    }
+
+    #[test]
+    fn 芯片类型判定_已知非android灰显未知默认可操作() {
+        assert_eq!(classify_chip("rk3568_11"), ChipKind::Android);
+        assert_eq!(classify_chip("RK3399"), ChipKind::Android);
+        assert_eq!(classify_chip("ESP32-3.2.3-12222"), ChipKind::NonAndroid);
+        assert_eq!(classify_chip("esp8266"), ChipKind::NonAndroid);
+        assert_eq!(classify_chip("STM32F103"), ChipKind::NonAndroid);
+        // 未知前缀：默认放行（误灰显代价大于误放行，D-043）
+        assert_eq!(classify_chip("XYZ-9000"), ChipKind::Unknown);
+        assert_eq!(classify_chip(""), ChipKind::Unknown);
+        assert!(classify_chip("XYZ-9000") != ChipKind::NonAndroid);
+    }
+}
