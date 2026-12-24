@@ -128,7 +128,7 @@ fn extract_zip(archive: &Path, dest_root: &Path) -> Result<bool, String> {
         let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
         std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
         #[cfg(unix)]
-        apply_unix_mode(&entry, &out_path);
+        apply_unix_mode(entry.unix_mode(), &out_path);
     }
     Ok(true)
 }
@@ -194,10 +194,12 @@ fn find_by_prefix(dir: &Path, prefix: &str, ext: &str) -> Option<PathBuf> {
 }
 
 /// Unix 下按 zip 条目 mode 设置可执行位（adb/scrcpy 必须可执行）。
+/// 只接收 unix_mode() 结果（Option<u32>）而非 ZipFile 引用——避免依赖
+/// zip 的泛型类型签名（macOS 编译曾因此漏泛型参数报错 E0107，R5 返工修复）。
 #[cfg(unix)]
-fn apply_unix_mode(entry: &zip::read::ZipFile, out_path: &Path) {
+fn apply_unix_mode(mode: Option<u32>, out_path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Some(mode) = entry.unix_mode() {
+    if let Some(mode) = mode {
         let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(mode));
     } else if out_path.extension().is_none() {
         // zip 无 mode 信息且文件无扩展名（Unix 可执行文件常态）：补 0o755
