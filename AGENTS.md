@@ -44,11 +44,13 @@ ADB Desk 是一款独立、轻量级的跨平台（当前目标：Windows / macO
    必须调用官方 Android SDK Platform Tools 的 `adb` 可执行文件。
 2. 优先自动检测系统已安装的 ADB（PATH、常见 SDK 路径），允许用户手动指定路径。
    本机已知路径示例：`C:\app\asSdk\platform-tools\adb.exe`。
-   程序自带 platform-tools/scrcpy（返工 R5，D-039）只作**最后兜底**：
-   检测优先级 = 用户配置 > 系统 PATH > SDK 环境变量 > 常见位置 > 自带。
-3. 若系统无 ADB，程序自带的 platform-tools 兜底可用（构建时从 tools/
-   解压，官方原始二进制未修改）；不再提供下载管理功能（自带包已覆盖
-   该场景，无网络下载行为）。
+   程序自带 scrcpy 包（返工 R5，D-039；返工 R6 阶段 4 精简：三平台
+   scrcpy 包内已解包实测均含 adb，不再单独自带 platform-tools）只作
+   **最后兜底**：检测优先级 = 用户配置 > 系统 PATH > SDK 环境变量 >
+   常见位置 > 自带 scrcpy 目录内 adb。
+3. 若系统无 ADB，程序自带 scrcpy 包内的 adb 兜底可用（构建时从 tools/
+   解压到 exe 旁 `tools/scrcpy/`，官方原始二进制未修改）；不再提供下载
+   管理功能（自带包已覆盖该场景，无网络下载行为）。
 4. 所有 ADB 操作统一通过 `AdbService` 封装；UI 层不得直接执行 ADB 命令。
 5. 使用进程参数数组传参，**禁止字符串拼接本地 Shell 命令**。
 6. 本地 Shell 与 Android 远程 Shell 的参数转义必须明确区分。

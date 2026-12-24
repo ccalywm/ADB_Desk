@@ -674,9 +674,14 @@ clippy 零新增；真机端到端实证：构造含 Authorization/Cookie 的 pc
   二次确认）+ 记住样式（`[file_manager]` 段 serde(default) 旧配置兼容）；
   图片预览已有不重做。本机 macOS 无 ADB 设备连接，真机实测项（设备端
   宫格/编辑回写/拖拽落盘）待用户在 Windows 真机环境验证后验收。
-- 阶段 4（第 9 点）：自带工具精简——先核验 Linux/mac scrcpy 包内 adb，
-  成立则去掉 platform-tools（build.rs 只解 scrcpy，AdbLocator 加 scrcpy
-  目录 adb 候选仍排系统之后兜底），不成立则如实汇报按平台保留。
+- **阶段 4（第 9 点）已完成编码与 macOS 构建验证，待用户真机验收**：
+  解包核验三平台 scrcpy 包（linux x86_64 / macos aarch64 / macos x86_64 /
+  win64 v5.2）**均含真实 adb**（ELF / universal Mach-O 可运行 / PE32）；
+  build.rs 只解压 scrcpy（不再解 platform-tools，缺 adb 时警告）；
+  AdbLocator 最后兜底改为 `tools/scrcpy/` 内 adb（仍排系统候选之后，
+  source「程序自带」），删除 `bundled_platform_tools_dir()`；同步更新
+  D-039 修订、AGENTS.md 3.1-2/3、build.rs 注释；单测 247/247（新增
+  自带 scrcpy 目录解析单测）。真机验收项见 PROGRESS.md 阶段 4 节。
 
 ### 第十二阶段：功能整合与稳定性优化（第十、十一阶段完成后）
 

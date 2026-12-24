@@ -1,10 +1,13 @@
 // 构建脚本：
 // 1. Windows 下增大主线程栈（默认 1MB 不足以承载 gpui 深递归渲染，KI-012）；
-// 2. 自带工具解压（返工 R5，D-039）：把仓库 tools/ 下当前宿主平台的
-//    platform-tools zip 与 scrcpy 压缩包解压到构建产物旁的 tools/ 目录，
-//    随 exe 一起分发。运行时 locator 把它作为**最后兜底**——系统已装的
-//    adb/scrcpy 优先（AGENTS 3.1-2）。解压用构建期依赖 zip/tar/flate2，
-//    不进产品二进制。压缩包缺失时警告跳过（优雅降级，不阻断构建）。
+// 2. 自带工具解压（返工 R5，D-039；返工 R6 阶段 4 精简）：只把仓库 tools/
+//    下当前宿主平台的 scrcpy 压缩包解压到构建产物旁的 tools/scrcpy/，随 exe
+//    一起分发。三平台 scrcpy 包内均已实测自带 adb（Windows adb.exe /
+//    Linux ELF adb / macOS universal Mach-O adb，D-039 修订），因此不再单独
+//    解压 platform-tools。运行时 locator 把其中的 adb/scrcpy 作为**最后
+//    兜底**——系统已装的优先（AGENTS 3.1-2）。解压用构建期依赖
+//    zip/tar/flate2，不进产品二进制。压缩包缺失时警告跳过（优雅降级，
+//    不阻断构建）。
 
 use std::path::{Path, PathBuf};
 
@@ -36,31 +39,10 @@ fn extract_bundled_tools() {
         return; // 警告已在函数内输出
     };
 
-    // ---- platform-tools（adb）：按宿主平台选 zip，包内顶层即 platform-tools/ ----
-    let pt_zip_name = if cfg!(target_os = "windows") {
-        "platform-tools-latest-windows.zip"
-    } else if cfg!(target_os = "macos") {
-        "platform-tools-latest-darwin.zip"
-    } else {
-        "platform-tools-latest-linux.zip"
-    };
-    let adb_exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
-    if dest_root.join("platform-tools").join(adb_exe_name).is_file() {
-        // 增量构建：已解压过，跳过
-    } else {
-        match extract_zip(&tools_src.join(pt_zip_name), &dest_root) {
-            Ok(true) => println!("cargo:warning=已解压自带 platform-tools（{pt_zip_name}）"),
-            Ok(false) => println!(
-                "cargo:warning=tools/{pt_zip_name} 不存在，跳过（运行时无自带 adb 兜底）"
-            ),
-            Err(err) => {
-                println!("cargo:warning=解压 {pt_zip_name} 失败（跳过）：{err}")
-            }
-        }
-    }
-
     // ---- scrcpy：Windows 是 zip（顶层 scrcpy-win64-vX.Y/）；
-    //      macOS/Linux 是 tar.gz（顶层同样带版本目录）→ 统一重命名为 scrcpy/ ----
+    //      macOS/Linux 是 tar.gz（顶层同样带版本目录）→ 统一重命名为 scrcpy/。
+    //      包内同时自带 adb（返工 R6 阶段 4 已解包核验三平台均含），
+    //      因此无需再单独解压 platform-tools（D-039 修订）。 ----
     let scrcpy_exe = if cfg!(windows) { "scrcpy.exe" } else { "scrcpy" };
     if dest_root.join("scrcpy").join(scrcpy_exe).is_file() {
         // 增量构建：已解压过，跳过
@@ -89,6 +71,14 @@ fn extract_bundled_tools() {
             Err(err) => println!("cargo:warning=解压 scrcpy 失败（跳过）：{err}"),
         }
     }
+
+    // 兜底提示：scrcpy 包内应同时含 adb（返工 R6 阶段 4 核验三平台均含）
+    let adb_exe = if cfg!(windows) { "adb.exe" } else { "adb" };
+    if !dest_root.join("scrcpy").join(adb_exe).is_file() {
+        println!(
+            "cargo:warning=自带 scrcpy 目录内未找到 {adb_exe}（运行时无自带 adb 兜底）"
+        );
+    }
 }
 
 /// 仓库 tools/ 目录（CARGO_MANIFEST_DIR = crates/adb-desk，上溯两级）。
@@ -102,7 +92,7 @@ fn repo_tools_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// 解压 zip 到 dest_root（保留包内目录结构，如 platform-tools/adb.exe）。
+/// 解压 zip 到 dest_root（保留包内目录结构，如 scrcpy-win64-vX.Y/）。
 /// 返回 Ok(true) = 实际解压；Ok(false) = 压缩包不存在（跳过）。
 fn extract_zip(archive: &Path, dest_root: &Path) -> Result<bool, String> {
     if !archive.is_file() {

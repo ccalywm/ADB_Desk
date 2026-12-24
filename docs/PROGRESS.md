@@ -2677,6 +2677,36 @@ txt 预览编辑+搜索+保存回写 / 记住样式。
   `col_resize_handle` 使用同样的 `on_drag` 起点写法（M5 列宽拖拽可能
   同样一跳即到钳制上限），本次未在需求范围内，如需一并修复请告知。
 
+## 返工 R6 阶段 4：自带工具精简（2026-12-24）
+
+按用户决策 ②（D-039 修订）：全平台只自带 scrcpy、去掉 platform-tools。
+
+**第一步解包核验（实证）：** tools/ 下四个 scrcpy 包均含真实 adb：
+- `scrcpy-linux-x86_64-v5.2.tar.gz`：`adb`（ELF 64-bit x86-64 可执行）
+  与 `scrcpy`；
+- `scrcpy-macos-aarch64-v5.2.tar.gz` / `scrcpy-macos-x86_64-v5.2.tar.gz`：
+  `adb` 为 Mach-O universal（x86_64+arm64，实测 `adb version` =
+  37.0.4-17106620 可运行）与对应架构 `scrcpy`；
+- `scrcpy-win64-v5.2.zip`：`adb.exe`（PE32）与 `scrcpy.exe`（PE32+）。
+结论：全平台可去掉 platform-tools，自带 scrcpy 包内 adb 作最后兜底。
+
+**实现：**
+- build.rs：删除 platform-tools 解压分支，只解压 scrcpy 到 exe 旁
+  `tools/scrcpy/`；解压后若目录内缺 adb 输出 `cargo:warning` 提示；
+  头部注释同步（D-039 修订）；
+- AdbLocator：最后兜底候选改为 `tools/scrcpy/` 内 adb（仍排全部系统
+  候选之后，source「程序自带」）；删除 `bundled_platform_tools_dir()`；
+  `bundled_scrcpy_dir()` 抽 `scrcpy_dir_beside(exe)` 纯函数便于单测；
+- 文档：AGENTS.md 3.1-2/3、DECISIONS.md D-039 修订、DEVELOPMENT_PLAN.md；
+- `tools/platform-tools-*.zip` 不再被构建使用（本地文件未删；tools/ 本就
+  .gitignore 不入库）。
+
+**验证（本机 macOS；界面/真机验证按新分工由用户执行）：**
+- `cargo test`：**247/247 通过**（新增 1：自带 scrcpy 目录解析含 adb 路径）；
+- 清空 target/debug/tools 后强制重跑构建脚本：产物只有 `tools/scrcpy/`
+  （含 `adb` 与 `scrcpy`），无 platform-tools 目录；
+- `cargo build`（debug）通过。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2709,10 +2739,10 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（②④⑤⑧⑩①，含 ⑤
+**返工 R6（用户新反馈十点）分 4 阶段执行：阶段 1（②④⑤⑧⑩①，含 ⑤
 反馈修正 D-041）与阶段 2（第 3+6 点，D-044）已完成真机实测；阶段 3
-（第 7 点，D-045）已完成编码与 macOS 构建验证，等待用户真机验收；
-验收后进入阶段 4**。
+（第 7 点，D-045，用户已确认「可以了」）与阶段 4（第 9 点，D-039 修订）
+已完成编码与 macOS 构建验证，等待用户验证阶段 4**。
 
 - R5 九点已全部实装并真机验证（用户验收通过）。
 - **R6 阶段 1 已完成并验收**（「返工 R6 阶段 1」+「反馈修正」两节）。
@@ -2735,11 +2765,15 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
   debug/release 双构建成功、本次改动 clippy 零新增；**验证分工已按用户
   指示写入 AGENTS.md（AI 只写并跑单元测试，界面/真机验证由用户执行，
   汇报附「用户验证清单」）**。
-- **待执行（用户验收阶段 3 后）**：
-  - 阶段 4（第 9 点）：自带工具精简——**先解包核验 Linux/mac scrcpy 包内
-    是否真含 adb**（用户称三平台都自带；Windows 已实证含 adb.exe）；若某
-    平台不含则如实汇报、只为该平台保留 platform-tools 兜底，不擅自决定；
-    同步更新 D-039/AGENTS/build.rs。
+- **R6 阶段 4 已完成编码（待用户验证）**（本节上方「返工 R6 阶段 4」）：
+  解包核验三平台 scrcpy 包均含真实 adb → build.rs 只解压 scrcpy、
+  AdbLocator 最后兜底改为 `tools/scrcpy/` 内 adb（排全部系统候选之后）、
+  删除 `bundled_platform_tools_dir()`、D-039 修订 + AGENTS.md 3.1-2/3 同步。
+  247/247 测试（新增 1）、清空产物工具目录重跑验证只产出 `tools/scrcpy/`
+  （含 adb+scrcpy）、debug 构建通过。
+- **待用户验证后**：R6 四个阶段全部完成；后续可选：第十三阶段「设备发现
+  与 UDP 救援」（N1 协议验证已完成，编码未开工）或第十二阶段整合优化，
+  实施时机由用户决定。
 
 **已规划、N1 协议验证已完成、编码未开工（用户 2026-12-24 提出）：
 第十三阶段「设备发现与 UDP 救援」（模块 M）**——利用 ITC 医护 App 自带的

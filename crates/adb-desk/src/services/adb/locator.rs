@@ -29,8 +29,9 @@ impl AdbLocator {
     /// 同步收集候选路径（仅文件系统查询，无进程执行，可在 UI 线程调用）。
     ///
     /// 顺序即优先级：配置覆盖 > PATH > ANDROID_HOME/ANDROID_SDK_ROOT >
-    /// 各平台常见安装位置 > 程序自带兜底（返工 R5，D-039：系统已装优先）。
-    /// Windows 可执行文件名自动补 .exe。
+    /// 各平台常见安装位置 > 程序自带兜底（返工 R5，D-039；返工 R6 阶段 4
+    /// 精简为「自带 scrcpy 包内 adb」，三平台 scrcpy 包均已实测含 adb：
+    /// 系统已装优先）。Windows 可执行文件名自动补 .exe。
     pub fn collect(configured_path: Option<&str>) -> Self {
         let mut seen = HashMap::new();
         let mut candidates = Vec::new();
@@ -77,10 +78,11 @@ impl AdbLocator {
             push(adb_in_dir(&dir), "常见 SDK 位置");
         }
 
-        // 5. 程序自带 platform-tools（返工 R5，D-039）：构建时从 tools/ 解压到
-        //    exe 旁 tools/platform-tools/。**最后兜底**——系统已装的优先
-        //    （AGENTS 3.1-2：优先自动检测系统 ADB），仅当上述全部缺失时启用。
-        if let Some(dir) = bundled_platform_tools_dir() {
+        // 5. 程序自带 scrcpy 包内 adb（返工 R5，D-039；返工 R6 阶段 4 精简）：
+        //    构建时从 tools/ 解压到 exe 旁 tools/scrcpy/，三平台 scrcpy 包内
+        //    均已实测含 adb，故不再单独自带 platform-tools。**最后兜底**——
+        //    系统已装的优先（AGENTS 3.1-2），仅当上述全部缺失时启用。
+        if let Some(dir) = bundled_scrcpy_dir() {
             push(adb_in_dir(&dir), "程序自带");
         }
 
@@ -93,17 +95,16 @@ impl AdbLocator {
     }
 }
 
-/// 程序自带的 platform-tools 目录（exe 旁 tools/platform-tools/）。
-/// current_exe 失败或目录不存在时返回 None（无自带兜底，不影响其它候选）。
-pub fn bundled_platform_tools_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.join("tools").join("platform-tools");
-    dir.is_dir().then_some(dir)
-}
-
-/// 程序自带的 scrcpy 目录（exe 旁 tools/scrcpy/）。scrcpy_locator 复用。
+/// 程序自带的 scrcpy 目录（exe 旁 tools/scrcpy/）。adb 与 scrcpy 两个
+/// locator 共用：包内同时含 scrcpy 与 adb（返工 R6 阶段 4 核验）。
 pub fn bundled_scrcpy_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
+    scrcpy_dir_beside(&exe)
+}
+
+/// 给定可执行文件路径，返回同级 tools/scrcpy/ 目录（存在才返回）。
+/// 抽成纯函数便于单测（不依赖 current_exe）。
+fn scrcpy_dir_beside(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?.join("tools").join("scrcpy");
     dir.is_dir().then_some(dir)
 }
@@ -250,5 +251,23 @@ mod tests {
             assert_eq!(bix, cands.len() - 1, "自带候选必须是最后一个");
         }
         // 不存在（cargo test 的 exe 在 deps/ 下无 tools/）也合法：跳过断言
+    }
+
+    #[test]
+    fn 自带_scrcpy_目录解析含_adb_路径() {
+        // 返工 R6 阶段 4：自带兜底改为「exe 旁 tools/scrcpy/ 内 adb」
+        let root = std::env::temp_dir().join(format!("adbdesk_scrcpy_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let scrcpy_dir = root.join("tools").join("scrcpy");
+        std::fs::create_dir_all(&scrcpy_dir).unwrap();
+        let exe = root.join(if cfg!(windows) { "adb-desk.exe" } else { "adb-desk" });
+        let found = scrcpy_dir_beside(&exe).expect("应找到 tools/scrcpy 目录");
+        assert_eq!(normalize_key(&found), normalize_key(&scrcpy_dir));
+        let adb = adb_in_dir(&found);
+        let expected = if cfg!(windows) { "adb.exe" } else { "adb" };
+        assert_eq!(adb.file_name().and_then(|n| n.to_str()), Some(expected));
+        // 目录不存在时返回 None
+        assert!(scrcpy_dir_beside(&root.join("missing").join("adb-desk")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

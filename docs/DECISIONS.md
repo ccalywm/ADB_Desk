@@ -905,6 +905,20 @@
 - **影响：** build.rs 从 6 行扩到 ~200 行；Cargo.toml 新增
   `[build-dependencies]`；services/adb/locator.rs 与 scrcpy_locator.rs
   各加自带候选；2 个单测（用户配置排首位、自带候选在全部系统候选之后）。
+- **修订（返工 R6 阶段 4，2026-12-24，用户决策 ②）：去掉 platform-tools，
+  全平台只自带 scrcpy（包内自带 adb）。** 解包核验实证：
+  - `scrcpy-linux-x86_64-v5.2.tar.gz`：含 `adb`（ELF 64-bit x86-64 可执行）
+    与 `scrcpy`；
+  - `scrcpy-macos-aarch64-v5.2.tar.gz` / `scrcpy-macos-x86_64-v5.2.tar.gz`：
+    均含 `adb`（Mach-O universal x86_64+arm64，实测 `adb version` =
+    `37.0.4-17106620` 可运行）与对应架构 `scrcpy`；
+  - `scrcpy-win64-v5.2.zip`：含 `adb.exe`（PE32）与 `scrcpy.exe`（PE32+）。
+  据此：build.rs 只解压 scrcpy 到 exe 旁 `tools/scrcpy/`（不再解
+  platform-tools；解压后若缺 adb 输出 cargo:warning）；AdbLocator 最后
+  兜底候选改为 `tools/scrcpy/` 内 adb（仍排全部系统候选之后，source 仍
+  「程序自带」），删除 `bundled_platform_tools_dir()`；scrcpy_locator
+  复用同一 `bundled_scrcpy_dir()`。`tools/platform-tools-*.zip` 不再被
+  构建使用（本地文件保留未删，tools/ 本就 .gitignore 不入库）。
 
 ## D-040 快捷操作独立成模块（第 11 导航项）+ 设备信息页亮度/音量卡片
 
