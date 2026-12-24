@@ -31,7 +31,7 @@ use gpui_kit::component::list::{
     ListDelegate, ListItem, ListState as PopupListState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
     h_flex, v_flex,
@@ -1446,10 +1446,12 @@ impl Render for LogcatView {
                         .relative()
                         .child(row_list.size_full())
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
-                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
                         .child(
                             Scrollbar::vertical(&self.list)
                                 .id("logcat-vscroll")
+                                .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
                         .into_any_element()
@@ -1470,10 +1472,12 @@ impl Render for LogcatView {
                             ),
                         )
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
-                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
                         .child(
                             Scrollbar::vertical(&self.list)
                                 .id("logcat-vscroll")
+                                .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
                         .into_any_element()

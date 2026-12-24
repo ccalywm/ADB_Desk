@@ -141,9 +141,6 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                     .text_sm()
                     .text_color(muted_fg),
             )
-            .when_some(last_error.clone(), |this, err| {
-                this.child(Label::new(err.to_string()).text_sm().text_color(danger))
-            })
             .into_any_element()
     } else {
         v_flex()
@@ -157,19 +154,41 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
             .into_any_element()
     };
 
-    // 最近一次操作结果消息（如无线连接输出）
-    let message_bar = last_message.map(|msg| {
-        h_flex()
-            .w_full()
-            .gap_2()
-            .items_center()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(hsla(0.58, 0.6, 0.5, 0.12))
-            .child(Icon::new(IconName::Info).small().flex_shrink_0())
-            .child(Label::new(msg.to_string()).text_xs())
-    });
+    // 最近一次操作结果：错误优先（红色错误条），否则显示普通信息（如无线连接输出）
+    let message_bar: Option<AnyElement> = if let Some(err) = last_error.clone() {
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(hsla(0.0, 0.7, 0.5, 0.14))
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .small()
+                        .text_color(danger)
+                        .flex_shrink_0(),
+                )
+                .child(Label::new(err.to_string()).text_xs().text_color(danger))
+                .into_any_element(),
+        )
+    } else {
+        last_message.map(|msg| {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(hsla(0.58, 0.6, 0.5, 0.12))
+                .child(Icon::new(IconName::Info).small().flex_shrink_0())
+                .child(Label::new(msg.to_string()).text_xs())
+                .into_any_element()
+        })
+    };
 
     v_flex()
         .size_full()

@@ -23,7 +23,7 @@ use crate::domain::device::{
     Device, DeviceState, apply_props, parse_track_devices_payload, split_track_frames,
 };
 use crate::infra::process::{ProcessHandle, StreamChunk};
-use crate::services::adb::AdbService;
+use crate::services::adb::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
 
 /// 设备服务事件（UI 订阅后触发重渲染；错误详情通过 last_error/last_message 承载）。
 #[derive(Debug, Clone, Copy)]
@@ -404,25 +404,51 @@ impl DeviceService {
 
     /// 无线连接设备（adb connect）。返回 Task，完成后给出结果文本（UI 通知展示）。
     /// track-devices 会随后自动推送新设备状态。
+    ///
+    /// 注意：`adb connect` 失败时退出码仍可能为 0（输出 "failed to connect to ..."），
+    /// 需按输出判断成功与否；超时错误单独映射为含目标地址的中文提示，方便定位
+    /// IP/端口填错（用户反馈：终端能连、应用超时，实际是应用连了另一个 IP）。
     pub fn connect_wireless(
         &mut self,
         host_port: String,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Option<String>> {
         let adb = self.adb.clone();
+        let target = host_port.clone();
         cx.spawn(async move |this, cx| {
             let result = adb.connect(&host_port).await;
             this.update(cx, |service, cx| {
                 let message: SharedString = match result {
                     Ok(output) => {
-                        let text = output.stdout.trim().to_string();
-                        // track-devices 会随后推送新设备
-                        service.last_error = None;
-                        text
+                        // 不同 adb 版本成功/失败信息所在流不一致，取非空流
+                        let raw = if output.stdout.trim().is_empty() {
+                            output.stderr.trim().to_string()
+                        } else {
+                            output.stdout.trim().to_string()
+                        };
+                        if let Some(explain) = connect_failure_explain(&raw) {
+                            let msg = format!("{explain}（目标：{target}；ADB 原始输出：{raw}）");
+                            service.last_error = Some(msg.clone().into());
+                            msg
+                        } else {
+                            // track-devices 会随后推送新设备
+                            service.last_error = None;
+                            if raw.is_empty() {
+                                format!("已连接 {target}")
+                            } else {
+                                raw
+                            }
+                        }
                     }
                     Err(err) => {
-                        service.last_error = Some(err.to_string().into());
-                        err.to_string()
+                        let msg = match err {
+                            AdbError::Timeout { .. } => format!(
+                                "无线连接超时：{target} 在 {CONNECT_TIMEOUT_SECS} 秒内无响应。请确认 IP 与端口填写正确（可先在终端执行 adb connect {target} 验证），且设备与电脑在同一局域网"
+                            ),
+                            other => format!("无线连接失败：{other}"),
+                        };
+                        service.last_error = Some(msg.clone().into());
+                        msg
                     }
                 }
                 .into();

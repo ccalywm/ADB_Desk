@@ -1574,6 +1574,7 @@ impl Render for Root {
             self.sidebar_collapsed,
             self.active_module,
             ctx.root.clone(),
+            cx,
         );
 
         // 中间内容区：仅渲染当前模块页面（未激活模块不创建视图、不启动后台任务）。

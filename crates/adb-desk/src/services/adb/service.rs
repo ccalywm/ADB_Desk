@@ -23,6 +23,10 @@ use futures::FutureExt as _;
 /// 一次性命令默认超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// `adb connect` 超时（秒）。目标不可达时 adb 自身会等待 TCP 超时（局域网
+/// ARP 超时可达 75 秒），应用侧到点强制终止并提示目标地址，避免界面长时间无反馈。
+pub const CONNECT_TIMEOUT_SECS: u64 = 15;
+
 /// ADB 操作错误。Display 为中文用户提示，internal 保留原始输出。
 #[derive(Debug, thiserror::Error)]
 pub enum AdbError {
@@ -241,7 +245,12 @@ impl AdbService {
 
     /// `adb connect HOST:PORT`：无线连接。
     pub async fn connect(&self, host_port: &str) -> Result<CommandOutput, AdbError> {
-        self.run(&["connect", host_port]).await
+        self.run_with(
+            None,
+            &["connect", host_port],
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+        )
+        .await
     }
 
     /// `adb pair HOST:PORT CODE`：Android 11+ 无线调试配对。
@@ -275,6 +284,37 @@ impl AdbService {
         self.run(&["start-server"]).await?;
         Ok(())
     }
+}
+
+/// 判断 `adb connect` 输出是否表示失败，命中时返回中文解释。
+///
+/// `adb connect` 失败时退出码通常仍为 0（如 "failed to connect to '1.2.3.4:5555':
+/// Connection refused"），不能只看退出码；成功输出（"connected to ..." /
+/// "already connected to ..."）返回 None。
+pub fn connect_failure_explain(raw: &str) -> Option<String> {
+    let lower = raw.to_lowercase();
+    if lower.contains("timed out") || lower.contains("no route to host") {
+        return Some(
+            "无法连接到设备：连接超时。请检查 IP 与端口是否正确、设备是否开启无线调试且与电脑在同一局域网"
+                .to_string(),
+        );
+    }
+    if lower.contains("connection refused") {
+        return Some(
+            "无法连接到设备：目标拒绝连接。请确认端口正确（无线调试端口可能已变化，请查看设备上的无线调试页面）"
+                .to_string(),
+        );
+    }
+    if lower.contains("failed to authenticate") || lower.contains("unauthorized") {
+        return Some("无法连接到设备：认证失败，请在设备上重新确认无线调试配对".to_string());
+    }
+    if lower.contains("failed to connect")
+        || lower.contains("unable to connect")
+        || lower.contains("cannot connect")
+    {
+        return Some(explain_failure(&["connect"], raw));
+    }
+    None
 }
 
 /// 根据命令与原始输出给出中文解释（外部英文错误保留原文，附加中文说明，约束 3.3-10）。
@@ -387,5 +427,23 @@ mod tests {
         // 无特征输出时按命令名兜底
         let explain3 = explain_failure(&["connect"], "some unknown output");
         assert!(explain3.contains("无线连接失败"));
+    }
+
+    #[test]
+    fn 连接失败输出判定() {
+        // 退出码为 0 但输出失败信息（adb connect 的常见行为）
+        let refused = connect_failure_explain(
+            "failed to connect to '192.168.1.110:5555': Connection refused",
+        );
+        assert!(refused.is_some_and(|s| s.contains("拒绝连接")));
+        let timed_out = connect_failure_explain(
+            "failed to connect to '192.168.1.100:5555': Operation timed out",
+        );
+        assert!(timed_out.is_some_and(|s| s.contains("连接超时")));
+        let generic = connect_failure_explain("failed to connect to 1.2.3.4:5555");
+        assert!(generic.is_some_and(|s| s.contains("无法连接到设备")));
+        // 成功输出不应误判为失败
+        assert!(connect_failure_explain("connected to 192.168.1.110:5555").is_none());
+        assert!(connect_failure_explain("already connected to 192.168.1.110:5555").is_none());
     }
 }

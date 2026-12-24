@@ -32,7 +32,7 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
@@ -1271,10 +1271,12 @@ impl Render for AppsView {
                         .w_full()
                         .relative()
                         .child(app_list.size_full())
-                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
                         .child(
                             Scrollbar::vertical(&self.list_state)
                                 .id("apps-vscroll")
+                                .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
                         .on_drop(move |paths: &ExternalPaths, window, cx| {

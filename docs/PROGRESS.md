@@ -2857,6 +2857,39 @@ N2/N3 未开工（等 N1 真机验收后继续；N3 批量改 IP 方案须先与
 通过且 rustc 零警告；`cargo clippy --all-targets` 总数 39（与基线一致，
 本次改动零新增）。界面行为由用户验证。
 
+## 返工 R7 二次修正（2026-12-25，用户反馈三点）
+
+1. **虚拟列表滚动条常驻显示**：gpui-base 默认 `ScrollbarMode::Scrolling`
+   （仅滚动时短暂显示、2 秒后淡出；macOS 系统设为「始终显示滚动条」时主题
+   还会投影为 `Hover`，只在悬停滚动条区域才显示），因此用户滚动时几乎看不到。
+   七处 `Scrollbar::vertical(...)`（应用管理、设备信息进程、网络监控、Logcat
+   换行/非换行、文件管理设备/本地）显式加 `.mode(ScrollbarMode::Always)`，
+   内容超出视口即常驻显示（内容未超出时 Scrollbar 自身仍不绘制）。
+2. **侧栏设置项左对齐 + 整行可点**：上一轮外层 div 包 Button 的方案，因 gpui
+   div 默认 flex 且 align-items: stretch 会把 Button 拉满整行，Button 内部
+   `justify_center` 导致文字居中。改为自绘行：外层
+   `div().id("sidebar-settings-item").w_full().rounded(...).text_sm()` 绑定
+   hover/active 样式与 on_click，内层 `h_flex` 左对齐图标 + 文本（折叠时仅图标
+   居中），配色/尺寸对齐上方 `SidebarMenuItem`；`sidebar::render` 增加
+   `cx: &App` 参数取主题色。
+3. **无线连接超时定位与错误提示**：
+   - 排查结论：应用 `config.toml` 保存的是 `wireless_connect_ip = "192.168.1.100"`
+     （占位示例地址），而本机 `adb devices` 实际设备为 `192.168.1.110:5555`；
+     `adb connect` 连不可达局域网 IP 会等 TCP 超时（实测 >16s），应用 15 秒
+     强杀并报 `ADB 命令超时（15000ms）：connect 192.168.1.100:5555`。两者用的是
+     同一个 adb 与同一个 ADB Server，终端用正确 IP 可立即连上。
+   - 改进：`AdbService::connect` 显式 15 秒超时（`CONNECT_TIMEOUT_SECS`）；新增
+     `connect_failure_explain` 按输出判定失败（`adb connect` 失败时退出码仍可能
+     为 0，如 `failed to connect ... Connection refused/timed out`），按拒绝连接/
+     超时/认证失败给出中文解释；`DeviceService::connect_wireless` 超时映射为含
+     目标地址的中文提示（建议先用终端 `adb connect <目标>` 验证）；设备管理页
+     新增红色错误条优先展示 `last_error`（原先仅空列表时显示错误，连接失败时
+     只有蓝色信息条，目标 IP 容易被忽略）。
+
+**验证：** `cargo test --offline` 261/261 通过（新增 `连接失败输出判定` 单测）；
+`cargo build --offline` 通过且 rustc 零警告；`cargo clippy --all-targets` 总数
+39（与基线一致，本次改动零新增）。界面行为由用户验证。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

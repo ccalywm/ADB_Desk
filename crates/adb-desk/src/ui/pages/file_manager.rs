@@ -28,7 +28,7 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
@@ -2604,10 +2604,12 @@ impl Render for FileBrowser {
                         .w_full()
                         .relative()
                         .child(device_list)
-                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧）
+                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧；
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
                         .child(
                             Scrollbar::vertical(&self.device_list)
                                 .id("device-file-vscroll")
+                                .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
                         // 外部文件拖入 → 上传
@@ -3098,10 +3100,12 @@ impl Render for FileBrowser {
                         .w_full()
                         .relative()
                         .child(local_list)
-                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧）
+                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧；
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
                         .child(
                             Scrollbar::vertical(&self.local_list)
                                 .id("local-file-vscroll")
+                                .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
                         .on_drop(move |payload: &DeviceDragPayload, window, cx| {

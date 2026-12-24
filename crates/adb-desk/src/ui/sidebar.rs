@@ -1,24 +1,30 @@
 // 左侧导航栏：8 个功能模块入口 + 底部设置入口，支持折叠为图标模式。
 // 点击菜单项通过 WeakEntity<Root> 切换当前模块页面。
 use gpui::{
-    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    App, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, div, px,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
     SidebarMenuItem,
 };
-use gpui_kit::component::{Collapsible as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Collapsible as _, Icon, Sizable as _, StyledExt as _, h_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::ui::pages::ModulePage;
 use crate::ui::root::Root;
 
 /// 渲染左侧导航栏。
-pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> impl IntoElement {
+pub fn render(
+    collapsed: bool,
+    active: ModulePage,
+    root: WeakEntity<Root>,
+    cx: &App,
+) -> impl IntoElement {
     // 8 个模块入口组成一个分组菜单。
     let menu = SidebarMenu::new().children(
         ModulePage::nav_items().into_iter().map(|module| {
@@ -39,6 +45,17 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
 
     let footer_root = root;
 
+    // 底部设置项自绘为与上方导航项一致的整行样式（左对齐图标 + 文字）：
+    // 用 Button 会因 flex 拉伸而内容居中，且空白区域不响应点击
+    // （用户反馈：文字靠左、整行可点）。配色/尺寸对齐 SidebarMenuItem。
+    let theme = cx.theme();
+    let hover_bg = theme.sidebar_accent.opacity(0.8);
+    let hover_fg = theme.sidebar_accent_foreground;
+    let active_bg = theme.tokens.sidebar_accent;
+    let active_fg = theme.sidebar_accent_foreground;
+    let radius = theme.radius;
+    let settings_active = active == ModulePage::Settings;
+
     Sidebar::new("main-sidebar")
         .collapsible(SidebarCollapsible::Icon)
         .collapsed(collapsed)
@@ -56,11 +73,17 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
             SidebarFooter::new()
                 .collapsed(collapsed)
                 .child(
-                    // 整行可点击：外层 div 铺满侧栏宽度并绑定点击，
-                    // 内层按钮同样 w_full 并保留悬停/提示（用户反馈：点空白处无效）。
                     div()
                         .id("sidebar-settings-item")
                         .w_full()
+                        .rounded(radius)
+                        .text_sm()
+                        .when(settings_active, |this| {
+                            this.font_medium().bg(active_bg).text_color(active_fg)
+                        })
+                        .when(!settings_active, |this| {
+                            this.hover(move |this| this.bg(hover_bg).text_color(hover_fg))
+                        })
                         .on_click({
                             let footer_root = footer_root.clone();
                             move |_, window, cx| {
@@ -70,16 +93,16 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
                             }
                         })
                         .child(
-                            Button::new("open-settings-from-sidebar")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Settings)
-                                .when(!collapsed, |this| this.label("设置"))
-                                .tooltip("设置")
-                                .on_click(move |_, window, cx| {
-                                    let _ = footer_root.update(cx, |r, cx| {
-                                        r.set_module(ModulePage::Settings, window, cx)
-                                    });
+                            h_flex()
+                                .w_full()
+                                .gap_x_2()
+                                .p_2()
+                                .when(!collapsed, |this| this.h_7())
+                                .when(collapsed, |this| this.justify_center())
+                                .child(Icon::new(IconName::Settings).small())
+                                // 用纯文本子节点而非 Label：文字颜色随父级 hover/active 继承
+                                .when(!collapsed, |this| {
+                                    this.child(div().truncate().child("设置"))
                                 }),
                         ),
                 ),

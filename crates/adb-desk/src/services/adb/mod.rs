@@ -4,4 +4,4 @@ pub mod locator;
 pub mod service;
 
 pub use locator::{AdbCandidate, AdbLocator};
-pub use service::{AdbError, AdbService};
+pub use service::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
