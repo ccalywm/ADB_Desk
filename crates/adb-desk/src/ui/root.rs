@@ -42,6 +42,9 @@ pub struct AdbInfo {
     pub candidates: Vec<AdbCandidateInfo>,
     /// 检测到的版本冲突（KI-002：本机可能存在多个 adb）
     pub conflict: Option<(String, String)>,
+    /// 用户手动指定的路径探测失败、已回退自动检测（返工 R6：原来静默回退，
+    /// 用户点「应用」后看不到任何反馈，误以为按钮无效）
+    pub manual_rejected: Option<String>,
 }
 
 /// 单个 scrcpy 候选的展示信息（设置页用，第八阶段）。
@@ -61,6 +64,8 @@ pub struct ScrcpyInfo {
     pub version: Option<String>,
     /// 全部候选（含版本探测结果）
     pub candidates: Vec<ScrcpyCandidateInfo>,
+    /// 用户手动指定的路径探测失败、已回退自动检测（返工 R6，同 AdbInfo）
+    pub manual_rejected: Option<String>,
 }
 
 /// 应用根状态。UI 状态集中于此，避免各页面互相持有。
@@ -362,6 +367,31 @@ impl Root {
         cx.notify();
     }
 
+    /// 打开自绘**文件**选择器浮层（返工 R6：设置页选 adb/scrcpy 可执行文件）。
+    /// `allowed_names` 为允许的文件名精确匹配列表（大小写不敏感）；
+    /// `start` 为起始浏览目录（传当前配置路径的父目录更顺手）。
+    pub fn open_file_picker(
+        &mut self,
+        title: SharedString,
+        start: Option<PathBuf>,
+        allowed_names: Vec<String>,
+        on_done: crate::ui::dir_picker::DirPickerCallback,
+        cx: &mut Context<Self>,
+    ) {
+        let root = cx.weak_entity();
+        let picker = cx.new(|_| {
+            crate::ui::dir_picker::DirPickerView::new_file(
+                root,
+                start,
+                allowed_names,
+                title,
+                on_done,
+            )
+        });
+        self.dir_picker = Some(picker);
+        cx.notify();
+    }
+
     /// 关闭目录选择器浮层（DirPickerView 确认/取消后回调）。
     pub fn close_dir_picker(&mut self, cx: &mut Context<Self>) {
         self.dir_picker = None;
@@ -378,6 +408,141 @@ impl Root {
     #[allow(dead_code)]
     pub fn transfer_center(&self) -> Entity<TransferCenter> {
         self.transfer_center.clone()
+    }
+
+    /// 对指定设备启动投屏（返工 R6：设备管理页卡片「投屏」按钮）。
+    /// 用当前 scrcpy 参数配置；scrcpy 未检测到时服务内部给中文提示。
+    /// 成功后跳到投屏页展示会话。
+    pub fn start_mirroring_device(
+        &mut self,
+        serial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrcpy_service.read(cx).is_mirroring(&serial) {
+            crate::services::operation_log::notify_warn(
+                window,
+                cx,
+                format!("{serial} 已在投屏中"),
+            );
+            return;
+        }
+        // 组投屏参数（与 scrcpy 页 start_mirroring 同构：配置字段逐个映射，
+        // 录屏开启时落地 export_dir 或回退下载目录）
+        let cfg = &self.config.scrcpy;
+        let export_dir = self.config.export_dir.clone();
+        let record_path = if cfg.record {
+            let dir = export_dir
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(crate::ui::pages::scrcpy::default_start_dir);
+            let now_secs = crate::domain::net_capture::now_unix_secs();
+            Some(
+                dir.join(crate::domain::capture::recording_file_name(&serial, now_secs))
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let params = crate::domain::scrcpy::ScrcpyParams {
+            max_size: cfg.max_size,
+            bit_rate_mbps: cfg.bit_rate_mbps,
+            max_fps: cfg.max_fps,
+            no_control: cfg.no_control,
+            record_path,
+        };
+        let summary = crate::domain::scrcpy::params_summary(&params);
+        self.scrcpy_service.update(cx, |svc, cx| {
+            svc.start(serial.clone(), params, cx);
+        });
+        crate::services::operation_log::notify_info(
+            window,
+            cx,
+            format!("启动投屏：{serial}（{summary}）"),
+        );
+        self.set_module(ModulePage::Scrcpy, window, cx);
+    }
+
+    /// 设备管理页快捷操作：返回桌面（HOME 键，返工 R6）。
+    pub fn device_quick_home(&mut self, serial: String, cx: &mut Context<Self>) {
+        let control = self.device_control_service.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control
+                .keyevent(&serial, crate::domain::device_control::keyevent::HOME)
+                .await;
+            let _ = this.update_in(cx, |_root, window, cx| match result {
+                Ok(()) => crate::services::operation_log::notify_info(
+                    window,
+                    cx,
+                    format!("已发送返回桌面（{serial}）"),
+                ),
+                Err(err) => crate::services::operation_log::notify_error(
+                    window,
+                    cx,
+                    format!("返回桌面失败：{err}"),
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// 设备管理页快捷操作：关闭当前前台应用（返工 R6）。
+    pub fn device_quick_stop_foreground(
+        &mut self,
+        serial: String,
+        cx: &mut Context<Self>,
+    ) {
+        let control = self.device_control_service.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.stop_foreground_app(&serial).await;
+            let _ = this.update_in(cx, |_root, window, cx| match result {
+                Ok(package) => crate::services::operation_log::notify_success(
+                    window,
+                    cx,
+                    format!("已关闭前台应用：{package}（{serial}）"),
+                ),
+                Err(err) => crate::services::operation_log::notify_warn(
+                    window,
+                    cx,
+                    format!("关闭前台应用未执行：{err}"),
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// 设备管理页快捷操作：重启/关机（UI 已二次确认，返工 R6）。
+    pub fn device_quick_power(
+        &mut self,
+        serial: String,
+        reboot: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let control = self.device_control_service.clone();
+        cx.spawn(async move |this, cx| {
+            let result = if reboot {
+                control.reboot(&serial).await
+            } else {
+                control.shutdown(&serial).await
+            };
+            let _ = this.update_in(cx, |_root, window, cx| match result {
+                Ok(()) => crate::services::operation_log::notify_success(
+                    window,
+                    cx,
+                    format!(
+                        "{}命令已发送：{serial}",
+                        if reboot { "重启" } else { "关机" }
+                    ),
+                ),
+                Err(err) => crate::services::operation_log::notify_error(
+                    window,
+                    cx,
+                    format!("{}失败：{err}", if reboot { "重启" } else { "关机" }),
+                ),
+            });
+        })
+        .detach();
     }
 
     /// 全局当前设备序列号：优先用户显式选择的（且仍在线）；否则回退第一台在线设备。
@@ -509,6 +674,27 @@ impl Root {
             .find(|v| versions.first().map(|f| f != *v).unwrap_or(false))
             .map(|other| (versions[0].clone(), other.clone()));
 
+        // 手动指定路径被拒（返工 R6）：配置里有值但选定结果不是它，
+        // 说明该路径探测失败（文件不存在 / `adb version` 执行失败）。
+        // 原来静默回退，用户点「应用」看不到任何反馈 → 误判「按钮无效」。
+        let manual_rejected = self.config.adb_path.as_ref().and_then(|cfg_path| {
+            let cfg = PathBuf::from(cfg_path);
+            let chosen_is_cfg = chosen
+                .as_ref()
+                .map(|(p, _)| *p == cfg)
+                .unwrap_or(false);
+            if chosen_is_cfg {
+                None
+            } else {
+                let reason = if !cfg.is_file() {
+                    "文件不存在".to_string()
+                } else {
+                    "无法执行（adb version 失败）".to_string()
+                };
+                Some(format!("{cfg_path}（{reason}）"))
+            }
+        });
+
         self.adb_info = AdbInfo {
             path: chosen.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
             version: chosen.as_ref().and_then(|(_, v)| v.clone()),
@@ -521,6 +707,7 @@ impl Root {
                 })
                 .collect(),
             conflict,
+            manual_rejected,
         };
 
         let chosen_path = chosen.map(|(p, _)| p);
@@ -623,6 +810,22 @@ impl Root {
             .find(|(_, v)| v.is_some())
             .map(|(p, v)| (p.clone(), v.clone()));
 
+        // 手动指定路径被拒（返工 R6，同 ADB）：配置有值但选定结果不是它
+        let manual_rejected = self.config.scrcpy_path.as_ref().and_then(|cfg_path| {
+            let cfg = PathBuf::from(cfg_path);
+            let chosen_is_cfg = chosen.as_ref().map(|(p, _)| *p == cfg).unwrap_or(false);
+            if chosen_is_cfg {
+                None
+            } else {
+                let reason = if !cfg.is_file() {
+                    "文件不存在".to_string()
+                } else {
+                    "无法执行（scrcpy --version 失败）".to_string()
+                };
+                Some(format!("{cfg_path}（{reason}）"))
+            }
+        });
+
         self.scrcpy_info = ScrcpyInfo {
             path: chosen.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
             version: chosen.as_ref().and_then(|(_, v)| v.clone()),
@@ -634,6 +837,7 @@ impl Root {
                     source: c.source.to_string(),
                 })
                 .collect(),
+            manual_rejected,
         };
 
         let chosen_path = chosen.map(|(p, _)| p);
@@ -654,6 +858,11 @@ impl Root {
     /// 手动指定 scrcpy 路径（设置页）。空字符串表示恢复自动检测。
     pub fn apply_manual_scrcpy_path(&mut self, path: String, cx: &mut Context<Self>) {
         let trimmed = path.trim();
+        // 返工 R6：补日志（原来零反馈）
+        tracing::info!(
+            "手动指定 scrcpy 路径：{}",
+            if trimmed.is_empty() { "（清空，恢复自动检测）" } else { trimmed }
+        );
         self.config.scrcpy_path = if trimmed.is_empty() {
             None
         } else {
@@ -673,6 +882,11 @@ impl Root {
     /// 手动指定 adb 路径（设置页）。空字符串表示恢复自动检测。
     pub fn apply_manual_adb_path(&mut self, path: String, cx: &mut Context<Self>) {
         let trimmed = path.trim();
+        // 返工 R6：补日志——原来点「应用」零反馈，用户无法确认是否生效
+        tracing::info!(
+            "手动指定 ADB 路径：{}",
+            if trimmed.is_empty() { "（清空，恢复自动检测）" } else { trimmed }
+        );
         self.config.adb_path = if trimmed.is_empty() {
             None
         } else {
@@ -762,6 +976,38 @@ impl Root {
     /// 文件管理/Logcat 页实体在首次进入时懒创建（事件上下文，有 window；约束 3.4-10）。
     /// 离开 Logcat 页时停止日志进程（约束 3.4-9：未激活模块不留后台任务）。
     /// 注意：不得在 render 中创建/update 实体——渲染期修改实体会重入递归导致栈溢出（KI-012）。
+    /// 把一条网络监控捕获的 HTTP 请求填入 API 调试页并跳转（返工 R6，第 5 点）。
+    ///
+    /// 链路：ApiDebugService.load_request（写 draft）→ set_module(ApiDebug)
+    /// 触发懒创建/复用 → view.load_external_request 重建全部输入编辑器。
+    /// **必须在事件上下文中调用**（网络监控页 on_click 经 root.update 进来，
+    /// KI-011/KI-012 合规）；重建编辑器需 window，故 set_module 后 view 必已存在。
+    pub fn fill_api_debug(
+        &mut self,
+        request: crate::domain::api_debug::ApiRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::info!(
+            "填入 API 调试：{} {}（{} 个头）",
+            request.method,
+            request.url,
+            request.headers.len()
+        );
+        // 先写入服务 draft（无论 view 是否已创建，draft 都在服务里）
+        self.api_debug_service.update(cx, |svc, cx| {
+            svc.load_request(request, cx);
+        });
+        // 跳转（会懒创建 ApiDebugView；已存在则直接切页）
+        self.set_module(ModulePage::ApiDebug, window, cx);
+        // view 现已存在：重建编辑器（new 只回填 settings 不回填 draft）
+        if let Some(view) = &self.api_debug_view {
+            view.update(cx, |view, cx| {
+                view.apply_draft_after_external_load(window, cx);
+            });
+        }
+    }
+
     pub fn set_module(
         &mut self,
         module: ModulePage,

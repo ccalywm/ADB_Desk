@@ -25,18 +25,26 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::services::app_service::{default_local_dir, local_quick_roots};
 use crate::ui::root::Root;
 
-/// 目录选择确认回调：返回 (选中目录, 是否记住为默认)；None 表示取消。
+/// 目录选择确认回调：返回 (选中目录或文件, 是否记住为默认)；None 表示取消。
+/// 文件模式下 PathBuf 是选中的文件完整路径（返工 R6：设置页选 adb/scrcpy）。
 pub type DirPickerCallback =
     Box<dyn FnOnce(Option<(PathBuf, bool)>, &mut Window, &mut App) + 'static>;
 
-/// 自绘目录选择器浮层实体。
+/// 自绘目录/文件选择器浮层实体。
+///
+/// 两种模式（返工 R6 扩展）：
+/// - **目录模式**（`file_filter = None`）：列子目录，单击进入，确认返回当前目录
+///   ——导出目录、默认目录等场景；
+/// - **文件模式**（`file_filter = Some(允许的文件名列表)`）：目录仍单击进入，
+///   同时列出文件名匹配的文件，单击文件选中（高亮），确认返回**选中文件路径**
+///   ——设置页手动指定 adb/scrcpy 可执行文件。
 pub struct DirPickerView {
     /// 待确认回调（确认/取消时 take 出来调用）
     on_done: Option<DirPickerCallback>,
@@ -44,25 +52,55 @@ pub struct DirPickerView {
     current: PathBuf,
     /// 当前目录的子目录名（排序后）
     dirs: Vec<String>,
+    /// 当前目录中匹配过滤器的文件名（仅文件模式；排序后）
+    files: Vec<String>,
+    /// 文件模式下已选中的文件名（None = 未选）
+    selected_file: Option<String>,
+    /// 文件名过滤器（None = 目录模式；Some = 文件模式，只列名字精确匹配的文件）
+    file_filter: Option<Vec<String>>,
     /// 读取错误（权限拒绝等）
     error: Option<SharedString>,
     /// 「记住为默认导出目录」勾选状态
     remember: bool,
     /// 常用位置快捷入口（构造期一次性收集，渲染期零 IO）
     quick_roots: Vec<(String, PathBuf)>,
-    /// 标题（区分用途：导出 / 设默认目录）
+    /// 标题（区分用途：导出 / 设默认目录 / 选择可执行文件）
     title: SharedString,
     /// Root 弱引用（确认后请求关闭浮层）
     root: WeakEntity<Root>,
 }
 
 impl DirPickerView {
-    /// 创建选择器。remember_default 为「记住」勾选的初始值（导出场景默认勾选，
-    /// 设置页场景通常已明确要设默认，也默认勾选）。
+    /// 创建**目录**选择器。remember_default 为「记住」勾选的初始值
+    /// （导出场景默认勾选，设置页场景通常已明确要设默认，也默认勾选）。
     pub fn new(
         root: WeakEntity<Root>,
         start: Option<PathBuf>,
         remember_default: bool,
+        title: SharedString,
+        on_done: DirPickerCallback,
+    ) -> Self {
+        Self::with_mode(root, start, remember_default, None, title, on_done)
+    }
+
+    /// 创建**文件**选择器（返工 R6）：`allowed_names` 为允许的文件名精确匹配
+    /// 列表（如 ["adb.exe"] / ["adb"] / ["scrcpy.exe"]），大小写不敏感。
+    /// 「记住为默认」在文件场景无意义，故不显示勾选。
+    pub fn new_file(
+        root: WeakEntity<Root>,
+        start: Option<PathBuf>,
+        allowed_names: Vec<String>,
+        title: SharedString,
+        on_done: DirPickerCallback,
+    ) -> Self {
+        Self::with_mode(root, start, false, Some(allowed_names), title, on_done)
+    }
+
+    fn with_mode(
+        root: WeakEntity<Root>,
+        start: Option<PathBuf>,
+        remember_default: bool,
+        file_filter: Option<Vec<String>>,
         title: SharedString,
         on_done: DirPickerCallback,
     ) -> Self {
@@ -71,6 +109,9 @@ impl DirPickerView {
             on_done: Some(on_done),
             current,
             dirs: Vec::new(),
+            files: Vec::new(),
+            selected_file: None,
+            file_filter,
             error: None,
             remember: remember_default,
             quick_roots: local_quick_roots(),
@@ -81,23 +122,43 @@ impl DirPickerView {
         view
     }
 
-    /// 读取当前目录的子目录列表。
+    /// 是否文件模式。
+    fn is_file_mode(&self) -> bool {
+        self.file_filter.is_some()
+    }
+
+    /// 读取当前目录的子目录（与文件模式下的候选文件）列表。
     fn load_dirs(&mut self) {
         self.dirs.clear();
+        self.files.clear();
+        self.selected_file = None;
         self.error = None;
         match std::fs::read_dir(&self.current) {
             Ok(entries) => {
                 for entry in entries.flatten() {
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        if let Some(name) = entry.file_name().to_str() {
-                            // 跳过隐藏目录与回收站（对用户无意义）
-                            if !name.starts_with('.') && name != "$RECYCLE.BIN" {
-                                self.dirs.push(name.to_string());
+                    let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    // 跳过隐藏项与回收站（对用户无意义）
+                    if name.starts_with('.') || name == "$RECYCLE.BIN" {
+                        continue;
+                    }
+                    match entry.file_type() {
+                        Ok(t) if t.is_dir() => self.dirs.push(name),
+                        Ok(t) if t.is_file() => {
+                            // 文件模式：只列名字匹配过滤器的文件（精确、大小写不敏感）
+                            if let Some(filter) = &self.file_filter {
+                                let lower = name.to_lowercase();
+                                if filter.iter().any(|f| f.to_lowercase() == lower) {
+                                    self.files.push(name);
+                                }
                             }
                         }
+                        _ => {}
                     }
                 }
                 self.dirs.sort_by_key(|n| n.to_lowercase());
+                self.files.sort_by_key(|n| n.to_lowercase());
             }
             Err(err) => {
                 self.error = Some(format!("无法读取该目录：{err}").into());
@@ -130,10 +191,29 @@ impl DirPickerView {
         cx.notify();
     }
 
-    /// 确认：回调 (目录, remember) 并请求 Root 关闭。
+    /// 文件模式：单击选中文件（再点取消选中）。
+    fn select_file(&mut self, name: String, cx: &mut Context<Self>) {
+        self.selected_file = if self.selected_file.as_deref() == Some(name.as_str()) {
+            None
+        } else {
+            Some(name)
+        };
+        cx.notify();
+    }
+
+    /// 确认：目录模式回调 (当前目录, remember)；文件模式回调 (选中文件完整路径, false)。
+    /// 文件模式未选中文件时不关闭（确认按钮已禁用，此为双保险）。
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = if self.is_file_mode() {
+            self.selected_file.as_ref().map(|f| (self.current.join(f), false))
+        } else {
+            Some((self.current.clone(), self.remember))
+        };
+        let Some(result) = result else {
+            return;
+        };
         if let Some(cb) = self.on_done.take() {
-            cb(Some((self.current.clone(), self.remember)), window, cx);
+            cb(Some(result), window, cx);
         }
         let root = self.root.clone();
         let _ = root.update(cx, |root, cx| root.close_dir_picker(cx));
@@ -172,7 +252,9 @@ impl Render for DirPickerView {
         let remember = self.remember;
         let title = self.title.clone();
         let picker_error = self.error.clone();
-        let empty_dirs = self.dirs.is_empty() && self.error.is_none();
+        let file_mode = self.is_file_mode();
+        let selected_file = self.selected_file.clone();
+        let empty_dirs = self.dirs.is_empty() && self.files.is_empty() && self.error.is_none();
 
         // 常用位置快捷按钮（横向可滚动——overflow_x_scroll 需挂在带 id 的 Stateful 元素）
         let quick_row = div()
@@ -225,6 +307,55 @@ impl Render for DirPickerView {
                     .child(
                         Label::new(name.clone())
                             .text_sm()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        // 文件列表（仅文件模式，返工 R6）：单击选中（高亮），选中后可确认
+        let file_rows: Vec<gpui::AnyElement> = self
+            .files
+            .iter()
+            .map(|name| {
+                let weak = weak.clone();
+                let click_name = name.clone();
+                let is_selected = selected_file.as_deref() == Some(name.as_str());
+                h_flex()
+                    .id(SharedString::from(format!("picker-file-{name}")))
+                    .w_full()
+                    .h(px(26.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|this| this.bg(muted_bg))
+                    .when(is_selected, |this| this.bg(cx.theme().accent))
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            weak.update(cx, |view, cx| view.select_file(click_name.clone(), cx));
+                    })
+                    .child(
+                        Icon::new(IconName::File)
+                            .small()
+                            .text_color(if is_selected {
+                                cx.theme().primary
+                            } else {
+                                muted_fg
+                            }),
+                    )
+                    .child(
+                        Label::new(name.clone())
+                            .text_sm()
+                            .font_family(mono_font.clone())
+                            .text_color(if is_selected {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().foreground
+                            })
+                            .when(is_selected, |l| l.font_semibold())
                             .flex_1()
                             .min_w_0()
                             .truncate(),
@@ -308,7 +439,7 @@ impl Render for DirPickerView {
                             ),
                     )
                     .child(quick_row)
-                    // 目录列表
+                    // 目录 + 文件列表（文件模式下列在后，单击选中）
                     .child(
                         div()
                             .flex_1()
@@ -322,14 +453,19 @@ impl Render for DirPickerView {
                                     .w_full()
                                     .when(empty_dirs, |this| {
                                         this.child(
-                                            Label::new("（此目录下没有子目录）")
-                                                .text_xs()
-                                                .text_color(muted_fg)
-                                                .mx_3()
-                                                .my_1(),
+                                            Label::new(if file_mode {
+                                                "（此目录下没有可选择的文件，也没有子目录）"
+                                            } else {
+                                                "（此目录下没有子目录）"
+                                            })
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .mx_3()
+                                            .my_1(),
                                         )
                                     })
-                                    .children(dir_rows),
+                                    .children(dir_rows)
+                                    .children(file_rows),
                             ),
                     )
                     // 错误提示
@@ -352,7 +488,7 @@ impl Render for DirPickerView {
                                 ),
                         )
                     })
-                    // 底部：记住勾选 + 取消/确认
+                    // 底部：记住勾选（仅目录模式）+ 取消/确认
                     .child(
                         h_flex()
                             .w_full()
@@ -362,22 +498,38 @@ impl Render for DirPickerView {
                             .items_center()
                             .border_t_1()
                             .border_color(border)
-                            .child(
-                                Checkbox::new("picker-remember")
-                                    .checked(remember)
-                                    .on_change(move |value, _, cx| {
-                                        let _ = weak_check.update(cx, |view, cx| {
-                                            view.toggle_remember(*value, cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Label::new("记住为默认目录（可在设置页更改）")
+                            // 文件模式：「记住为默认目录」无意义，改显示已选文件
+                            .when(!file_mode, |this| {
+                                this.child(
+                                    Checkbox::new("picker-remember")
+                                        .checked(remember)
+                                        .on_change(move |value, _, cx| {
+                                            let _ = weak_check.update(cx, |view, cx| {
+                                                view.toggle_remember(*value, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Label::new("记住为默认目录（可在设置页更改）")
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .flex_1()
+                                        .min_w_0(),
+                                )
+                            })
+                            .when(file_mode, |this| {
+                                this.child(
+                                    Label::new(match &selected_file {
+                                        Some(f) => format!("已选择：{f}"),
+                                        None => "单击下方文件名选中，再点「选择此文件」".to_string(),
+                                    })
                                     .text_xs()
                                     .text_color(muted_fg)
                                     .flex_1()
-                                    .min_w_0(),
-                            )
+                                    .min_w_0()
+                                    .truncate(),
+                                )
+                            })
                             .child(
                                 Button::new("picker-cancel")
                                     .outline()
@@ -394,7 +546,9 @@ impl Render for DirPickerView {
                                     .primary()
                                     .small()
                                     .icon(IconName::Check)
-                                    .label("选择此目录")
+                                    .label(if file_mode { "选择此文件" } else { "选择此目录" })
+                                    // 文件模式未选中文件时禁用（confirm 内也有双保险）
+                                    .disabled(file_mode && selected_file.is_none())
                                     .on_click(move |_, window, cx| {
                                         let _ = weak_confirm.update(cx, |view, cx| {
                                             view.confirm(window, cx)

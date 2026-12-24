@@ -593,6 +593,22 @@ impl ApiDebugView {
         cx.notify();
     }
 
+    /// 依据服务当前 draft 重建全部输入编辑器（返工 R6：Root::fill_api_debug
+    /// 已把外部请求写入 draft，view 懒创建/切页后调用本方法回填 UI）。
+    /// 必须在事件上下文中调用（重建编辑器涉及实体更新，KI-012）。
+    pub fn apply_draft_after_external_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.service.read(cx).draft().clone();
+        tracing::info!(
+            "API 调试页回填外部请求：{} {}（{} 个头）",
+            draft.method,
+            draft.url,
+            draft.headers.len()
+        );
+        self.apply_draft_to_inputs(window, cx);
+        self.apply_settings_to_inputs(window, cx);
+        cx.notify();
+    }
+
     /// 清空历史确认对话框（约束 3.5-2 风格：破坏性操作二次确认）。
     fn confirm_clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let service = self.service.clone();

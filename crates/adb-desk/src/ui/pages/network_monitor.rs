@@ -1475,6 +1475,7 @@ impl NetworkMonitorView {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let theme_bg = cx.theme().background;
+        let warning = cx.theme().warning;
         let mono_font = cx.theme().mono_font_family.clone();
         let weak = cx.weak_entity();
 
@@ -1718,7 +1719,13 @@ impl NetworkMonitorView {
                         )
                     });
 
+                // 转 API 调试请求（返工 R6 第 5 点）：渲染期只做纯函数转换与
+                // 克隆快照，点击回调里经 root.update 填入并跳页（KI-011）
+                let (api_request, masked_skipped) =
+                    crate::domain::net_capture::http_capture_to_api_request(h);
+
                 let weak_copy_body = weak.clone();
+                let weak_to_api = weak.clone();
                 let body_copy_text = body_display.clone();
                 let content = div()
                     .flex_1()
@@ -1795,36 +1802,166 @@ impl NetworkMonitorView {
                                             }),
                                     )
                                     .when(headers_expanded, |this| {
+                                        // 逐行渲染（返工 R6）：每行 name + value +
+                                        // 单条复制按钮——原整块 mono 文本无法单独复制某条。
+                                        // 敏感头存储即脱敏，行尾标注「已脱敏」不伪装明文。
+                                        let tab_key = match detail_tab {
+                                            DetailTab::Request => "req",
+                                            DetailTab::Response => "resp",
+                                        };
                                         this.child(
-                                            div()
+                                            v_flex()
                                                 .w_full()
-                                                .text_xs()
-                                                .font_family(mono_font.clone())
-                                                .child(headers_text.clone()),
+                                                .gap_0p5()
+                                                .children(headers.iter().enumerate().map(
+                                                    |(ix, (name, value))| {
+                                                        let sensitive =
+                                                            crate::domain::net_capture::is_sensitive(name);
+                                                        let line = format!("{name}: {value}");
+                                                        let line_for_copy = line.clone();
+                                                        // 通知文案需 owned（闭包 'static，
+                                                        // 不得捕获借用自 selected_record 的 &String）
+                                                        let name_for_notify = name.clone();
+                                                        h_flex()
+                                                            .w_full()
+                                                            .gap_1()
+                                                            .items_start()
+                                                            .child(
+                                                                Label::new(name.clone())
+                                                                    .text_xs()
+                                                                    .text_color(muted_fg)
+                                                                    .flex_none()
+                                                                    .max_w(px(150.))
+                                                                    .truncate(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .font_family(mono_font.clone())
+                                                                    .child(value.clone()),
+                                                            )
+                                                            .when(sensitive, |row| {
+                                                                row.child(
+                                                                    Label::new("已脱敏")
+                                                                        .text_xs()
+                                                                        .text_color(warning)
+                                                                        .flex_none(),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new(format!(
+                                                                    "netmon-hdr-copy-{tab_key}-{ix}"
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::Copy)
+                                                                .tooltip("复制此条 Header")
+                                                                .on_click(move |_, window, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        gpui::ClipboardItem::new_string(
+                                                                            line_for_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    crate::services::operation_log::notify_info(
+                                                                        window,
+                                                                        cx,
+                                                                        format!("已复制 Header：{name_for_notify}"),
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .into_any_element()
+                                                    },
+                                                )),
                                         )
                                     }),
                             ),
                     )
-                    // 复制按钮：只复制 Body（用户最关心；Headers 展开后随全文本可选）
+                    // 复制按钮组（返工 R6：Body + Headers 全部）
                     .child(
-                        div().absolute().top_1().right_2().child(
-                            Button::new("netmon-detail-copy")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .tooltip("复制 Body 内容")
-                                .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        body_copy_text.clone(),
-                                    ));
-                                    crate::services::operation_log::notify_info(
-                                        window,
-                                        cx,
-                                        "Body 已复制",
-                                    );
-                                    let _ = weak_copy_body.update(cx, |_view, _cx| {});
-                                }),
-                        ),
+                        div()
+                            .absolute()
+                            .top_1()
+                            .right_2()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("netmon-detail-to-api")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Send)
+                                            .label("填入 API 调试")
+                                            .tooltip("把此请求（方法/URL/Headers/Body）填入 API 调试页并跳转；脱敏头会跳过，需手动补全")
+                                            .on_click(move |_, window, cx| {
+                                                let req = api_request.clone();
+                                                let skipped = masked_skipped;
+                                                let root = weak_to_api.clone();
+                                                // 经 Root 填入并跳页（KI-011：事件回调中 update root；
+                                                // KI-029：不对本页实体用 update_in）
+                                                let _ = root.update(cx, |view, cx| {
+                                                    let _ = view.root.update(cx, |rt, cx| {
+                                                        rt.fill_api_debug(req, window, cx);
+                                                    });
+                                                    if skipped > 0 {
+                                                        crate::services::operation_log::notify_warn(
+                                                            window,
+                                                            cx,
+                                                            format!(
+                                                                "已填入 API 调试；跳过 {skipped} 个脱敏头（Authorization/Cookie 等），请手动补全"
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        crate::services::operation_log::notify_info(
+                                                            window,
+                                                            cx,
+                                                            "已填入 API 调试",
+                                                        );
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("netmon-detail-copy-headers")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::List)
+                                            .label("复制 Headers")
+                                            .tooltip("复制当前 Tab（请求/响应）的全部 Headers（敏感头已脱敏）")
+                                            .on_click(move |_, window, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        headers_text.clone(),
+                                                    ),
+                                                );
+                                                crate::services::operation_log::notify_info(
+                                                    window,
+                                                    cx,
+                                                    "Headers 已复制（敏感头为脱敏值）",
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("netmon-detail-copy")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .tooltip("复制 Body 内容")
+                                            .on_click(move |_, window, cx| {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                    body_copy_text.clone(),
+                                                ));
+                                                crate::services::operation_log::notify_info(
+                                                    window,
+                                                    cx,
+                                                    "Body 已复制",
+                                                );
+                                                let _ = weak_copy_body.update(cx, |_view, _cx| {});
+                                            }),
+                                    ),
+                            ),
                     );
 
                 v_flex()

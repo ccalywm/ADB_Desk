@@ -128,6 +128,15 @@ fn common_scrcpy_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from("/usr/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
+        // snap 安装的 scrcpy（返工 R6 补 Linux 覆盖面）
+        dirs.push(PathBuf::from("/snap/bin"));
+        // flatpak 安装的 scrcpy（导出到宿主的 bin 目录）
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut d = PathBuf::from(home);
+            d.push(".local/share/flatpak/exports/bin");
+            dirs.push(d);
+        }
+        dirs.push(PathBuf::from("/var/lib/flatpak/exports/bin"));
     }
     dirs
 }

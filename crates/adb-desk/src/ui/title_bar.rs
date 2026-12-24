@@ -9,12 +9,15 @@
 //   - 普通按钮不设 window_control_area，处于正常客户区，可正常点击；
 //   - 仅在空白间隔 div 上设 `WindowControlArea::Drag`（拖空白处移动窗口）；
 //   - 右侧最小化/最大化/关闭各自设 `WindowControlArea::Minimize/Maximize/Close`，
-//     点击经 gpui 的 NC 命中测试触发原生最小化/缩放/关闭（关闭走 WM_CLOSE →
-//     on_window_should_close 保存，KI-006 路径不变）。
+//     Windows 下点击经 gpui 的 NC 命中测试触发原生最小化/缩放/关闭
+//     （关闭走 WM_CLOSE → on_window_should_close 保存，KI-006 路径不变）；
+//     **Linux 下 NC 命中测试是空实现**（gpui-pre-linux X11/Wayland 均如此，
+//     返工 R6 实测核对），故 window_button 另绑 on_click 兜底；关闭兜底
+//     会先显式调 save_on_close（remove_window 不触发 on_should_close）。
 // 窗口装饰仍由 main.rs 的 TitleBar::window_options（appears_transparent）隐藏原生白条。
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled as _,
-    WindowControlArea, div, hsla, px,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, WindowControlArea, div, hsla, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -125,6 +128,9 @@ pub fn render(
     let refresh_service = ctx.device_service.clone();
     let theme_root = root.clone();
     let menu_root = root.clone();
+    // 窗口控制按钮的 Linux on_click 兜底需要（返工 R6；manage_root 在下一行
+    // move 掉 root，故此处必须先克隆）
+    let winbtn_root = root.clone();
     let manage_root = root;
 
     let border = cx.theme().border;
@@ -333,6 +339,7 @@ pub fn render(
                 IconName::WindowMinimize,
                 WindowControlArea::Min,
                 false,
+                winbtn_root.clone(),
                 cx,
             ))
             .child(window_button(
@@ -340,6 +347,7 @@ pub fn render(
                 IconName::WindowMaximize,
                 WindowControlArea::Max,
                 false,
+                winbtn_root.clone(),
                 cx,
             ))
             .child(window_button(
@@ -347,6 +355,7 @@ pub fn render(
                 IconName::WindowClose,
                 WindowControlArea::Close,
                 true,
+                winbtn_root.clone(),
                 cx,
             ));
     }
@@ -366,11 +375,25 @@ fn device_display_label(device: &crate::domain::device::Device) -> String {
 
 /// 自绘窗口控制按钮（最小化/最大化/关闭）。
 /// danger=true 用于关闭按钮（悬停红底白字，符合平台惯例）。
+///
+/// 双机制并存（返工 R6 补 Linux，与拖拽区 titlebar-drag-spacer 同款思路）：
+/// - **Windows**：`window_control_area` 使 hitbox 命中测试返回 NC 区域码，
+///   gpui 的 NC 鼠标处理触发原生行为，该区域收不到普通鼠标事件，
+///   下面的 on_click 不会触发（无双执行）；
+/// - **Linux**：gpui-pre-linux 的 `on_hit_test_window_control` 在 X11 与
+///   Wayland 后端**都是空实现**（实测核对 gpui-pre-linux 0.3.16 源码），
+///   NC 机制完全失效 → 按钮点了没反应，必须靠 on_click 兜底；
+/// - **macOS**：不渲染自绘按钮（系统红绿灯），本函数不参与。
+///
+/// 关闭兜底必须先 `save_on_close`：`Window::remove_window()` 只是标记移除、
+/// **不触发 on_window_should_close**，直接调用会绕过窗口位置/列宽的持久化
+/// （KI-006 同源问题：配置保存只能挂在这一处）。
 fn window_button(
     id: &'static str,
     icon: IconName,
     area: WindowControlArea,
     danger: bool,
+    root: WeakEntity<Root>,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let fg = cx.theme().foreground;
@@ -384,8 +407,6 @@ fn window_button(
     } else {
         fg
     };
-    // window_control_area 让该元素的 hitbox 命中测试返回对应 NC 区域码，
-    // gpui 的 NC 鼠标处理据此触发原生最小化/缩放/关闭（无需自己绑 on_click）。
     div()
         .id(id)
         .w(px(44.))
@@ -397,5 +418,18 @@ fn window_button(
         .text_color(fg)
         .hover(|s| s.bg(hover_bg).text_color(hover_fg))
         .window_control_area(area)
+        .on_click(move |_, window, cx| {
+            match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                WindowControlArea::Close => {
+                    // 先保存（remove_window 不触发 on_should_close）
+                    let _ = root.update(cx, |root, cx| root.save_on_close(window, cx));
+                    window.remove_window();
+                }
+                // 拖拽区不会走到这里（无 on_click），其余区域无操作
+                _ => {}
+            }
+        })
         .child(Icon::new(icon).small())
 }

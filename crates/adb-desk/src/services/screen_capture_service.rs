@@ -650,7 +650,8 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 在系统文件管理器中定位文件（Windows explorer /select、macOS open -R）。
+/// 在系统文件管理器中定位文件（Windows explorer /select、macOS open -R、
+/// Linux xdg-open 打开所在目录）。
 /// 参数数组直传（约束 3.1-5：不经 Shell 拼接）；explorer 退出码不可靠，忽略结果。
 pub fn reveal_in_file_manager(path: &std::path::Path) {
     #[cfg(windows)]
@@ -663,7 +664,18 @@ pub fn reveal_in_file_manager(path: &std::path::Path) {
     {
         let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    // Linux（返工 R6 补齐：原为空实现，「打开所在目录」静默无效）：
+    // 用 xdg-open 打开文件所在目录。xdg-open 无「选中单个文件」语义
+    // （freedesktop FileManager1.ShowItems 可精确选中，但 dbus-send 等回复
+    // 默认超时可达 25 秒，会阻塞 UI 线程违反约束 3.4-1，故不采用）。
+    // 打开父目录非阻塞、各主流桌面通用，用户能看到目标文件。
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path.parent().unwrap_or(path))
+            .spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
     }

@@ -1,8 +1,8 @@
 // 设置页：主题切换、ADB 路径管理（第二阶段）、scrcpy 路径管理（第八阶段）、
 // 默认导出目录（第五阶段）、后台任务演示。
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement as _, Styled as _, Window, div,
-    hsla,
+    AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement as _, Styled as _, Window,
+    div, hsla,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,6 +13,28 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::ui::pages::PageContext;
+
+/// 手动路径输入框的 keyed state（返工 R6 修复「点应用无效」）。
+///
+/// 除输入框本身外，额外记住 `synced_from`——上次同步进输入框的配置值。
+/// 只有当配置真的变化（应用成功写回 / 重新自动检测清空）时才把新值回写
+/// 输入框；用户打字产生的每次 notify→重渲染不会触发回写（`synced_from`
+/// 不变），从根上消除旧实现「逐键被旧配置值抹掉」的 bug。
+struct PathInputState {
+    input: Entity<InputState>,
+    /// 上次同步进输入框的配置值（None = 配置为空/自动检测）
+    synced_from: Option<String>,
+}
+
+/// 文件选择器允许的 adb 可执行文件名（跨平台，大小写不敏感精确匹配）。
+fn adb_file_names() -> Vec<String> {
+    vec!["adb".to_string(), "adb.exe".to_string()]
+}
+
+/// 文件选择器允许的 scrcpy 可执行文件名（跨平台）。
+fn scrcpy_file_names() -> Vec<String> {
+    vec!["scrcpy".to_string(), "scrcpy.exe".to_string()]
+}
 
 /// 渲染设置页。
 /// 注意：渲染数据来自 ctx.snapshot（Root::render 组装的快照），
@@ -128,22 +150,32 @@ fn render_adb_section(
     let warning_bg = hsla(0.09, 0.85, 0.5, 0.15);
     let danger = cx.theme().danger;
 
-    // 手动路径输入框（keyed state：跨渲染保留输入内容；首次创建时回填配置值）
-    let initial_value = configured_path.unwrap_or("").to_string();
-    let input_state = window.use_keyed_state("adb-path-input", cx, move |window, cx| {
-        InputState::new(window, cx)
-            .placeholder(r"例如 C:\Android\Sdk\platform-tools\adb.exe（留空则自动检测）")
-            .default_value(initial_value)
+    // 手动路径输入框（返工 R6 修复「点应用无效」）：
+    // 旧实现在**每次渲染**都把配置值回写进输入框——而 gpui 的 use_keyed_state
+    // 会把 InputState 的 notify（每次按键都发）转发给当前视图触发重渲染，
+    // 于是用户每敲一个字符就被配置旧值抹掉，点「应用」提交的始终是旧值。
+    // 现在用 PathInputState 记住「上次同步的配置值」，只在配置**真的变化**
+    // （应用成功 / 重新自动检测清空）时回写一次，打字过程零干扰。
+    let cfg_now = configured_path.map(|s| s.to_string());
+    let initial = cfg_now.clone().unwrap_or_default();
+    let path_state = window.use_keyed_state("adb-path-input", cx, |window, cx| PathInputState {
+        input: cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"例如 C:\Android\Sdk\platform-tools\adb.exe（留空则自动检测）")
+                .default_value(initial)
+        }),
+        synced_from: cfg_now.clone(),
     });
-    if let Some(path) = configured_path {
-        // 配置值变化时同步输入框（仅当内容不同，避免打断用户输入）
-        let current = input_state.read(cx).value().to_string();
-        if current != path {
-            input_state.update(cx, |state, cx| {
-                state.set_value(path.to_string(), window, cx);
+    if path_state.read(cx).synced_from != cfg_now {
+        let target = cfg_now.clone().unwrap_or_default();
+        path_state.update(cx, |st, cx| {
+            st.input.update(cx, |input, cx| {
+                input.set_value(target, window, cx);
             });
-        }
+            st.synced_from = cfg_now.clone();
+        });
     }
+    let input_state = path_state.read(cx).input.clone();
 
     // 候选列表
     let candidate_list = v_flex().gap_1().children(adb_info.candidates.iter().map(|c| {
@@ -189,6 +221,14 @@ fn render_adb_section(
 
     let apply_ctx = ctx.clone();
     let redetect_ctx = ctx.clone();
+    let browse_ctx = ctx.clone();
+    // 浏览回调里「选中即应用」需独立的 ctx 克隆（apply_ctx 要留给「应用」按钮，
+    // 否则被浏览按钮的 move 闭包捕获后无法再用，E0382）
+    let browse_apply_ctx = ctx.clone();
+    // 浏览起始目录：当前配置路径的父目录（顺手定位），否则 None 用默认目录
+    let browse_start = configured_path
+        .map(std::path::Path::new)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
     section(
         "ADB",
@@ -238,6 +278,31 @@ fn render_adb_section(
                         ),
                 )
             })
+            // 手动指定路径被拒（返工 R6：原来静默回退，用户点「应用」无反馈）
+            .when_some(adb_info.manual_rejected.clone(), |this, rejected| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(hsla(0.0, 0.75, 0.5, 0.14))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .small()
+                                .text_color(danger)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "手动指定的 ADB 路径不可用，已回退自动检测：{rejected}"
+                            ))
+                            .text_xs()
+                            .text_color(danger),
+                        ),
+                )
+            })
             // 检测到的候选
             .when(!adb_info.candidates.is_empty(), |this| {
                 this.child(
@@ -261,6 +326,50 @@ fn render_adb_section(
                                     .flex_1()
                                     .min_w_0()
                                     .child(Input::new(&input_state).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("browse-adb-path")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .label("浏览…")
+                                    .tooltip("用自绘文件选择器定位 adb 可执行文件")
+                                    .on_click(move |_, _, cx| {
+                                        let root = browse_ctx.root.clone();
+                                        let path_state = path_state.clone();
+                                        let apply_ctx = browse_apply_ctx.clone();
+                                        let _ = root.update(cx, |root, cx| {
+                                            root.open_file_picker(
+                                                "选择 adb 可执行文件".into(),
+                                                browse_start.clone(),
+                                                adb_file_names(),
+                                                Box::new(move |result, window, cx| {
+                                                    let Some((file, _)) = result else {
+                                                        return; // 取消：零副作用
+                                                    };
+                                                    let text = file.to_string_lossy().to_string();
+                                                    // 写回输入框（synced_from 同步更新，防下次渲染被抹回）
+                                                    let value = text.clone();
+                                                    path_state.update(cx, |st, cx| {
+                                                        st.input.update(cx, |input, cx| {
+                                                            input.set_value(value, window, cx);
+                                                        });
+                                                        st.synced_from = Some(text.clone());
+                                                    });
+                                                    crate::services::operation_log::notify_info(
+                                                        window,
+                                                        cx,
+                                                        format!("已选择 adb：{text}，正在应用…"),
+                                                    );
+                                                    // 直接应用（省去再点「应用」）
+                                                    let _ = apply_ctx.root.update(cx, |root, cx| {
+                                                        root.apply_manual_adb_path(text, cx)
+                                                    });
+                                                }),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                             )
                             .child(
                                 Button::new("apply-adb-path")
@@ -304,21 +413,27 @@ fn render_scrcpy_section(
 ) -> impl IntoElement {
     let danger = cx.theme().danger;
 
-    // 手动路径输入框（keyed state，同 ADB 区块模式）
-    let initial_value = configured_path.unwrap_or("").to_string();
-    let input_state = window.use_keyed_state("scrcpy-path-input", cx, move |window, cx| {
-        InputState::new(window, cx)
-            .placeholder(r"例如 D:\app\scrcpy-win64\scrcpy.exe（留空则自动检测）")
-            .default_value(initial_value)
+    // 手动路径输入框（返工 R6 修复，同 ADB 区块：synced_from 守卫防逐键回写）
+    let cfg_now = configured_path.map(|s| s.to_string());
+    let initial = cfg_now.clone().unwrap_or_default();
+    let path_state = window.use_keyed_state("scrcpy-path-input", cx, |window, cx| PathInputState {
+        input: cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"例如 D:\app\scrcpy-win64\scrcpy.exe（留空则自动检测）")
+                .default_value(initial)
+        }),
+        synced_from: cfg_now.clone(),
     });
-    if let Some(path) = configured_path {
-        let current = input_state.read(cx).value().to_string();
-        if current != path {
-            input_state.update(cx, |state, cx| {
-                state.set_value(path.to_string(), window, cx);
+    if path_state.read(cx).synced_from != cfg_now {
+        let target = cfg_now.clone().unwrap_or_default();
+        path_state.update(cx, |st, cx| {
+            st.input.update(cx, |input, cx| {
+                input.set_value(target, window, cx);
             });
-        }
+            st.synced_from = cfg_now.clone();
+        });
     }
+    let input_state = path_state.read(cx).input.clone();
 
     // 候选列表
     let candidate_list = v_flex().gap_1().children(scrcpy_info.candidates.iter().map(|c| {
@@ -364,6 +479,13 @@ fn render_scrcpy_section(
 
     let apply_ctx = ctx.clone();
     let redetect_ctx = ctx.clone();
+    let browse_ctx = ctx.clone();
+    // 浏览回调「选中即应用」用独立克隆（apply_ctx 留给「应用」按钮）
+    let browse_apply_ctx = ctx.clone();
+    // 浏览起始目录：当前配置路径的父目录（顺手定位），否则 None 用默认目录
+    let browse_start = configured_path
+        .map(std::path::Path::new)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
     section(
         "scrcpy 投屏",
@@ -404,6 +526,31 @@ fn render_scrcpy_section(
                 .text_xs()
                 .text_color(muted_fg),
             )
+            // 手动指定路径被拒（返工 R6，同 ADB 区块）
+            .when_some(scrcpy_info.manual_rejected.clone(), |this, rejected| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(hsla(0.0, 0.75, 0.5, 0.14))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .small()
+                                .text_color(danger)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "手动指定的 scrcpy 路径不可用，已回退自动检测：{rejected}"
+                            ))
+                            .text_xs()
+                            .text_color(danger),
+                        ),
+                )
+            })
             // 检测到的候选
             .when(!scrcpy_info.candidates.is_empty(), |this| {
                 this.child(
@@ -427,6 +574,48 @@ fn render_scrcpy_section(
                                     .flex_1()
                                     .min_w_0()
                                     .child(Input::new(&input_state).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("browse-scrcpy-path")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .label("浏览…")
+                                    .tooltip("用自绘文件选择器定位 scrcpy 可执行文件")
+                                    .on_click(move |_, _, cx| {
+                                        let root = browse_ctx.root.clone();
+                                        let path_state = path_state.clone();
+                                        let apply_ctx = browse_apply_ctx.clone();
+                                        let _ = root.update(cx, |root, cx| {
+                                            root.open_file_picker(
+                                                "选择 scrcpy 可执行文件".into(),
+                                                browse_start.clone(),
+                                                scrcpy_file_names(),
+                                                Box::new(move |result, window, cx| {
+                                                    let Some((file, _)) = result else {
+                                                        return; // 取消：零副作用
+                                                    };
+                                                    let text = file.to_string_lossy().to_string();
+                                                    let value = text.clone();
+                                                    path_state.update(cx, |st, cx| {
+                                                        st.input.update(cx, |input, cx| {
+                                                            input.set_value(value, window, cx);
+                                                        });
+                                                        st.synced_from = Some(text.clone());
+                                                    });
+                                                    crate::services::operation_log::notify_info(
+                                                        window,
+                                                        cx,
+                                                        format!("已选择 scrcpy：{text}，正在应用…"),
+                                                    );
+                                                    let _ = apply_ctx.root.update(cx, |root, cx| {
+                                                        root.apply_manual_scrcpy_path(text, cx)
+                                                    });
+                                                }),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                             )
                             .child(
                                 Button::new("apply-scrcpy-path")

@@ -159,11 +159,22 @@ fn common_sdk_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let mut d = PathBuf::from(home);
+            let home = PathBuf::from(home);
+            // Android Studio 默认 SDK 位置
+            let mut d = home.clone();
             d.push("Android/Sdk");
             dirs.push(d);
+            // 老式命令行工具位置
+            let mut d = home.clone();
+            d.push("android-sdk");
+            dirs.push(d);
         }
+        // 发行版包管理器安装位置
         dirs.push(PathBuf::from("/usr/lib/android-sdk"));
+        dirs.push(PathBuf::from("/opt/android-sdk"));
+        dirs.push(PathBuf::from("/usr/local/lib/android-sdk"));
+        // snap 安装的 Android Studio（SDK 在 snap 数据目录下）
+        dirs.push(PathBuf::from("/snap/android-studio/current/sdk"));
     }
     dirs
 }

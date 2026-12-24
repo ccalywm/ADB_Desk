@@ -661,7 +661,8 @@ impl Render for ScrcpyView {
 }
 
 /// 未设默认导出目录时的录屏回退目录（下载 → 文档 → 当前目录）。
-fn default_start_dir() -> PathBuf {
+/// pub：返工 R6 起 Root::start_mirroring_device（设备管理页投屏按钮）复用。
+pub fn default_start_dir() -> PathBuf {
     directories::UserDirs::new()
         .and_then(|dirs| {
             dirs.download_dir()

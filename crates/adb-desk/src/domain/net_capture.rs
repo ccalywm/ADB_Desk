@@ -1030,6 +1030,90 @@ pub fn split_query_params(url: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// ---- 捕获记录 → API 调试请求（返工 R6：一键填入） ----
+
+/// 把捕获的 HTTP 记录转换为 API 调试请求。返回 (请求, 被跳过的脱敏头数)。
+///
+/// 纪律：
+/// - **脱敏头必须跳过**——捕获记录存储即脱敏（Authorization/Cookie 等值是
+///   `Bea***ure` 形式掩码），原样填入 API 调试再发出必然 401/鉴权失败，
+///   属「把坏数据当可用数据」，故跳过并由调用方提示用户手动补全；
+/// - **url 用原始编码**（非 decode_url_for_display 的展示解码），保证可精确重放；
+/// - **query 保留在 url 内**（ApiRequest.url 允许含既有 query），不拆进 params，
+///   避免百分号编码被二次解码破坏 base64 签名类参数；
+/// - Body 按 Content-Type 判定 Json/Raw；form-urlencoded 已被解码链还原为
+///   `k=v&k=v` 文本，无法可靠还原字段边界，按 Raw 填入由用户自行调整；
+/// - 二进制 Body（图片等）捕获时 text=None，转为 BodyKind::None 不伪装文本；
+/// - 响应侧字段（status/response_*）不属于请求，一律不带入。
+pub fn http_capture_to_api_request(
+    h: &HttpCapture,
+) -> (crate::domain::api_debug::ApiRequest, usize) {
+    use crate::domain::api_debug::{ApiRequest, AuthKind, BodyKind, HttpMethod, KvItem};
+
+    let method = match h.method.to_ascii_uppercase().as_str() {
+        "POST" => HttpMethod::Post,
+        "PUT" => HttpMethod::Put,
+        "PATCH" => HttpMethod::Patch,
+        "DELETE" => HttpMethod::Delete,
+        "HEAD" => HttpMethod::Head,
+        "OPTIONS" => HttpMethod::Options,
+        // 未知/解析失败的方法（如被动抓包的「（未捕获）」）兜底 GET，
+        // 由用户在 API 调试页自行改正——不臆造原方法
+        _ => HttpMethod::Get,
+    };
+
+    let mut skipped = 0usize;
+    let headers: Vec<KvItem> = h
+        .request_headers
+        .iter()
+        .filter(|(name, _)| {
+            if crate::domain::api_debug::is_sensitive_header(name) {
+                skipped += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .map(|(name, value)| KvItem::new(name.clone(), value.clone()))
+        .collect();
+
+    let content_type = h
+        .request_headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let body = match &h.request_body {
+        Some(text) if !text.is_empty() => {
+            if content_type.contains("json") || looks_like_json_text(text) {
+                BodyKind::Json(text.clone())
+            } else {
+                BodyKind::Raw(text.clone())
+            }
+        }
+        // 无 Body / 二进制（text=None 时 body_note 已如实说明）
+        _ => BodyKind::None,
+    };
+
+    (
+        ApiRequest {
+            method,
+            url: h.url.clone(),
+            params: Vec::new(),
+            headers,
+            auth: AuthKind::None,
+            body,
+        },
+        skipped,
+    )
+}
+
+/// JSON 形态判定（与 network_monitor UI 的 looks_like_json 同规则）。
+fn looks_like_json_text(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('{') || t.starts_with('[')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1644,5 +1728,122 @@ mod tests {
         // 无 query → 空
         assert!(split_query_params("http://a.com/p").is_empty());
         assert!(split_query_params("http://a.com/p?").is_empty());
+    }
+
+    /// 构造 HttpCapture 样例（转换测试用）。
+    fn sample_capture(
+        method: &str,
+        url: &str,
+        headers: Vec<(&str, &str)>,
+        body: Option<&str>,
+    ) -> HttpCapture {
+        HttpCapture {
+            timestamp_unix: 1,
+            method: method.into(),
+            url: url.into(),
+            host: "api.test".into(),
+            path: "/x".into(),
+            request_headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            request_body: body.map(|s| s.to_string()),
+            request_body_note: None,
+            status: Some(200),
+            response_headers: vec![],
+            response_body: None,
+            response_body_note: None,
+            duration_ms: 1,
+            request_size: 0,
+            response_size: 0,
+            mode: CaptureMode::Proxy,
+            decrypt: DecryptStatus::Decrypted,
+            is_https: false,
+            client_addr: None,
+            server_addr: None,
+        }
+    }
+
+    #[test]
+    fn 捕获转api请求_方法与url与body() {
+        use crate::domain::api_debug::{BodyKind, HttpMethod};
+        // POST + JSON body（Content-Type 判定）
+        let cap = sample_capture(
+            "POST",
+            "http://api.test/x?a=1",
+            vec![("Content-Type", "application/json")],
+            Some(r#"{"k":1}"#),
+        );
+        let (req, skipped) = http_capture_to_api_request(&cap);
+        assert_eq!(req.method, HttpMethod::Post);
+        // url 原始保留（query 不拆进 params）
+        assert_eq!(req.url, "http://api.test/x?a=1");
+        assert!(req.params.is_empty());
+        assert_eq!(req.body, BodyKind::Json(r#"{"k":1}"#.to_string()));
+        assert_eq!(skipped, 0);
+        // Content-Type 头保留（非敏感）
+        assert!(req.headers.iter().any(|h| h.key == "Content-Type"));
+
+        // 无 Content-Type 但内容像 JSON → 仍判 Json
+        let cap2 = sample_capture("GET", "http://a.test/y", vec![], Some("[1,2]"));
+        let (req2, _) = http_capture_to_api_request(&cap2);
+        assert_eq!(req2.body, BodyKind::Json("[1,2]".to_string()));
+
+        // 非 JSON → Raw
+        let cap3 = sample_capture(
+            "PUT",
+            "http://a.test/z",
+            vec![("Content-Type", "text/plain")],
+            Some("hello"),
+        );
+        let (req3, _) = http_capture_to_api_request(&cap3);
+        assert_eq!(req3.method, HttpMethod::Put);
+        assert_eq!(req3.body, BodyKind::Raw("hello".to_string()));
+
+        // 无 Body → None；二进制（text=None）也 → None
+        let cap4 = sample_capture("DELETE", "http://a.test/w", vec![], None);
+        let (req4, _) = http_capture_to_api_request(&cap4);
+        assert_eq!(req4.method, HttpMethod::Delete);
+        assert_eq!(req4.body, BodyKind::None);
+    }
+
+    #[test]
+    fn 捕获转api请求_脱敏头跳过并计数() {
+        // Authorization/Cookie/X-Api-Key 是存储即脱敏的掩码值，填入即坏 → 跳过
+        let cap = sample_capture(
+            "GET",
+            "http://api.test/x",
+            vec![
+                ("Authorization", "Bea***ure"),
+                ("Cookie", "sid=***xyz"),
+                ("X-Api-Key", "abc***def"),
+                ("Accept", "application/json"),
+                ("User-Agent", "app/1.0"),
+            ],
+            None,
+        );
+        let (req, skipped) = http_capture_to_api_request(&cap);
+        assert_eq!(skipped, 3, "三个脱敏头应被跳过");
+        assert_eq!(req.headers.len(), 2, "只保留非敏感头");
+        assert!(req.headers.iter().all(|h| !h.key.eq_ignore_ascii_case("authorization")));
+        assert!(req.headers.iter().any(|h| h.key == "Accept"));
+        assert!(req.headers.iter().any(|h| h.key == "User-Agent"));
+        // 认证不臆造（脱敏值无法还原）
+        assert!(matches!(
+            req.auth,
+            crate::domain::api_debug::AuthKind::None
+        ));
+    }
+
+    #[test]
+    fn 捕获转api请求_未知方法兜底get() {
+        // 被动抓包「（未捕获）」等异常方法串 → 兜底 GET，不 panic 不臆造
+        let cap = sample_capture("（未捕获）", "http://api.test/x", vec![], None);
+        let (req, _) = http_capture_to_api_request(&cap);
+        assert_eq!(req.method, crate::domain::api_debug::HttpMethod::Get);
+        // 大小写不敏感
+        let cap2 = sample_capture("post", "http://a.test/x", vec![], None);
+        let (req2, _) = http_capture_to_api_request(&cap2);
+        assert_eq!(req2.method, crate::domain::api_debug::HttpMethod::Post);
     }
 }

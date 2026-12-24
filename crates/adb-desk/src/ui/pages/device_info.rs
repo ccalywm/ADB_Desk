@@ -1070,26 +1070,9 @@ impl DeviceInfoView {
             ),
         ];
 
-        // ---- CPU 卡片 ----
-        let cpu_rows: Vec<(&str, String)> = vec![
-            (
-                "核心数",
-                static_info
-                    .cpu_cores
-                    .map(|c| format!("{c} 核"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "最大频率",
-                static_info
-                    .cpu_max_freq_khz
-                    .map(|f| format!("{:.2} GHz", f as f64 / 1_000_000.0))
-                    .unwrap_or_else(|| "—（无权限读取）".into()),
-            ),
-            ("ABI", static_info.abi.clone().unwrap_or_else(|| "—".into())),
-        ];
-
         // ---- 屏幕卡片 ----
+        // （返工 R6：原 CPU 静态卡片已删除——核数/最大频率与底部监控条
+        // CPU 栏的辅助小字重复，ABI 已并入监控条 CPU 栏第三行）
         let display_rows: Vec<(&str, String)> = {
             let d = &static_info.display;
             vec![
@@ -1473,36 +1456,35 @@ impl DeviceInfoView {
                         static_loading || dynamic_loading,
                     )),
             )
-            // 第二行：CPU + 屏幕
+            // 第二行：屏幕 + 内存（返工 R6：CPU 卡已删，卡片顺次上移）
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .items_stretch()
-                    .child(card("CPU", IconName::Cpu, cpu_rows, static_loading))
-                    .child(card("屏幕", IconName::Monitor, display_rows, static_loading)),
+                    .child(card("屏幕", IconName::Monitor, display_rows, static_loading))
+                    .child(card("内存", IconName::MemoryStick, mem_rows, dynamic_loading)),
             )
-            // 第三行：内存 + 存储
+            // 第三行：存储 + 电池
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .items_stretch()
-                    .child(card("内存", IconName::MemoryStick, mem_rows, dynamic_loading))
                     .child(card(
                         "存储分区",
                         IconName::HardDrive,
                         storage_rows,
                         dynamic_loading,
-                    )),
+                    ))
+                    .child(card("电池", IconName::BatteryMedium, battery_rows, dynamic_loading)),
             )
-            // 第四行：电池 + 亮度/音量（返工 R5：原占位卡替换为可调卡片）
+            // 第四行：亮度/音量（通栏；返工 R5 新增的可调卡片，R6 起独占一行）
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .items_stretch()
-                    .child(card("电池", IconName::BatteryMedium, battery_rows, dynamic_loading))
                     .child(av_card),
             )
             .when(self.serial.is_none(), |this| {
@@ -1555,6 +1537,13 @@ impl DeviceInfoView {
                 (None, None) => "—".to_string(),
             }
         };
+        // CPU 第三行小字：ABI（返工 R6 并入——原静态 CPU 卡片已删，
+        // 核数/频率在 cpu_sub 已有，ABI 是该卡片唯一不重复的信息）
+        let cpu_sub2 = self
+            .static_info
+            .as_ref()
+            .and_then(|s| s.abi.clone())
+            .map(|abi| format!("ABI {abi}"));
         // 内存辅助小字：占用百分比
         let mem_sub = self
             .mem_hist
@@ -1631,7 +1620,7 @@ impl DeviceInfoView {
                 "100%".to_string(),
                 cpu_main,
                 cpu_sub,
-                None,
+                cpu_sub2,
                 cpu_hist,
                 100.0,
                 (fg, muted_fg),

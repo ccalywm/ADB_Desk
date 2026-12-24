@@ -628,3 +628,74 @@
   用前者、延迟回调用后者；③ 与 KI-011（render 内禁 read_with/update
   正在渲染的实体链）同源——GPUI 实体同一时刻只允许一个 lease，
   「谁持有 lease 谁直接改，跨栈才走 weak」。
+
+## KI-032 Linux 下自绘窗口按钮失效：gpui NC 命中测试是空实现（返工 R6）
+
+- **记录日期：** 2026-12-24（返工 R6，第 1 点「完善 Linux 支持」）
+- **问题描述：** 自绘标题栏的最小化/最大化/关闭按钮只挂
+  `window_control_area(Min/Max/Close)`，依赖 gpui 的 NC（非客户区）命中
+  测试触发原生行为。**实测核对 gpui-pre-linux 0.3.16 源码：X11
+  （linux/x11/window.rs:1770）与 Wayland（linux/wayland/window.rs:2039）
+  的 `on_hit_test_window_control` 都是空函数体**（headless 亦然），
+  回调从未被注册 → Linux 下这三个按钮点了完全没反应。
+  Windows 正常（gpui-pre-windows events.rs:993-999 返回
+  HTCLOSE/HTMINBUTTON/HTMAXBUTTON，NC 路径处理点击）。
+  macOS 不渲染自绘按钮（系统红绿灯），不受影响。
+- **复现条件：** Linux（X11 或 Wayland）运行，点自绘标题栏窗口按钮。
+- **影响范围：** 仅 Linux 的窗口最小化/最大化/关闭；拖拽区同理依赖
+  `on_mouse_down → start_window_move()` 兜底（返工 M3 已加，故拖动正常）。
+- **当前状态：** 已修复（返工 R6）——`title_bar.rs::window_button` 增加
+  `on_click` 兜底：`Min → window.minimize_window()`、`Max →
+  window.zoom_window()`、`Close → 先 root.save_on_close(window, cx) 再
+  window.remove_window()`。
+- **两个关键陷阱（务必注意）：**
+  1. **`Window::remove_window()` 不触发 `on_window_should_close`**
+     （app.rs:3562 只做内部表移除），直接调用会**绕过 KI-006 的配置保存**
+     （窗口位置/列宽等全部丢失）。故关闭兜底必须自己先调 save_on_close。
+  2. **Windows 不会双执行**：NC 命中测试返回非 HTCLIENT 后，鼠标事件走
+     NC 消息路径（events.rs handle_nc_mouse_*，`return Some(0)` 阻断默认
+     窗口过程），普通 click 事件不会派发到该元素，因此 on_click 与 NC
+     机制在 Windows 上互斥、在 Linux 上互补——两机制并存是安全的。
+- **验证限制：** 本机（Windows）无 Linux 链接器与 C 交叉工具链（cc-rs
+  需 x86_64-linux-gnu-gcc，ring 的 C 构建依赖），无法 cargo check 整包；
+  已用 rustc --target x86_64-unknown-linux-gnu 对全部 4 处
+  `cfg(target_os="linux")` 代码做交叉类型检查（并用「故意注入类型错误
+  应报错」反向验证分支真被编译）。**运行时行为待 Linux 实测**。
+
+## KI-033 use_keyed_state 输入框被渲染期同步块逐键抹除（返工 R6，第 10 点 bug 根因）
+
+- **记录日期：** 2026-12-24（返工 R6，用户反馈「设置页手动输入 adb/scrcpy
+  路径点击应用无效」）
+- **问题描述：** 设置页手动路径输入框旁有「配置值变化时同步输入框」的逻辑：
+  ```rust
+  let input = window.use_keyed_state("adb-path-input", cx, /* init 回填配置值 */);
+  if let Some(path) = configured_path {
+      if input.read(cx).value() != path {          // ← 每次渲染都比较
+          input.update(cx, |s, cx| s.set_value(path, window, cx));  // ← 回写配置值
+      }
+  }
+  ```
+  gpui 的 `use_keyed_state` 内部注册 `observe_keyed_state`，会把该 state
+  实体的每次 notify 转发给当前视图触发重渲染；而 InputState **每次按键都
+  emit Change + notify**（光标闪烁也会）。于是形成闭环：敲一个字符 →
+  notify → Root 重渲染 → 进设置页 render → 发现「输入内容 ≠ 配置值」→
+  `set_value(配置值)` 把这个字符抹掉。结果：**只要配置里已有值，用户根本
+  无法输入新路径**，点「应用」提交的始终是旧值 = 表现为「点了没反应」。
+  注释「仅当内容不同，避免打断用户输入」的判断逻辑恰好反了——打字过程中
+  「不同」正是常态。
+- **复现条件：** 渲染期（render 函数体内）对 use_keyed_state 的输入框做
+  「与某外部值比较后 set_value 回写」的同步，且该外部值在用户输入期间不变。
+- **影响范围：** 一切「函数式页面 + use_keyed_state 输入框 + 渲染期回写
+  外部值」的组合。设置页 adb/scrcpy 两处均中招（返工 R6 已修）。
+- **当前状态：** 已修复——引入包装 state `PathInputState { input, synced_from }`，
+  只在 `synced_from != 当前配置值` 时回写一次（配置真变化：应用成功写回 /
+  重新自动检测清空），用户打字不改变 synced_from 故零干扰。
+- **解决方案（纪律）：**
+  1. **渲染期禁止无条件回写输入框内容**——必须先判断「同步源是否真的变了」
+     （记住上次同步值，只在源变化时写一次），不得用「内容不同就写」；
+  2. 需要「外部值 → 输入框」单向同步时，把上次同步值一起存进 keyed state
+     （包装结构体），而不是每帧与渲染快照比较；
+  3. 关联反馈不可静默：本次还有第二重「看起来无效」——手动路径探测失败时
+     `apply_detection` 静默回退到其他候选、无日志无提示，用户看不到任何
+     变化。已补 `manual_rejected` 字段 + 设置页红色警告条 + apply 日志。
+     **规则：用户显式操作后必须有可见反馈（成功/失败都要），静默回退等于 bug。**

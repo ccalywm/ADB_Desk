@@ -2273,6 +2273,118 @@ WeakEntity::update；三处调用点同步修正并复验（HAR 直落成功、�
 Logcat 的 B4 因当时直接调 `self.do_export_text` 未踩此坑——同一功能
 两种写法的差异正是崩溃根因，教训固化 KI-031。
 
+## 返工 R6 阶段 1（2026-12-24，用户新反馈十点的快速项：②④⑤⑧⑩①）
+
+用户对 R5 提出十项新反馈。规划阶段经 AskUserQuestion 确认四项决策：
+①分 4 阶段先易后难（阶段1=快速项 ②④⑤⑧⑩①；阶段2=第3+6 投屏合并宫格；
+阶段3=第7 文件管理；阶段4=第9 自带工具精简）；②全平台只自带 scrcpy
+（用户亲自确认三平台包都含 adb——阶段 4 实施时仍先解包核验，不盲从）；
+③宫格自动刷新默认开+可暂停；④fps 默认「不限制」（scrcpy --max-fps 实测
+无默认值，不传=跟随设备刷新率）加 60/30/20/15 档。本章节为阶段 1。
+
+**② 设备信息 CPU 去重：** 删除静态 CPU 卡片（核心数/最大频率/ABI 与底部
+监控条 CPU 栏辅助小字重复）；ABI 并入监控条 CPU 栏 sub_text2（monitor_column
+既有参数零签名改动）；卡片网格重排（设备+系统/屏幕+内存/存储+电池/
+亮度音量通栏）。
+
+**④ 网络监控 Header 复制：** Headers 区从整块 mono 文本改为逐行
+name+value 渲染（仿 Query 参数表），敏感头行尾「已脱敏」黄字标注；
+每行 hover 复制按钮（单条 `Name: Value`）+ 详情右上角「复制 Headers」
+（当前 Tab 全部，与「复制 Body」并排）。
+
+**⑤ 选中请求填入 API 调试：** domain 纯函数 `http_capture_to_api_request`
+（method→HttpMethod match 兜底 GET / url 原始编码整串 / HeaderList→KvItem /
+body 按 Content-Type 与 JSON 形态判定 Json|Raw|None）+ 3 单测；**脱敏头
+跳过并计数**（掩码值填入必坏，通知提示手动补全）；HTTP 详情按钮组新增
+「填入 API 调试」——Root::fill_api_debug（服务 draft → set_module 跳页 →
+view.apply_draft_after_external_load 重建编辑器；KI-029 纪律：事件回调
+捕获外层 window，不 update_in）。
+
+**⑧ 设备管理改造：** IP 框拆成 IP（190px）+ 端口（80px，default_value
+5555）两个 use_keyed_state；在线设备卡片新增快捷操作行（is_online 门控）：
+**桌面**（绿 House→HOME）/**投屏**（蓝 Cast→Root::start_mirroring_device
+组参+跳投屏页）/**关前台**（紫 CircleX→stop_foreground_app，桌面拒绝）/
+分隔线/**重启**（橙 RotateCw）/**关机**（红 Power）——危险两项 AlertDialog
+Danger 二次确认（confirm_power，文案同快捷操作页）；执行经 Root 代理方法
+（device_quick_home/stop_foreground/power，函数页无 window 的 cx.spawn
+弹不了通知 → Root 是窗口根实体 update_in 有效）。
+
+**⑩ 设置页手动路径 bug 修复 + 文件选择器：**
+- **根因（探索确认）**：渲染期同步块每帧把配置值 set_value 回写输入框，
+  而 use_keyed_state 每次按键 notify → Root 重渲染 → 逐键抹掉用户输入，
+  「应用」提交的始终是旧值（=点了没反应）。修复：PathInputState 包装
+  （input + synced_from），只在配置**真的变化**时回写一次，打字零干扰；
+  apply_manual_* 补 tracing 日志。
+- **静默回退不再静默**：AdbInfo/ScrcpyInfo 增 manual_rejected 字段
+  （配置有值但选定结果不是它 = 探测失败），设置页红色警告条显示
+  「手动指定的 X 路径不可用，已回退自动检测：<路径>（文件不存在/无法执行）」。
+- **DirPickerView 扩展文件模式**：new_file(allowed_names)（文件名精确匹配
+  大小写不敏感）、文件行单击选中（accent 高亮）、底部提示「已选择：X」、
+  确认按钮「选择此文件」（未选中禁用）、文件模式隐藏「记住默认」勾选；
+  Root::open_file_picker(title, start, allowed_names, on_done)。设置页
+  ADB/scrcpy 输入框旁加「浏览…」——选中即自动应用（写输入框 synced_from
+  同步 + apply_manual_*）。
+
+**① Linux 支持补齐：**
+- `reveal_in_file_manager` Linux 分支从空实现补为 `xdg-open <父目录>`
+  （先试 FileManager1.ShowItems 精确选中，但 dbus-send .output() 会阻塞
+  最长 25s 违反约束 3.4-1，改为纯 spawn xdg-open 打开父目录）；
+- **标题栏窗口按钮 Linux 失效修复**：核对 gpui-pre-linux 0.3.16 源码，
+  X11/Wayland 的 on_hit_test_window_control **均为空实现**——原 window_button
+  只挂 window_control_area（NC 命中测试）在 Linux 上是死按钮。补 on_click
+  兜底（minimize_window/zoom_window/close）；**关闭先显式 save_on_close 再
+  remove_window**（remove_window 不触发 on_window_should_close，直接调会
+  绕过 KI-006 配置保存）。Windows 不受影响（NC 命中测试拦截，普通 click
+  事件不派发，无双执行——gpui-pre-windows events.rs HTCLOSE/HTMINBUTTON
+  处理路径核实）；
+- locator/scrcpy_locator 补 Linux 常见路径（/opt/android-sdk、
+  /usr/local/lib/android-sdk、snap、flatpak exports/bin）；
+- local_quick_roots 补 Linux 挂载点（/media、/mnt、/run/media）。
+- **验证方式如实说明**：本机无 Linux 链接器与 C 交叉工具链（cc-rs 需要
+  x86_64-linux-gnu-gcc），无法 cargo check 整包；改为抽取全部 4 处
+  cfg(target_os="linux") 代码做 rustc --target 交叉类型检查（exit 0），
+  并用「故意注入类型错误应报错」反向验证确证分支真被编译。**运行时行为
+  （标题栏按钮/xdg-open/窗口装饰）待用户在 Linux 实测**。
+
+**阶段 1 验证（2026-12-24）：**
+- 239/239 测试（新增 3：http_capture_to_api_request 的方法与 url 与 body/
+  脱敏头跳过并计数/未知方法兜底 GET）；debug/release 双构建零 rustc
+  警告；clippy 相对 R5 基线新增清零（引入 2 条 let_unit_value 当轮修复）；
+  Linux 交叉类型检查通过（含反向验证）。
+- 真机实测（KI-027 纪律，target/r6check 独立构建 + PID 24776 锁定 +
+  副屏 TOPMOST + PostMessage/WM_CHAR + OCR/剪贴板/config/adb 四重断言；
+  用户 release 实例全程未受影响）：
+  1. ⑧ IP/端口双框确认（占位「如 192.168.1.100」+「5555」）；五快捷按钮
+     渲染；**重启**：Danger 确认框（标题/目标设备 GEY6R20521019554/中断
+     警告）→ 取消 → uptime 865240→865246 连续零副作用；**桌面**：.9 前台
+     从 medicalcare → launcher3（mFocusedApp 断言）；**关前台**：桌面前台
+     拒绝（launcher3 PID 920 存活 + 通知「当前前台是桌面…无需关闭」）、
+     settings 前台真关（PID 5468→空 + 通知「已关闭前台应用」）；**投屏**：
+     scrcpy 进程启动（窗口标题「ADB Desk 投屏 - 172.16.14.9:5555」）+
+     自动跳投屏页 + 停止后进程 0 残留。
+  2. ⑩ 手输新路径不被抹除（config adb_path 真实写入 = 旧代码此处必为空）；
+     无效路径 → 红色警告条「文件不存在…已回退自动检测」（消除静默）；
+     「浏览…」→ 自绘文件选择器（标题「选择 adb 可执行文件」/快捷入口/
+     多级目录导航/**文件行 adb.exe 列出**）→ 单击选中（底部「已选择：
+     adb.exe」+ 按钮变「选择此文件」）→ 确认自动应用（config 写入所选
+     路径）；「重新自动检测」清空恢复。
+  3. ④ 网络监控：pcap 回放 15 条 HTTP → 详情「复制 Headers」剪贴板实证
+     1182 字符逐行 `Name: Value`；Headers 展开逐行渲染（X-Frame-Options
+     SAMEORIGIN 等）；单条复制剪贴板实证 `Content-Type: application/json;
+     charset=utf-8`（恰 45 字符）。
+  4. ⑤「填入 API 调试」：跳转 + URL 原始百分号编码整串回填 + Headers Tab
+     Host/Accept-Encoding/User-Agent/Keep-Alive 四头回填 + 通知「跳过 1 个
+     脱敏头（Authorization/Cookie 等）请手动补全」。
+  5. ② 设备信息页：静态 CPU 卡已删；监控条 CPU 栏三行 8%/4.19 GHz/
+     arm64-v8a（ABI 并入生效）。
+  6. 1280×800 布局回归：网络监控 max_x=1263 / 设备管理 1256 / 设备信息
+     1256 / 快捷操作 1248，全部 <1280 无溢出。
+  7. 零残留：测试实例优雅关闭；scrcpy 进程 0；设备端 .9/.18 代理均 `:0`、
+     tcpdump 0（清掉我手动抓包遗留的 1 个孤儿 PID 6853）、tmpfile 0；
+     .9 前台恢复 com.itc.medicalcare（测试曾关闭 settings/回桌面）；
+     shots/ 与 target/r6check 删除；用户 release 实例配置未被触碰。
+- 阶段 1 遗留：Linux **运行时**行为待用户 Linux 环境实测（类型检查已过）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2293,29 +2405,45 @@ GPUI 重入借用冲突闪退）为返工 R5 真机导出验证发现——规�
 对 self 的操作直接用 `&mut self`（已是 lease），WeakEntity::update 只用于
 **跨实体**或**延迟回调**（调用栈已退出）场景；helper 需要「同步直调 +
 延迟回调」两分支时，签名收 `view: &mut T` + `this: WeakEntity<T>` 各用其所。
+KI-032（Linux 下自绘窗口按钮失效：gpui-pre-linux 的
+on_hit_test_window_control 是空实现）为返工 R6 补 Linux 支持时核对源码
+发现——规则：依赖 NC 命中测试的自绘窗口控件在 Linux 必须有 on_click
+兜底；`Window::remove_window()` 不触发 on_window_should_close，手动关闭
+前必须自己调 save_on_close。
+KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 R6 修复
+设置页「手动路径应用无效」时定位——规则：渲染期禁止无条件回写输入框，
+必须记住「上次同步值」只在源真变化时写一次；用户显式操作后必须有可见
+反馈，静默回退等于 bug。
 
 ## 下一步（唯一）
 
-**第十一阶段返工 R5（用户验收反馈九点）全部完成真机实测，等待用户验收
-后进入第十二阶段（功能整合与稳定性优化）**。
+**返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（快速项 ②④⑤⑧⑩①）
+已完成真机实测，等待用户验收后进入阶段 2**。
 
-- R5 九点全部实装并真机验证：①配置迁移到程序运行目录（D-038，迁移真实
-  触发 4 文件搬迁+旧文件保留+APPDATA 未动）②自带 adb/scrcpy 构建期解压
-  +系统优先兜底（D-039，候选日志实证自带排最后）③Logcat 包名下拉默认
-  第三方（169 全量/14 第三方）④Logcat 过滤实时生效（防抖，未点按钮即
-  47→4 条）⑤Logcat 换行开关+横向滚动（长日志两态验证）⑥Logcat 导出
-  统一 DirPicker ⑦应用管理前台 Activity（launcher3↔settings 联动实证）
-  ⑧设备管理常驻 IP 输入+连接与断开按钮（断开→重连闭环）⑨快捷操作独立
-  模块+设备信息亮度/音量可调卡片（D-040，音量 9→11/亮度 230→255→230/
-  关前台应用/启动应用/重启取消零副作用全部真机回读）⑩导出对话框四处
-  统一（直落+DirPicker None 分支双验证）。
-- 已实测：236/236 单测、debug/release 零 rustc 警告、clippy 新增清零、
-  1280×800 五页布局回归、设备端/本地零残留（清理 1 组孤儿 tcpdump +
-  5 个孤儿 adb，设备亮度/音量/代理还原）。
-- 验证中发现并修复 KI-031（导出直落分支实体重入闪退，严重崩溃已修+复验）。
-- 第十二阶段任务：API 调试与网络监控共享基础设施检查、异常退出清理、
-  多设备同时监控、长时间运行内存、高频 UI 响应、Windows/macOS 兼容性、
-  更新全部文档。
+- R5 九点已全部实装并真机验证（详见上一节，用户验收通过）。
+- **R6 阶段 1 已完成**（本节上方「返工 R6 阶段 1」）：②设备信息 CPU 去重
+  ④网络监控 Header 逐行+单条/全部复制 ⑤选中请求填入 API 调试（脱敏头
+  跳过）⑧设备管理 IP/端口拆框+五个彩色快捷按钮（桌面/投屏/关前台/重启/
+  关机）⑩设置页手动路径 bug 修复（synced_from 守卫）+DirPicker 文件模式
+  ①Linux 支持补齐（xdg-open/标题栏 on_click 兜底/locator 路径/挂载点）。
+  239/239 测试、双构建零警告、clippy 零新增、Linux 交叉类型检查（含反向
+  验证）、真机六点全通过、1280 布局回归、零残留。
+- **阶段 1 遗留**：Linux **运行时**行为（标题栏按钮/xdg-open/窗口装饰）
+  待用户在 Linux 环境实测——本机无 Linux 链接器与 C 交叉工具链，仅能做
+  类型检查（已如实说明，不以类型检查通过冒充运行时验收）。
+- **待执行（用户验收阶段 1 后）**：
+  - 阶段 2（第 3+6 点）：合并「截图与录屏」入「scrcpy 投屏」为单页 +
+    多设备宫格（每台在线设备 screencap 缩略图，3/5/10 秒可选默认 5，
+    自动刷新默认开+可暂停+立即刷新，inflight 防堆积+离页 deactivate）+
+    多选/单选投屏 + 投屏参数移到设置模块（分辨率/码率/fps[不限制/60/30/
+    20/15] 默认不限制/只读/--no-audio/同时录屏/宫格刷新间隔）。
+  - 阶段 3（第 7 点）：文件管理——隐藏本地栏/列表↔宫格视图/左右栏宽拖拽/
+    txt 预览编辑+搜索+保存回写（设备端需新增 push_oneshot）/图片预览（已有）/
+    记住样式（[file_manager] 配置段 + save_on_close 落盘）。
+  - 阶段 4（第 9 点）：自带工具精简——**先解包核验 Linux/mac scrcpy 包内
+    是否真含 adb**（用户称三平台都自带；Windows 已实证含 adb.exe）；若某
+    平台不含则如实汇报、只为该平台保留 platform-tools 兜底，不擅自决定；
+    同步更新 D-039/AGENTS/build.rs。
 
 红线全程有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密
 数据不伪装明文；停止恢复设备原代理；被动抓包零防火墙改动（D-033）、

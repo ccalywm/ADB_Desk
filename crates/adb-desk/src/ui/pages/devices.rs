@@ -40,14 +40,20 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
     let danger = theme.danger;
     let online_color = hsla(0.38, 0.72, 0.45, 1.0);
 
-    // 顶部操作栏（返工 R5：IP 输入框 + 连接按钮常驻，替代原「无线连接」对话框；
-    // 「无线配对」保留二级入口。use_keyed_state 跨渲染保留输入内容，
+    // 顶部操作栏（返工 R6：IP 与端口拆成两个输入框——端口默认 5555，
+    // 免去每次手输 ":5555"。use_keyed_state 跨渲染保留输入内容，
     // settings.rs 同款先例——render/paint 阶段调用，KI-010 合规）
     let connect_ctx = ctx.clone();
     let ip_input = window.use_keyed_state("devices-ip-input", cx, |window, cx| {
-        InputState::new(window, cx).placeholder("IP:端口，如 192.168.1.100:5555")
+        InputState::new(window, cx).placeholder("设备 IP，如 192.168.1.100")
+    });
+    let port_input = window.use_keyed_state("devices-port-input", cx, |window, cx| {
+        InputState::new(window, cx)
+            .placeholder("5555")
+            .default_value("5555")
     });
     let ip_for_click = ip_input.clone();
+    let port_for_click = port_input.clone();
     let refresh_ctx = ctx.clone();
     let pair_ctx = ctx.clone();
     let restart_ctx = ctx.clone();
@@ -69,29 +75,29 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
                         .update(cx, |service, cx| service.refresh_once(cx));
                 }),
         )
-        .child(div().w(px(220.)).flex_none().child(Input::new(&ip_input).small().cleanable(true)))
+        .child(div().w(px(190.)).flex_none().child(Input::new(&ip_input).small().cleanable(true)))
+        .child(div().w(px(80.)).flex_none().child(Input::new(&port_input).small()))
         .child(
             Button::new("wireless-connect-inline")
                 .small()
                 .primary()
                 .icon(IconName::Wifi)
                 .label("连接")
-                .tooltip("adb connect IP:端口（只填 IP 时自动补默认端口 :5555）")
+                .tooltip("adb connect <IP>:<端口>")
                 .on_click(move |_, window, cx| {
-                    let host = ip_for_click.read(cx).value().trim().to_string();
-                    if host.is_empty() {
-                        crate::services::operation_log::notify_warn(
-                            window,
-                            cx,
-                            "请输入设备地址（IP:端口）",
-                        );
+                    let ip = ip_for_click.read(cx).value().trim().to_string();
+                    if ip.is_empty() {
+                        crate::services::operation_log::notify_warn(window, cx, "请输入设备 IP");
                         return;
                     }
-                    // 只填 IP 时自动补 adb tcpip 默认端口（常见使用形态）
-                    let host = if host.contains(':') {
-                        host
+                    // IP 里自带端口（用户粘了完整 host:port）则原样用；
+                    // 否则拼端口框的值（空回退 adb tcpip 默认 5555）
+                    let host = if ip.contains(':') {
+                        ip
                     } else {
-                        format!("{host}:5555")
+                        let port = port_for_click.read(cx).value().trim().to_string();
+                        let port = if port.is_empty() { "5555".to_string() } else { port };
+                        format!("{ip}:{port}")
                     };
                     // 结果写入 service.last_message / last_error，页面自动刷新
                     let task = connect_ctx
@@ -239,6 +245,8 @@ fn device_card(
     let serial_for_alias = serial.clone();
     let serial_for_fav = serial.clone();
     let serial_for_disconnect = serial.clone();
+    // 快捷操作按钮组用（返工 R6）
+    let device_serial_for_actions = serial.clone();
     // 无线设备才有「断开」按钮（USB 设备拔线即断，返工 R5）
     let is_wireless = matches!(device.connection, ConnectionType::Wireless);
 
@@ -321,7 +329,11 @@ fn device_card(
                     .child(Label::new(hint).text_xs().text_color(danger)),
             )
         })
-        // 第四行：重命名 + 断开（无线设备专属，返工 R5）
+        // 第四行：设备快捷操作（返工 R6：彩色图标按钮，危险操作二次确认）
+        .when(is_online, |this| {
+            this.child(device_quick_actions(device_serial_for_actions, ctx, danger))
+        })
+        // 第五行：重命名 + 断开（无线设备专属，返工 R5）
         .child(
             h_flex()
                 .gap_1()
@@ -371,6 +383,187 @@ fn device_card(
 
 // 无线连接对话框已移除（返工 R5：IP 输入框 + 连接按钮常驻工具栏，
 // 无需先点「无线连接」再弹窗输入）。
+
+/// 快捷操作按钮的彩色图标（返工 R6，用户要求「做好看一点，最好带有颜色的 icon」）。
+/// 色值沿用 ui/icon_colors.rs 的固定 HSL 调色板风格——深浅主题下均清晰，
+/// 不引入第三方图标/主题库（依赖纪律）。
+mod quick_colors {
+    use gpui::{Hsla, hsla};
+    /// 返回桌面（绿）
+    pub const HOME: Hsla = hsla(0.35, 0.62, 0.48, 1.0);
+    /// 投屏（蓝）
+    pub const MIRROR: Hsla = hsla(0.58, 0.72, 0.55, 1.0);
+    /// 关闭当前应用（紫）
+    pub const STOP_APP: Hsla = hsla(0.76, 0.58, 0.58, 1.0);
+    /// 重启（橙）
+    pub const REBOOT: Hsla = hsla(0.07, 0.78, 0.52, 1.0);
+    /// 关机（红）
+    pub const SHUTDOWN: Hsla = hsla(0.02, 0.68, 0.52, 1.0);
+}
+
+/// 设备卡片的快捷操作按钮行（返工 R6，第 8 点）：
+/// 返回桌面 / 投屏 / 关闭当前应用 / 重启 / 关机。
+///
+/// 纪律：重启与关机是危险操作，AlertDialog Danger 二次确认（约束 3.5-2，
+/// 对话框在同步事件回调中打开，KI-019）；服务经 ctx.root.update 取用
+/// （KI-011：事件回调中 update Root 合法，渲染期禁止）。
+fn device_quick_actions(serial: String, ctx: &PageContext, danger: gpui::Hsla) -> AnyElement {
+    // 返回桌面（HOME）
+    let home_ctx = ctx.clone();
+    let home_serial = serial.clone();
+    let home_btn = Button::new(format!("qa-home-{serial}"))
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::House).text_color(quick_colors::HOME))
+        .label("桌面")
+        .tooltip("发送 HOME 键返回桌面")
+        .on_click(move |_, _window, cx| {
+            let root = home_ctx.root.clone();
+            let s = home_serial.clone();
+            let _ = root.update(cx, |root, cx| root.device_quick_home(s, cx));
+        });
+
+    // 投屏（跳投屏页并启动会话）
+    let mirror_ctx = ctx.clone();
+    let mirror_serial = serial.clone();
+    let mirror_btn = Button::new(format!("qa-mirror-{serial}"))
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::Cast).text_color(quick_colors::MIRROR))
+        .label("投屏")
+        .tooltip("用当前 scrcpy 参数启动投屏（参数在设置页可调）")
+        .on_click(move |_, window, cx| {
+            let root = mirror_ctx.root.clone();
+            let s = mirror_serial.clone();
+            let _ = root.update(cx, |root, cx| {
+                root.start_mirroring_device(s, window, cx);
+            });
+        });
+
+    // 关闭当前前台应用
+    let stop_ctx = ctx.clone();
+    let stop_serial = serial.clone();
+    let stop_btn = Button::new(format!("qa-stop-{serial}"))
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::CircleX).text_color(quick_colors::STOP_APP))
+        .label("关闭前台")
+        .tooltip("查询当前前台应用并 am force-stop（桌面前台时拒绝执行）")
+        .on_click(move |_, _window, cx| {
+            let root = stop_ctx.root.clone();
+            let s = stop_serial.clone();
+            let _ = root.update(cx, |root, cx| root.device_quick_stop_foreground(s, cx));
+        });
+
+    // 重启设备（危险，二次确认）
+    let reboot_ctx = ctx.clone();
+    let reboot_serial = serial.clone();
+    let reboot_btn = Button::new(format!("qa-reboot-{serial}"))
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::RotateCw).text_color(quick_colors::REBOOT))
+        .label("重启")
+        .tooltip("重启设备（adb reboot，需二次确认）")
+        .on_click(move |_, window, cx| {
+            confirm_power(
+                reboot_ctx.clone(),
+                reboot_serial.clone(),
+                window,
+                cx,
+                PowerAction::Reboot,
+                danger,
+            );
+        });
+
+    // 关机（危险，二次确认）
+    let shutdown_ctx = ctx.clone();
+    let shutdown_serial = serial.clone();
+    let shutdown_btn = Button::new(format!("qa-shutdown-{serial}"))
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::Power).text_color(quick_colors::SHUTDOWN))
+        .label("关机")
+        .tooltip("关闭设备（adb reboot -p，需二次确认）")
+        .on_click(move |_, window, cx| {
+            confirm_power(
+                shutdown_ctx.clone(),
+                shutdown_serial.clone(),
+                window,
+                cx,
+                PowerAction::Shutdown,
+                danger,
+            );
+        });
+
+    h_flex()
+        .w_full()
+        .gap_1()
+        .items_center()
+        .child(home_btn)
+        .child(mirror_btn)
+        .child(stop_btn)
+        .child(div().w(px(1.)).h(px(16.)).bg(gpui::hsla(0.0, 0.0, 0.5, 0.25)))
+        .child(reboot_btn)
+        .child(shutdown_btn)
+        .into_any_element()
+}
+
+/// 电源类危险操作（重启/关机）区分。
+#[derive(Clone, Copy)]
+enum PowerAction {
+    Reboot,
+    Shutdown,
+}
+
+/// 电源操作二次确认（约束 3.5-2；文案与快捷操作页一致）。
+/// 确认后经 Root 代理执行（Root 是窗口根实体，异步任务里 update_in 拿
+/// window 弹通知有效——函数页自身的 cx.spawn 无 window，KI-029 同源教训）。
+fn confirm_power(
+    ctx: PageContext,
+    serial: String,
+    window: &mut Window,
+    cx: &mut App,
+    action: PowerAction,
+    danger: gpui::Hsla,
+) {
+    let (title, warn_text, ok_text, desc) = match action {
+        PowerAction::Reboot => (
+            "重启设备？",
+            "重启将中断设备上的全部操作（未保存数据可能丢失），设备断开约 1~2 分钟。",
+            "确认重启",
+            format!("目标设备：{serial}"),
+        ),
+        PowerAction::Shutdown => (
+            "关闭设备？",
+            "关机将中断设备上的全部操作（未保存数据可能丢失）。部分设备关机后进入充电模式而非完全断电，属正常现象。关机后无线连接将断开，需要设备端重新开机才能再连接。",
+            "确认关机",
+            format!("目标设备：{serial}"),
+        ),
+    };
+    window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+        let ctx = ctx.clone();
+        let serial = serial.clone();
+        // desc 是 String 且本闭包是 Fn（可能多次调用）：每次克隆出新所有权
+        let desc = desc.clone();
+        alert
+            .title(title)
+            .width(px(460.))
+            .child(Label::new(warn_text).text_sm().text_color(danger))
+            .description(desc)
+            .show_cancel(true)
+            .ok_text(ok_text)
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("取消")
+            .on_ok(move |_, _window, cx| {
+                let root = ctx.root.clone();
+                let s = serial.clone();
+                let _ = root.update(cx, |root, cx| {
+                    root.device_quick_power(s, matches!(action, PowerAction::Reboot), cx)
+                });
+                true
+            })
+    });
+}
 
 /// Android 11+ 无线调试配对对话框：输入配对地址与配对码 → adb pair。
 fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {

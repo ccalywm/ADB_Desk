@@ -510,6 +510,16 @@ pub fn local_quick_roots() -> Vec<(String, PathBuf)> {
             roots.push((format!("{}: 盘", letter as char), drive));
         }
     }
+    // Linux 挂载点根（返工 R6 补 Linux 覆盖面）：U 盘/移动硬盘/网络挂载通常
+    // 挂在这些目录下，等价于 Windows 的盘符快捷入口。只列存在的根目录本身
+    // （不递归枚举子项，避免渲染期大量 IO）。
+    #[cfg(target_os = "linux")]
+    for mount in ["/media", "/mnt", "/run/media"] {
+        let path = PathBuf::from(mount);
+        if path.is_dir() {
+            roots.push((mount.to_string(), path));
+        }
+    }
     roots
 }
 

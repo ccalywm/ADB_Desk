@@ -1,11 +1,12 @@
 # ADB Desk 开发计划
 
 > 本文件是项目全部阶段的规划依据。调整阶段必须先说明原因并更新本文件。
-> 当前总体进度：**第十一阶段（外部网络请求监控）M1~M5 与返工 R1~R4 已
-> 验收通过；返工 R5（用户验收反馈九点：Logcat/快捷操作/配置便携化/自带
-> 工具/导出统一等）编码与真机实测全部完成，等待用户验收**；
-> 第九阶段 Windows 性能实测已验收（2026-12-21），macOS 验证延后
-> （与第八阶段复验合并）。
+> 当前总体进度：**第十一阶段（外部网络请求监控）M1~M5 与返工 R1~R5 已
+> 验收通过；返工 R6（用户新反馈十点）分 4 阶段执行，阶段 1（快速项
+> ②④⑤⑧⑩①：设备信息 CPU 去重/Header 复制/填入 API 调试/设备管理快捷
+> 按钮/设置页路径 bug 修复+文件选择器/Linux 支持）编码与真机实测完成，
+> 等待用户验收后进入阶段 2**；第九阶段 Windows 性能实测已验收
+> （2026-12-21），macOS 验证延后（与第八阶段复验合并）。
 > 第十/十一/十二阶段规划按用户总指令（2026-12-19）纳入本文件。详见 `PROGRESS.md`。
 
 ## 技术调研结论（2026-12-14）
@@ -585,6 +586,65 @@ placeholder 在 170px 框内截断）。215/215 测试。
 选中 PINGRESP 后 8 条新记录涌入详情不漂移；列宽拖拽表头 382→586
 右移生效；1280×800 布局回归；停止/WM_CLOSE 零残留；216/216 测试、
 debug/release 零警告。）
+
+### 返工 R6：用户新反馈十点（2026-12-24，分 4 阶段执行；阶段 1 完成）
+
+R5 验收通过后用户提出十点新反馈。规划阶段经 AskUserQuestion 确认四项
+决策：①**分 4 阶段先易后难**（每阶段独立汇报验收，符合「一次一个阶段」
+纪律）；②全平台只自带 scrcpy 去掉 platform-tools（用户称三平台包都含
+adb；阶段 4 实施时**先解包核验**，不含则如实汇报只为该平台保留兜底）；
+③宫格自动刷新默认开+可暂停；④fps 默认「不限制」（实测 scrcpy
+`--max-fps` 无默认值，不传=跟随设备刷新率）加 60/30/20/15 档。
+
+**阶段 1（快速项 ②④⑤⑧⑩①，已完成真机实测）：**
+- ② 设备信息 CPU 去重：删静态 CPU 卡片（与监控条 CPU 栏重复），ABI 并入
+  监控条 sub_text2，卡片网格重排；
+- ④ 网络监控 Header 复制：Headers 整块文本 → 逐行 name+value（敏感头
+  「已脱敏」标注）+ 单条复制按钮 + 详情右上「复制 Headers」全部；
+- ⑤ 选中请求填入 API 调试：`http_capture_to_api_request` 纯函数（3 单测）
+  + 脱敏头跳过并计数 + HTTP 详情「填入 API 调试」按钮 → Root::fill_api_debug
+  跳页回填；
+- ⑧ 设备管理：IP/端口拆两个输入框（端口默认 5555）；在线设备卡片加快捷
+  操作行——桌面（绿）/投屏（蓝）/关前台（紫）/重启（橙）/关机（红），
+  危险两项 Danger 二次确认，经 Root 代理方法执行（函数页 spawn 无 window）；
+- ⑩ 设置页手动路径 bug 修复：**根因 = 渲染期每帧把配置值回写输入框**
+  （use_keyed_state 按键 notify → 重渲染 → 逐键抹除用户输入，「应用」
+  提交的永远是旧值）；改用 PathInputState（input + synced_from）只在配置
+  真变化时回写一次；探测失败不再静默（manual_rejected 红色警告条）；
+  DirPickerView 扩展**文件模式**（new_file + allowed_names 精确匹配 +
+  单击选中 +「选择此文件」）供选 adb/scrcpy 可执行文件，设置页加「浏览…」
+  选中即自动应用；
+- ① Linux 支持补齐：reveal_in_file_manager 补 xdg-open；**标题栏窗口按钮
+  Linux 失效修复（KI-032：gpui-pre-linux X11/Wayland 的
+  on_hit_test_window_control 是空实现 → 补 on_click 兜底，关闭必须先
+  save_on_close 因 remove_window 不触发 on_should_close；Windows NC 路径
+  拦截不会双执行）**；locator/scrcpy_locator 补 Linux 路径（opt/snap/
+  flatpak）；local_quick_roots 补 /media /mnt /run/media。
+  验证限制如实说明：本机无 Linux 交叉工具链，只能 rustc --target 交叉
+  类型检查（含反向验证），运行时行为待用户 Linux 实测。
+
+（实测：239/239 测试（新增 3）、debug/release 零警告、clippy 相对 R5
+基线零新增；真机六点全通过——重启确认框取消 uptime 连续、桌面 HOME
+前台 medicalcare→launcher3、关前台桌面拒绝/settings 真关、投屏 scrcpy
+进程+跳页+停止零残留、设置页手输新路径真实写 config（旧代码此处必为空）、
+无效路径红色警告条、浏览选 adb.exe 自动应用、Header 全部复制剪贴板 1182
+字符+单条复制恰 45 字符、填入 API 调试 URL 原始编码+4 头回填+跳过 1 个
+脱敏头通知、CPU 卡已删+ABI 入监控条、1280 布局四页 max_x<1280；
+零残留（设备端 tcpdump/代理/tmpfile 清零、前台 App 恢复、测试实例与
+产物清理，用户 release 实例未受影响）。）
+
+**阶段 2~4（待用户验收阶段 1 后依次执行）：**
+- 阶段 2（第 3+6 点）：合并「截图与录屏」入「scrcpy 投屏」单页 +
+  多设备宫格（每设备 screencap 缩略图，3/5/10 秒可选默认 5，自动刷新
+  默认开+可暂停+立即刷新，inflight 防堆积+离页 deactivate）+ 多选/单选
+  投屏 + 参数移设置模块（分辨率/码率/fps 加 15/20 档默认不限制/只读/
+  --no-audio/同时录屏/宫格刷新间隔）；
+- 阶段 3（第 7 点）：文件管理——隐藏本地栏/列表↔宫格/左右栏宽拖拽/
+  txt 预览编辑+搜索+保存回写（设备端新增 push_oneshot）/记住样式
+  （[file_manager] 段 + save_on_close）；图片预览已有不重做；
+- 阶段 4（第 9 点）：自带工具精简——先核验 Linux/mac scrcpy 包内 adb，
+  成立则去掉 platform-tools（build.rs 只解 scrcpy，AdbLocator 加 scrcpy
+  目录 adb 候选仍排系统之后兜底），不成立则如实汇报按平台保留。
 
 ### 第十二阶段：功能整合与稳定性优化（第十、十一阶段完成后）
 
