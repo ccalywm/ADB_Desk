@@ -2647,20 +2647,35 @@ txt 预览编辑+搜索+保存回写 / 记住样式。
 - crates/adb-desk/src/ui/root.rs（传参/save_on_close/侧栏同步）
 - docs/DECISIONS.md（D-045）、docs/DEVELOPMENT_PLAN.md、docs/PROGRESS.md
 
-**验证（2026-12-24，本机 macOS）：**
-- `cargo check --all-targets`、`cargo test`：**245/245 通过**（新增 3：
-  文件管理配置默认值与旧文件兼容 / 本地栏宽度钳制 / 宫格列数计算）；
-- `cargo clippy --all-targets`：0 警告；debug/release 双构建成功（零
-  rustc 警告；release 仅既有 build.rs 解压自带工具提示）；
+**验证（2026-12-24，本机 macOS；界面/真机验证按新分工由用户执行）：**
+- `cargo check --all-targets`、`cargo test`：**246/246 通过**（新增 4：
+  文件管理配置默认值与旧文件兼容 / 本地栏宽度钳制 / 宫格列数计算 /
+  栏宽拖拽增量与钳制）；
+- debug/release 双构建成功（零 rustc 警告；release 仅既有 build.rs
+  解压自带工具提示）；clippy 本次改动文件零新增警告；
 - 启动实测：应用在 macOS 正常启动，退出落盘 config.toml 出现
   `[file_manager]` 默认段（show_local_pane=true / view_mode="list" /
   local_pane_width=480.0），旧配置兼容与序列化实证；
-- **未完成项（如实说明）**：本机为 macOS 且无任何 ADB 设备连接（adb
-  devices 为空），**无法执行真机实测**；GUI 交互验证因本机多显示器/另一
-  实例干扰未完成，不以启动/配置落盘冒充界面验收。以下项目待用户在
-  Windows 真机环境实测验收：隐藏本地栏布局、宫格/列表切换与多选拖拽、
+- **界面/真机验证由用户执行**（用户指示 2026-12-24，已写入 AGENTS.md
+  第 5 节第 10 条与第 6 节汇报格式）：AI 不再做截图/界面自动化；请用户
+  按「用户验证清单」测试：隐藏本地栏布局、宫格/列表切换与多选拖拽、
   分隔条拖拽与 save_on_close 落盘、设备端 txt 编辑保存回写（push_oneshot
   + 二次确认）、本地 txt 编辑保存与内建搜索面板。
+
+**阶段 3 用户反馈修正（2026-12-24）：**
+- **① 左右栏拖拽失败且非实时**：根因 = gpui `on_drag` 构造回调第二参
+  是「光标相对元素原点的偏移」（cursor_offset）而非窗口绝对坐标；旧公式
+  `start_w + (mouse_x − 小偏移)` 恒为巨大值 → 每次都被钳到 720（表现为
+  拖不动/不跟手）。修复：记录 `cursor_offset_x`，首次 `on_drag_move` 用
+  handle 的 `bounds.origin.x + 偏移` 补算绝对起点，之后按固定起点 +
+  当前鼠标 x 实时算宽（`pane_width_from_drag` 纯函数 + 单测）；
+- **② 宫格文件名左对齐**：宫格卡片的名称与大小两行 Label 加
+  `.text_center()` 居中显示（设备栏/本地栏一致）；
+- **③ 验证分工**：按用户指示写入 AGENTS.md（AI 只写并跑单元测试，
+  界面/真机/截图类验证由用户执行，汇报附「用户验证清单」）。
+- **同源隐患（未改，待用户决定）**：network_monitor.rs 的
+  `col_resize_handle` 使用同样的 `on_drag` 起点写法（M5 列宽拖拽可能
+  同样一跳即到钳制上限），本次未在需求范围内，如需一并修复请告知。
 
 ## 已知问题
 
@@ -2711,13 +2726,15 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
   242/242 测试、双构建零警告、clippy 零新增、真机十点全通过（含用户
   要求核验的「投屏中 screencap 无冲突」实证与 scrcpy 命令行
   `--max-fps 30 --no-audio` 参数生效实证）、1280 布局回归、零残留。
-- **R6 阶段 3 已完成编码（待用户真机验收）**（本节上方「返工 R6 阶段 3」）：
-  文件管理——隐藏本地栏 + 列表↔宫格（设备端/本地，虚拟行×列）+
-  左右栏宽拖拽（save_on_close 落盘）+ txt 预览编辑/内建搜索/保存回写
+- **R6 阶段 3 已完成编码 + 用户反馈修正（待用户验证）**（本节上方
+  「返工 R6 阶段 3」）：文件管理——隐藏本地栏 + 列表↔宫格（设备端/本地，
+  虚拟行×列）+ 左右栏宽拖拽（save_on_close 落盘；已修 gpui on_drag
+  相对坐标导致拖拽失败/非实时）+ txt 预览编辑/内建搜索/保存回写
   （设备端新增 push_oneshot，覆盖前二次确认）+ `[file_manager]` 配置段
-  （serde(default) 旧配置兼容）。245/245 测试（新增 3）、clippy 0 警告、
-  debug 构建成功；**本机 macOS 无 ADB 设备，真机实测项待用户 Windows
-  环境验收**（详见该节「验证」与「未完成项」）。
+  （serde(default) 旧配置兼容）+ 宫格名称居中。246/246 测试（新增 4）、
+  debug/release 双构建成功、本次改动 clippy 零新增；**验证分工已按用户
+  指示写入 AGENTS.md（AI 只写并跑单元测试，界面/真机验证由用户执行，
+  汇报附「用户验证清单」）**。
 - **待执行（用户验收阶段 3 后）**：
   - 阶段 4（第 9 点）：自带工具精简——**先解包核验 Linux/mac scrcpy 包内
     是否真含 adb**（用户称三平台都自带；Windows 已实证含 adb.exe）；若某

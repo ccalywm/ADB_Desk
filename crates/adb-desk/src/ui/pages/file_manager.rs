@@ -139,12 +139,18 @@ enum Preview {
     Error { message: SharedString },
 }
 
-/// 左右栏宽拖拽进行中的状态（起点 x 与起始本地栏宽；同 network_monitor
-/// 的 ColResizeDragState 模式：拖拽中只更新内存，save_on_close 统一落盘）。
+/// 左右栏宽拖拽进行中的状态：拖拽中只更新内存，save_on_close 统一落盘。
+/// 注意 gpui 的 on_drag 构造回调第二参是「光标相对元素原点的偏移」而非
+/// 窗口绝对坐标（实测踩坑）：绝对起点 = 首次 on_drag_move 时 handle 的
+/// bounds.origin.x（此时宽度尚未变化，bounds 仍是初始值）+ 该偏移。
 #[derive(Debug, Clone, Copy)]
 struct PaneResizeDragState {
-    start_x: f32,
+    /// 窗口绝对起点 x（首次 on_drag_move 补算）
+    start_x: Option<f32>,
+    /// 拖拽起始本地栏宽
     start_w: f32,
+    /// on_drag 构造回调给出的光标在分隔条内的偏移
+    cursor_offset_x: f32,
 }
 
 /// 左右栏宽拖拽负载（on_drag 类型标记）。
@@ -1808,8 +1814,15 @@ fn grid_columns(pane_width: f32) -> usize {
     (((usable + GRID_GAP) / (GRID_MIN_TILE_W + GRID_GAP)).floor() as usize).max(1)
 }
 
-/// 左右栏分隔条（返工 R6 阶段 3，复用 network_monitor 的 col_resize_handle
-/// 模式：拖拽中只更新内存宽度，save_on_close 统一落盘）。
+/// 栏宽拖拽增量公式（纯函数便于单测）：起始宽 + (当前鼠标 x − 起始鼠标 x)，
+/// 再钳制到合法范围。
+fn pane_width_from_drag(start_w: f32, start_x: f32, mouse_x: f32) -> f32 {
+    clamp_local_pane_width(start_w + (mouse_x - start_x))
+}
+
+/// 左右栏分隔条（返工 R6 阶段 3：拖拽中只更新内存宽度，save_on_close
+/// 统一落盘）。on_drag 构造回调的 point 是相对元素原点的偏移，绝对起点
+/// 在首次 on_drag_move 用 handle 的 bounds.origin.x + 偏移补算。
 fn pane_resize_handle(
     weak: WeakEntity<FileBrowser>,
     start_w: f32,
@@ -1826,24 +1839,30 @@ fn pane_resize_handle(
         .justify_center()
         .cursor_col_resize()
         .on_drag(PaneResizeDrag, move |_value, point, _window, cx| {
-            let _ = weak_start.update(cx, |view, cx| {
+            let cursor_offset_x = f32::from(point.x);
+            let _ = weak_start.update(cx, |view, _cx| {
                 view.pane_resize = Some(PaneResizeDragState {
-                    start_x: f32::from(point.x),
+                    start_x: None,
                     start_w,
+                    cursor_offset_x,
                 });
-                cx.notify();
             });
             cx.new(|_| PaneResizeGhost)
         })
         .on_drag_move::<PaneResizeDrag>(move |event, _window, cx| {
             let mouse_x = f32::from(event.event.position.x);
+            let handle_origin_x = f32::from(event.bounds.origin.x);
             let _ = weak_move.update(cx, |view, cx| {
-                let Some(state) = view.pane_resize else {
+                let Some(state) = view.pane_resize.as_mut() else {
                     return;
                 };
-                let clamped = clamp_local_pane_width(state.start_w + (mouse_x - state.start_x));
-                if (clamped - view.local_pane_width).abs() > 0.5 {
-                    view.local_pane_width = clamped;
+                // 首次 move：宽度尚未改变，handle bounds 仍是初始位置
+                let start_x = *state
+                    .start_x
+                    .get_or_insert(handle_origin_x + state.cursor_offset_x);
+                let new_w = pane_width_from_drag(state.start_w, start_x, mouse_x);
+                if (new_w - view.local_pane_width).abs() > 0.5 {
+                    view.local_pane_width = new_w;
                     cx.notify();
                 }
             });
@@ -2216,8 +2235,19 @@ impl Render for FileBrowser {
                                         .size(px(28.))
                                         .text_color(icon_color),
                                 )
-                                .child(Label::new(name).text_xs().w_full().truncate())
-                                .child(Label::new(size_text).text_xs().text_color(muted_fg)),
+                                .child(
+                                    Label::new(name)
+                                        .text_xs()
+                                        .w_full()
+                                        .text_center()
+                                        .truncate(),
+                                )
+                                .child(
+                                    Label::new(size_text)
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(muted_fg),
+                                ),
                         );
                     }
                     // 补齐末行空位，保持各列等宽
@@ -2697,8 +2727,19 @@ impl Render for FileBrowser {
                                         .size(px(28.))
                                         .text_color(icon_color),
                                 )
-                                .child(Label::new(name).text_xs().w_full().truncate())
-                                .child(Label::new(size_text).text_xs().text_color(muted_fg)),
+                                .child(
+                                    Label::new(name)
+                                        .text_xs()
+                                        .w_full()
+                                        .text_center()
+                                        .truncate(),
+                                )
+                                .child(
+                                    Label::new(size_text)
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(muted_fg),
+                                ),
                         );
                     }
                     for _ in end..(start + grid_cols) {
@@ -3430,7 +3471,9 @@ impl Render for FileBrowser {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_local_pane_width, grid_columns, transfer_queue_message};
+    use super::{
+        clamp_local_pane_width, grid_columns, pane_width_from_drag, transfer_queue_message,
+    };
 
     #[test]
     fn 本地栏宽度钳制() {
@@ -3439,6 +3482,16 @@ mod tests {
         assert_eq!(clamp_local_pane_width(9999.0), 720.0);
         // 非有限值回退默认宽度
         assert_eq!(clamp_local_pane_width(f32::NAN), 480.0);
+    }
+
+    #[test]
+    fn 栏宽拖拽增量与钳制() {
+        // 起点 500 起始宽 480：右移 40 → 520；左移 40 → 440（实时跟随）
+        assert_eq!(pane_width_from_drag(480.0, 500.0, 540.0), 520.0);
+        assert_eq!(pane_width_from_drag(480.0, 500.0, 460.0), 440.0);
+        // 越界钳制
+        assert_eq!(pane_width_from_drag(480.0, 500.0, 2000.0), 720.0);
+        assert_eq!(pane_width_from_drag(480.0, 500.0, 0.0), 240.0);
     }
 
     #[test]

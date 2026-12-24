@@ -1229,5 +1229,12 @@
 - **影响：** `config.rs`（FileManagerConfig/FileViewMode + 兼容性单测）、
   `services/file_service.rs`（push_oneshot）、`ui/pages/file_manager.rs`
   （样式字段/栏宽拖拽/双视图/文本编辑器）、`ui/root.rs`（创建传样式与
-  侧栏折叠、save_on_close 落盘、toggle_sidebar 同步）。单测 245/245
-  （新增 3：配置默认值与旧文件兼容/本地栏宽度钳制/宫格列数计算）。
+  侧栏折叠、save_on_close 落盘、toggle_sidebar 同步）。单测 246/246
+  （新增 4：配置默认值与旧文件兼容/本地栏宽度钳制/宫格列数计算/栏宽
+  拖拽增量与钳制）。
+- **反馈修正（2026-12-24）：** gpui `on_drag` 构造回调第二参是「光标
+  相对元素原点偏移」而非窗口绝对坐标——栏宽拖拽改为记录该偏移，首次
+  `on_drag_move` 用 handle 的 `bounds.origin.x + 偏移` 补算绝对起点，
+  之后按固定起点实时计算（修复拖拽失败/不跟手）；宫格名称与大小两行
+  `.text_center()` 居中。network_monitor 的 `col_resize_handle` 为同源
+  写法，暂未改动。
