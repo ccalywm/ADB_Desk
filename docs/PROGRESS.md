@@ -2440,6 +2440,101 @@ Danger 二次确认（confirm_power，文案同快捷操作页）；执行经 Ro
   日志文件在实例死后仍被句柄占用（孤儿 adb 继承），按「父进程已死」判据
   清理后删除成功。
 
+## 第十三阶段 N1 协议验证记录（2026-12-24，真机脚本验证，未写产品代码）
+
+用户提出「设备发现」新需求后，按验证优先纪律**先脚本证明协议可用再写
+Rust/UI**。验证方式：PowerShell `System.Net.Sockets.UdpClient` 独立脚本
+（置于系统临时目录 `Temp/itc_verify/`，**不进项目、不触碰任何项目代码**，
+验证完成后连同日志一并删除）。环境：桌面 172.16.14.212（以太网）↔ 设备
+172.16.14.9:5555（rk3568，前台 com.itc.medicalcare，system uid=1000）。
+全程只用 adb 命令与临时脚本，未执行 cargo（用户另一窗口正在改 R6 阶段 2
+代码，避免抢占 target 锁）。
+
+**验证前预检（只读）：**
+1. `medicalcare` 进程存活（PID 11579）；
+2. **UDP 16666 确在监听**——首次按十六进制 4116 误查为空（16666 实为
+   **0x411A**），更正后在 `/proc/net/udp6` 找到全零地址（通配）:411A、
+   uid=1000、状态 07（未连接=监听态）；经 `su 0 sh -c 'ls -l /proc/11579/fd'`
+   确认 inode 43751125 → `fd 105 -> socket:[43751125]`，**归属 medicalcare
+   进程**；
+3. adb 基线：`adb_enabled=1`、`service.adb.tcp.port=5555`、`uptime=613272s`；
+4. 桌面与设备 eth0 同 /24 网段（172.16.14.212 ↔ 172.16.14.9）。
+
+**① FIND_DEVICE 发现流程 — 通过。** 发送 85 字节发现包（首行占位
+`ITC/1.1 200 OK` + `ACTIONCODE: MedicalRequestNet` + `CMD: MedicalServer`
++ `DEVICE_TYPE: ANY`）单播至 `172.16.14.9:16666` → 收到 **383 字节完整
+响应**，字段全部解析成功：`DEVICE_NAME: dev`、`DEVICE_TYPE: slave`、
+`CHIP_INFORMATION: rk3568_11`、`IP_0: 172.16.14.9`、
+`MASK_0: 255.255.255.0`、`GATEWAY_0: 172.16.15.254`、
+`PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63`、`DNS_0: 8.8.8.8`、
+`IP_1`~`DNS_1` 为 0、`Content-Length: 1`、`END`。
+
+**② OPEN_ADB 远程开 adb — 通过。** 把响应里的 `PHYSICAL_ADDRESS_0`
+**原样回传**（不做冒号/短横线转换）作为 `PHYSICAL_ADDRESS` 单播下发 →
+设备回执 76 字节：`ITC/1.1 200 OK` / `ACTIONCODE: MedicalRequestOpenAdb`
+/ `CMD: MedicalClient` / `END`（与源码 `openADB()` 拼装格式逐行一致）。
+**设备端 logcat 决定性证据**：`开启adb 111` → **`开启adb 222`**——源码中
+222 这行只在 `physical_add_send.equals(SystemApi.get().getMac())` 通过后才
+打印，故证明 **MAC 比对成功、`openADB()` 与 `ADBManager.openADBStartTimer()`
+均已执行**。发包前后 `adb shell echo ALIVE` 正常、`adb_enabled=1`、
+`tcp.port=5555` 均未变化（该设备 adb 本就开启，故未受干扰）。
+
+**③ 包格式正确性 — 实证。** 设备端 logcat 全程 `while port:16666` +
+`receive 等待信息，阻塞中:DExecutor-1` 循环未中断。若报文缺必需字段会
+NPE → `exit()` → 重启线程并出现约 2 秒空窗，实测无空窗，说明两种包
+都被完整正确解析。
+
+**④ 规划中两个未知已解：**
+- `UdpBroadcastThread` **确实 App 启动即常驻**（见预检 2 的 socket 归属
+  证明）——救援前提成立，但 App 未装/未启动/被杀时全部失效，须写进界面
+  能力边界；
+- `appType` **不为 null**——若为 null 则 `appType.equals(deviceType)` 会
+  NPE 导致无响应，实测 `DEVICE_TYPE: ANY` 正常命中并应答。
+
+**⑤ 三个新发现（原规划未涵盖，已写入 DEVELOPMENT_PLAN 实现要求）：**
+1. **子网定向广播无效**：发往 `172.16.14.255:16666` **无任何响应**；发往
+   `255.255.255.255:16666` 才有响应。故发现流程须用受限广播，已知 IP 时
+   优先单播（最干净、无回环干扰）。
+2. **自身回环必须过滤**：桌面 bind 16666 后向 16666 广播，会收到来自
+   **桌面自身 IP**（172.16.14.212:16666）的包，其 `CMD: MedicalServer`
+   （即我们发出的命令本身）。**必须按 `CMD: MedicalClient` 过滤**，否则
+   设备列表会混入"桌面机"幽灵条目——实证了规划中该条判断。设备端自身
+   也收到了自己回发的 `MedicalClient` 响应包（logcat 可见 `port:58674`），
+   但因 `cmd != MedicalServer` 未二次触发，**设备不会自激**。
+3. **协议生态含非 Android 设备**：广播扫到 `172.16.13.165`——
+   `CHIP_INFORMATION: ESP32-3.2.3-12222`、`DEVICE_TYPE: switch_new`、
+   `DEVICE_NAME: Controller_0000`、`PHYSICAL_ADDRESS_0: 30-3a-ba-11-79-cc`、
+   掩码 `255.255.248.0`（/21）。该 ESP32 单片机**同样实现了本 UDP 协议并
+   正常应答**，但没有 adb。其网段（172.16.13.x）与桌面（172.16.14.x/24）
+   因 /21 掩码实为同一大网段，故广播可达——**发现结果可能跨子网，列表
+   不能假设同 /24**。此发现直接催生用户两条新需求（非 Android 展示灰显、
+   批量操作），决策见 D-043。
+
+**⑥ `DEVICE_TYPE` 不可枚举校验：** 实测出现 `slave`、`switch_new`，两者
+均不在源码 `typeList`（Doorway/Nurse/Host/BedExtension/Bbs/
+DutyRoomExtension/NurseAuxiliaryTerminal）内 → 响应中的类型是自由字符串，
+解析须原样保留、**不得用枚举白名单校验**（否则未知类型被静默丢弃）。
+
+**⑦ 附带观察（设备端 App 自身小 bug，不影响功能，如实记录）：**
+- logcat 中 `ip:` 字段恒为乱码——源码 `new String(address, UTF_8)` 把 IP
+  字节数组当 UTF-8 字符串（应为点分十进制转换）；
+- `PLATFORMIP` 判断用 `contains("PLATFORMIP")` 而截值用
+  `"PLATFIRMIP: ".length()`（拼写不一致，两串等长故无害）——实现时
+  **不得"修正"成 PLATFIRMIP**，否则 contains 判断不过。
+
+**⑧ 仍未测出的一项（须在 adb 关闭的设备上补测）：**
+`openADBStartTimer` 方法名中的 "StartTimer" 暗示可能"开 adb + 起定时器
+（到点自动关闭）"。验证时该设备 adb 本就开启，发包后连续监控 3 分钟
+（6 次采样，16:18:12~16:19:58）`adb_enabled` 与 `tcp.port` 均无变化，
+**无法判定是否存在限时关闭**。该项影响救援窗口 UX（是否需倒计时提示、
+是否开完立刻自动 `adb connect`），须在 adb 处于关闭状态的设备上实测。
+
+**⑨ 清理与边界：** 临时脚本与 logcat 文件全部删除；设备 adb 状态未改变
+（仍 enabled=1、port=5555，与验证前一致）；未发送 UPDATE_IP /
+RESTART_DEVICE / SEND_INFORMATION（会改设备网络配置或重启医疗终端，
+须用户在场时实测）；未触碰项目代码（工作区 R6 阶段 2 在制文件原样保留）；
+未执行 cargo（避免与用户构建抢 target 锁）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2508,36 +2603,14 @@ UDP 广播协议（监听 16666），在 adb 关闭失联时发现设备并远�
 重启。协议规格、五命令 ACTIONCODE 常量、各命令必需字段与副作用、方向判别
 （CMD 区分）、四里程碑拆分（N1 发现 / N2 开 adb / N3 改 IP+重启 / N4 平台
 信息默认不做）、合规与风险提示已写入 DEVELOPMENT_PLAN.md 第十三阶段，
-模块归属与非 Android 灰显/批量操作安全规则见 D-042/D-043。
-
-**N1 协议验证已于 2026-12-24 真机脚本完成（PowerShell UdpClient 独立脚本，
-放系统临时目录、验证后已删除，全程未触碰项目代码）：**
-- FIND_DEVICE 可用：单播 .9:16666 → 383 字节完整响应（IP/MAC/名称/类型
-  /机型/掩码/网关/DNS 全解析成功）；
-- OPEN_ADB 可用：响应里的 PHYSICAL_ADDRESS_0 原样回传 → 设备回执
-  `MedicalRequestOpenAdb`+`CMD: MedicalClient`+`END`，logcat `开启adb 111`
-  → `开启adb 222`（MAC 比对通过，openADBStartTimer 已执行），adb 连接全程
-  未受影响；
-- 规划中两个未知已解：UdpBroadcastThread 确实常驻（udp6 表 16666 监听，
-  socket inode 经 /proc/<pid>/fd 确认归属 medicalcare）；appType 不为 null；
-- 包格式正确性实证：设备端 logcat `while port:16666` 循环全程未中断
-  （畸形包会 NPE→exit→重启线程出现空窗）；
-- **三个新发现**（已写入规划，实现须处理）：① 子网定向广播 172.16.14.255
-  无响应，必须用 255.255.255.255；② bind 16666 后广播会收到**自身回环**
-  （CMD: MedicalServer），必须按 CMD: MedicalClient 过滤，否则设备列表混入
-  幽灵条目；设备端收到自己回发的响应但因 cmd 不匹配未二次触发（不自激，
-  已实证）；③ **协议生态含非 Android 设备**——扫到 ESP32 单片机
-  （172.16.13.165，switch_new，/21 网段跨子网可达）；
-- `DEVICE_TYPE` 实测出现 slave/switch_new 等自由字符串（均不在源码
-  typeList 内）→ 解析不得用枚举白名单校验；
-- **仍未测出**：openADBStartTimer 的 "StartTimer" 是否限时自动关 adb
-  （验证时该设备 adb 本就开着，监控 3 分钟无变化）——须在 adb 关闭的
-  设备上实测，影响救援窗口 UX。
+模块归属见 D-042，非 Android 灰显策略与批量操作安全规则见 D-043。
+**N1 协议验证的完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」章节**
+（FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
 
 **编码尚未开工**，实施时机由用户决定（不占用 R6 阶段 2~4 的「下一步」
 位置）；开工即 N1 剩余的 Rust/UI 落地（含用户新增的非 Android 灰显与
 批量操作需求，见 D-043）。N3 改 IP/重启会真实重启医疗终端，须在用户在
-场时实测。
+场时实测；openADBStartTimer 是否限时自动关 adb 须在 adb 关闭的设备上补测。
 
 红线全程有效：绝不修改目标 App/不注入/不 Hook/不绕过证书锁定；加密
 数据不伪装明文；停止恢复设备原代理；被动抓包零防火墙改动（D-033）、
