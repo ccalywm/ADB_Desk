@@ -88,6 +88,10 @@ pub struct Root {
     window_handle: Option<AnyWindowHandle>,
     /// 设备服务：设备发现与状态管理唯一来源。
     device_service: Entity<DeviceService>,
+    /// ADB 服务（无状态 Clone 共享 adb 路径）。投屏页宫格多设备 screencap
+    /// 直接用之（不经 ScreenCaptureService——后者 latest_screenshot 只存
+    /// 一份且绑定单 serial，宫格需按 serial 并发，返工 R6 阶段 2）。
+    adb: AdbService,
     /// 文件服务（阶段三）：设备端/本地文件操作。
     file_service: FileManagerService,
     /// 传输任务中心（长驻：切走页面后传输继续）。
@@ -115,10 +119,9 @@ pub struct Root {
     command_service: crate::services::command_service::CommandService,
     /// ADB 终端页面实体（首次进入终端页时在 set_module 中懒创建）。
     terminal_view: Option<Entity<crate::ui::pages::terminal::TerminalView>>,
-    /// 截图录屏服务（阶段七，长驻实体：录屏跨页面继续，与传输任务同语义）。
+    /// 截图录屏服务（阶段七，长驻实体：录屏跨页面继续，与传输任务同语义；
+    /// 返工 R6 阶段 2 起 UI 并入 scrcpy 投屏页，服务保留）。
     screen_capture_service: Entity<crate::services::screen_capture_service::ScreenCaptureService>,
-    /// 截图录屏页面实体（首次进入截图页时在 set_module 中懒创建）。
-    capture_view: Option<Entity<crate::ui::pages::capture::CaptureView>>,
     /// scrcpy 投屏服务（阶段八，长驻实体：投屏会话跨页面存活）。
     scrcpy_service: Entity<crate::services::scrcpy_service::ScrcpyService>,
     /// scrcpy 投屏页面实体（首次进入投屏页时在 set_module 中懒创建）。
@@ -220,12 +223,7 @@ impl Root {
                 let export_dir = root.config.export_dir.clone();
                 view.update(cx, |view, _| view.sync(serial.clone(), export_dir.clone()));
             }
-            // 截图录屏页跟随全局设备切换（录屏进行中服务内部拒绝并提示）
-            if let Some(view) = &root.capture_view {
-                let export_dir = root.config.export_dir.clone();
-                view.update(cx, |view, cx| view.sync(serial.clone(), export_dir, cx));
-            }
-            // scrcpy 投屏页跟随全局设备切换
+            // scrcpy 投屏页跟随全局设备切换（含截图录屏能力，返工 R6 阶段 2）
             if let Some(view) = &root.scrcpy_view {
                 let export_dir = root.config.export_dir.clone();
                 view.update(cx, |view, cx| view.sync(serial.clone(), export_dir, cx));
@@ -318,6 +316,7 @@ impl Root {
             demo_state: "空闲".into(),
             window_handle: None,
             device_service,
+            adb: adb.clone(),
             file_service,
             transfer_center,
             file_browser: None,
@@ -332,7 +331,6 @@ impl Root {
             command_service,
             terminal_view: None,
             screen_capture_service,
-            capture_view: None,
             scrcpy_service,
             scrcpy_view: None,
             scrcpy_info: ScrcpyInfo::default(),
@@ -450,6 +448,7 @@ impl Root {
             bit_rate_mbps: cfg.bit_rate_mbps,
             max_fps: cfg.max_fps,
             no_control: cfg.no_control,
+            no_audio: cfg.no_audio,
             record_path,
         };
         let summary = crate::domain::scrcpy::params_summary(&params);
@@ -592,12 +591,8 @@ impl Root {
             let export_dir = self.config.export_dir.clone();
             view.update(cx, |view, _| view.sync(Some(serial.clone()), export_dir));
         }
-        // 截图录屏页（录屏进行中服务拒绝切换并提示，页面状态如实展示）
-        if let Some(view) = &self.capture_view {
-            let export_dir = self.config.export_dir.clone();
-            view.update(cx, |view, cx| view.sync(Some(serial.clone()), export_dir.clone(), cx));
-        }
-        // scrcpy 投屏页跟随全局设备切换（已有会话不受影响，只改默认目标）
+        // scrcpy 投屏页跟随全局设备切换（含截图录屏：录屏进行中服务拒绝
+        // 切换并提示，页面状态如实展示；返工 R6 阶段 2 合并）
         if let Some(view) = &self.scrcpy_view {
             let export_dir = self.config.export_dir.clone();
             view.update(cx, |view, cx| view.sync(Some(serial.clone()), export_dir, cx));
@@ -873,8 +868,25 @@ impl Root {
         cx.notify();
     }
 
-    /// 保存 scrcpy 投屏参数（ScrcpyView 变更回调；低频变更即写盘）。
-    pub fn set_scrcpy_params(&mut self, params: crate::config::ScrcpyConfig) {
+    /// 保存 scrcpy 投屏参数（返工 R6 阶段 2：设置页维护；低频变更即写盘）。
+    /// 同步推给已存在的投屏页——否则设置页改了、投屏页仍用旧值启动。
+    pub fn set_scrcpy_params(
+        &mut self,
+        params: crate::config::ScrcpyConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.scrcpy = params.clone();
+        self.config.save();
+        if let Some(view) = &self.scrcpy_view {
+            view.update(cx, |view, cx| view.apply_params(params, cx));
+        }
+        cx.notify();
+    }
+
+    /// 仅持久化 scrcpy 参数（投屏页宫格设置变更回调用）。
+    /// **不推回投屏页**——调用方正处于投屏页实体的 lease 中，
+    /// 经 Root 再 update 同一实体会二次 lease 闪退（KI-031）。
+    pub fn persist_scrcpy_params(&mut self, params: crate::config::ScrcpyConfig) {
         self.config.scrcpy = params;
         self.config.save();
     }
@@ -1028,6 +1040,13 @@ impl Root {
                 view.update(cx, |view, cx| view.deactivate(cx));
             }
         }
+        // 离开投屏页：停宫格自动刷新循环（投屏/录屏会话在长驻服务里不受
+        // 影响；约束 3.4-9，返工 R6 阶段 2）
+        if self.active_module == ModulePage::Scrcpy && module != ModulePage::Scrcpy {
+            if let Some(view) = &self.scrcpy_view {
+                view.update(cx, |view, cx| view.deactivate(cx));
+            }
+        }
         self.active_module = module;
         if module == ModulePage::FileManager && self.file_browser.is_none() {
             let serial = self.selected_device_serial(cx);
@@ -1134,45 +1153,35 @@ impl Root {
             });
             self.terminal_view = Some(view);
         }
-        // 截图录屏页（阶段七）：懒创建；服务长驻，录屏不因切页面中断。
-        // 再次进入时只同步设备与导出目录（服务内录屏会话状态原样保留）。
-        if module == ModulePage::Capture {
-            let serial = self.selected_device_serial(cx);
-            let export_dir = self.config.export_dir.clone();
-            if self.capture_view.is_none() {
-                let service = self.screen_capture_service.clone();
-                let transfers = self.transfer_center.clone();
-                let service_for_view = service.clone();
-                // 保存截图经自绘 DirPicker 需 Root 弱引用（返工 R5 统一导出模式）
-                let root = cx.weak_entity();
-                let view = cx.new(|cx| {
-                    crate::ui::pages::capture::CaptureView::new(
-                        service_for_view, transfers, root, serial.clone(), export_dir.clone(), window, cx,
-                    )
-                });
-                // 创建后把当前设备同步给长驻服务（事件上下文，非构造期）
-                service.update(cx, |svc, cx| svc.set_serial(serial, cx));
-                self.capture_view = Some(view);
-            } else if let Some(view) = &self.capture_view {
-                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
-            }
-        }
-        // scrcpy 投屏页（阶段八）：懒创建；服务长驻，会话跨页面存活
+        // scrcpy 投屏页（阶段八；返工 R6 阶段 2 并入截图录屏能力）：
+        // 懒创建；scrcpy/截图录屏两个服务长驻，会话与录屏跨页面存活。
+        // 再次进入时同步设备与导出目录并恢复宫格自动刷新（activate）。
         if module == ModulePage::Scrcpy {
             let serial = self.selected_device_serial(cx);
             let export_dir = self.config.export_dir.clone();
             if self.scrcpy_view.is_none() {
                 let service = self.scrcpy_service.clone();
+                let capture = self.screen_capture_service.clone();
+                let transfers = self.transfer_center.clone();
+                let devices = self.device_service.clone();
+                let adb = self.adb.clone();
                 let root = cx.weak_entity();
                 let params = self.config.scrcpy.clone();
+                let capture_for_sync = capture.clone();
+                let serial_for_sync = serial.clone();
                 let view = cx.new(|cx| {
                     crate::ui::pages::scrcpy::ScrcpyView::new(
-                        service, root, serial, export_dir, params, cx,
+                        service, capture, transfers, devices, adb, root,
+                        serial, export_dir, params, window, cx,
                     )
+                });
+                // 创建后把当前设备同步给截图录屏长驻服务（事件上下文，非构造期）
+                capture_for_sync.update(cx, |svc, cx| {
+                    svc.set_serial(serial_for_sync, cx)
                 });
                 self.scrcpy_view = Some(view);
             } else if let Some(view) = &self.scrcpy_view {
-                view.update(cx, |view, cx| view.sync(serial, export_dir, cx));
+                view.update(cx, |view, cx| view.activate(serial, export_dir, cx));
             }
         }
         // API 调试页（阶段十）：懒创建；服务长驻（历史/收藏/环境跨页面保留）
@@ -1267,12 +1276,8 @@ impl Root {
             let serial = self.selected_device_serial(cx);
             view.update(cx, |view, _| view.sync(serial, dir.clone()));
         }
-        // 截图录屏页的保存/拉取目标目录跟随默认导出目录
-        if let Some(view) = &self.capture_view {
-            let serial = self.selected_device_serial(cx);
-            view.update(cx, |view, cx| view.sync(serial, dir.clone(), cx));
-        }
-        // scrcpy 投屏页的录屏落地目录跟随默认导出目录
+        // scrcpy 投屏页的截图保存/录屏拉取落地目录跟随默认导出目录
+        // （返工 R6 阶段 2 合并截图录屏能力）
         if let Some(view) = &self.scrcpy_view {
             let serial = self.selected_device_serial(cx);
             view.update(cx, |view, cx| view.sync(serial, dir.clone(), cx));
@@ -1386,6 +1391,7 @@ impl Render for Root {
                 scrcpy_info: self.scrcpy_info.clone(),
                 config_adb_path: self.config.adb_path.clone(),
                 config_scrcpy_path: self.config.scrcpy_path.clone(),
+                scrcpy_params: self.config.scrcpy.clone(),
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
                 export_dir: self.config.export_dir.clone(),
@@ -1433,10 +1439,6 @@ impl Render for Root {
                 None => pages::render(self.active_module, &ctx, window, cx),
             },
             ModulePage::Terminal => match &self.terminal_view {
-                Some(view) => view.clone().into_any_element(),
-                None => pages::render(self.active_module, &ctx, window, cx),
-            },
-            ModulePage::Capture => match &self.capture_view {
                 Some(view) => view.clone().into_any_element(),
                 None => pages::render(self.active_module, &ctx, window, cx),
             },

@@ -132,9 +132,12 @@ impl Default for DeviceInfoConfig {
     }
 }
 
-/// scrcpy 投屏参数（第八阶段）：分辨率/码率/帧率/只读/同时录屏。
-/// None/False = 使用 scrcpy 默认值；参数变更即持久化（低频写盘，D-009）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// scrcpy 投屏参数（第八阶段；返工 R6 阶段 2 起在设置模块维护，
+/// 扩 no_audio 与宫格刷新两项）。None/False = 使用 scrcpy 默认值；
+/// 参数变更即持久化（低频写盘，D-009）。
+/// fps 默认「不限制」（R6 决策④：scrcpy --max-fps 实测无默认值，
+/// 不传 = 跟随设备刷新率）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScrcpyConfig {
     /// 分辨率上限（-m；None = 不限制）
@@ -145,8 +148,39 @@ pub struct ScrcpyConfig {
     pub max_fps: Option<u32>,
     /// 只读投屏（-n）
     pub no_control: bool,
+    /// 不转发设备音频（--no-audio，返工 R6 阶段 2）
+    pub no_audio: bool,
     /// 同时录屏（scrcpy 原生 -r，投屏+录制同进程；落地 export_dir）
     pub record: bool,
+    /// 宫格缩略图自动刷新开关（R6 决策③：默认开，投屏页可暂停）
+    pub grid_auto_refresh: bool,
+    /// 宫格刷新间隔秒（可选 3/5/10，默认 5；读取侧钳制）
+    pub grid_refresh_secs: u32,
+}
+
+impl Default for ScrcpyConfig {
+    fn default() -> Self {
+        Self {
+            max_size: None,
+            bit_rate_mbps: None,
+            max_fps: None,
+            no_control: false,
+            no_audio: false,
+            record: false,
+            grid_auto_refresh: default_scrcpy_grid_auto_refresh(),
+            grid_refresh_secs: default_scrcpy_grid_refresh_secs(),
+        }
+    }
+}
+
+/// 宫格自动刷新默认开（R6 决策③）。
+fn default_scrcpy_grid_auto_refresh() -> bool {
+    true
+}
+
+/// 宫格刷新间隔默认值（秒；R6 决策③默认 5 秒）。
+fn default_scrcpy_grid_refresh_secs() -> u32 {
+    5
 }
 
 /// 网络监控视图设置（第十一阶段 M5）：列表列宽跨重启持久化。
@@ -375,5 +409,26 @@ mod tests {
         let files = ["config.toml", "adb-desk-ca.crt", "adb-desk-ca.key", "api_debug.json"];
         assert!(files.contains(&"adb-desk-ca.key"));
         assert_eq!(files.len(), 4);
+    }
+
+    #[test]
+    fn scrcpy配置默认值与旧文件兼容() {
+        // R6 决策③④：宫格自动刷新默认开、间隔默认 5 秒、fps 默认不限制
+        let cfg = ScrcpyConfig::default();
+        assert!(cfg.grid_auto_refresh);
+        assert_eq!(cfg.grid_refresh_secs, 5);
+        assert_eq!(cfg.max_fps, None);
+        assert!(!cfg.no_audio);
+        // 旧配置文件（无新增字段）反序列化：serde(default) 补默认值不报错
+        let old_toml = r#"
+max_size = 1280
+bit_rate_mbps = 4
+no_control = true
+record = false
+"#;
+        let parsed: ScrcpyConfig = toml::from_str(old_toml).expect("旧配置应可解析");
+        assert_eq!(parsed.max_size, Some(1280));
+        assert!(parsed.grid_auto_refresh, "缺失字段应补默认开");
+        assert_eq!(parsed.grid_refresh_secs, 5);
     }
 }

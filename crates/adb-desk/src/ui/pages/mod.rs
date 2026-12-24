@@ -12,7 +12,6 @@ use crate::ui::root::{AdbInfo, Root};
 
 pub mod apps;
 pub mod api_debug;
-pub mod capture;
 pub mod device_info;
 pub mod devices;
 pub mod file_manager;
@@ -44,6 +43,8 @@ pub struct RootSnapshot {
     pub config_adb_path: Option<String>,
     /// 配置中手动指定的 scrcpy 路径（设置页输入框回显）
     pub config_scrcpy_path: Option<String>,
+    /// scrcpy 投屏参数（返工 R6 阶段 2：设置页维护）
+    pub scrcpy_params: crate::config::ScrcpyConfig,
     /// 后台任务演示状态（设置页）
     pub demo_state: SharedString,
     /// 全局当前设备序列号（顶栏设备下拉显示）
@@ -68,9 +69,7 @@ pub enum ModulePage {
     DeviceInfo,
     /// 模块 F：ADB 终端（第六阶段实现）
     Terminal,
-    /// 模块 G：截图与录屏（第七阶段实现）
-    Capture,
-    /// 模块 I：scrcpy 投屏（第八阶段实现）
+    /// 模块 I：scrcpy 投屏（第八阶段实现；返工 R6 阶段 2 并入截图录屏）
     Scrcpy,
     /// 模块 J：API 调试（第十阶段实现）
     ApiDebug,
@@ -92,7 +91,6 @@ impl ModulePage {
             Self::Apps => "应用管理",
             Self::DeviceInfo => "设备信息",
             Self::Terminal => "ADB 终端",
-            Self::Capture => "截图与录屏",
             Self::Scrcpy => "scrcpy 投屏",
             Self::ApiDebug => "API 调试",
             Self::NetworkMonitor => "网络监控",
@@ -110,7 +108,6 @@ impl ModulePage {
             Self::Apps => IconName::AppWindow,
             Self::DeviceInfo => IconName::Cpu,
             Self::Terminal => IconName::Terminal,
-            Self::Capture => IconName::Camera,
             Self::Scrcpy => IconName::Cast,
             Self::ApiDebug => IconName::Braces,
             Self::NetworkMonitor => IconName::Network,
@@ -136,8 +133,6 @@ impl ModulePage {
             Self::DeviceInfo => hsla(0.5, 0.7, 0.5, 1.0),
             // 橙红：终端
             Self::Terminal => hsla(0.05, 0.75, 0.55, 1.0),
-            // 粉：截屏
-            Self::Capture => hsla(0.9, 0.6, 0.6, 1.0),
             // 靛：投屏
             Self::Scrcpy => hsla(0.65, 0.65, 0.58, 1.0),
             // 青绿：API 调试（与设备信息青色系错开）
@@ -152,7 +147,8 @@ impl ModulePage {
     }
 
     /// 左侧导航展示的模块（不含设置页）。
-    pub fn nav_items() -> [ModulePage; 11] {
+    /// 返工 R6 阶段 2：截图与录屏并入 scrcpy 投屏页，导航项 11→10。
+    pub fn nav_items() -> [ModulePage; 10] {
         [
             Self::Devices,
             Self::FileManager,
@@ -160,7 +156,6 @@ impl ModulePage {
             Self::Apps,
             Self::DeviceInfo,
             Self::Terminal,
-            Self::Capture,
             Self::Scrcpy,
             Self::ApiDebug,
             Self::NetworkMonitor,
@@ -206,13 +201,8 @@ pub fn render(
             "第六阶段",
             &["终端页加载中……"],
         ),
-        // Capture 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
-        ModulePage::Capture => placeholder::placeholder(
-            "截图与录屏",
-            "第七阶段",
-            &["截图录屏页加载中……"],
-        ),
-        // Scrcpy 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）
+        // Scrcpy 由 Root::render 懒创建实体后直接渲染（不经过此分发，D-014）；
+        // 返工 R6 阶段 2 起含截图录屏能力
         ModulePage::Scrcpy => placeholder::placeholder(
             "scrcpy 投屏",
             "第八阶段",

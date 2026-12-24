@@ -8,18 +8,21 @@
 // 参数以本机 scrcpy 5.1 --help 实测核对（禁止凭空编造 API）：
 // -s <serial> / -m <max-size> / -b <bit-rate>（支持 M 后缀）/ --max-fps
 // -r <file.mp4>（投屏+录制同进程，用户确认形态）/ --window-title / -n（只读）
+// --no-audio（不转发设备音频，返工 R6 阶段 2；5.1 --help 实测存在）
 
-/// scrcpy 启动参数（UI 下拉/开关收集，全部可选=用 scrcpy 默认值）。
+/// scrcpy 启动参数（设置页下拉/开关收集，全部可选=用 scrcpy 默认值）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScrcpyParams {
     /// 分辨率上限（-m；None = 不限制，设备原始分辨率）
     pub max_size: Option<u32>,
     /// 视频码率 Mbps（-b NM；None = scrcpy 默认 8M）
     pub bit_rate_mbps: Option<u32>,
-    /// 帧率上限（--max-fps；None = 不限制；Android 10+ 官方支持）
+    /// 帧率上限（--max-fps；None = 不限制，跟随设备刷新率；Android 10+ 官方支持）
     pub max_fps: Option<u32>,
     /// 只读投屏（-n：禁用设备控制）
     pub no_control: bool,
+    /// 不转发设备音频（--no-audio：投屏窗口静音，返工 R6 阶段 2）
+    pub no_audio: bool,
     /// 同时录屏到本地文件（-r：投屏窗口+录制同进程，用户确认形态）
     pub record_path: Option<String>,
 }
@@ -51,6 +54,9 @@ pub fn build_args(serial: &str, params: &ScrcpyParams) -> Vec<String> {
     if params.no_control {
         args.push("-n".to_string());
     }
+    if params.no_audio {
+        args.push("--no-audio".to_string());
+    }
     if let Some(record) = &params.record_path {
         args.push("-r".to_string());
         args.push(record.clone());
@@ -74,6 +80,9 @@ pub fn params_summary(params: &ScrcpyParams) -> String {
     }
     if params.no_control {
         parts.push("只读".to_string());
+    }
+    if params.no_audio {
+        parts.push("静音".to_string());
     }
     if params.record_path.is_some() {
         parts.push("录屏中".to_string());
@@ -127,19 +136,31 @@ mod tests {
             bit_rate_mbps: Some(4),
             max_fps: Some(30),
             no_control: true,
+            no_audio: true,
             record_path: Some(r"D:\out\rec.mp4".to_string()),
         };
         let args = build_args("abc123", &params);
-        // 顺序：-s serial -m -b --max-fps -n -r --window-title
+        // 顺序：-s serial -m -b --max-fps -n --no-audio -r --window-title
         assert_eq!(args[0..2], ["-s", "abc123"]);
         assert!(args.windows(2).any(|w| w == ["-m", "1280"]));
         assert!(args.windows(2).any(|w| w == ["-b", "4M"]));
         assert!(args.windows(2).any(|w| w == ["--max-fps", "30"]));
         assert!(args.contains(&"-n".to_string()));
+        assert!(args.contains(&"--no-audio".to_string()));
         assert!(args
             .windows(2)
             .any(|w| w == ["-r", r"D:\out\rec.mp4"]));
         assert!(args.windows(2).any(|w| w[0] == "--window-title"));
+    }
+
+    #[test]
+    fn 参数组装_no_audio默认不传() {
+        // 返工 R6 阶段 2：--no-audio 仅在开启时传（默认关=转发设备音频，
+        // 与 scrcpy 原生行为一致）；fps 默认 None 不传 --max-fps（跟随设备刷新率）
+        let args = build_args("abc123", &ScrcpyParams::default());
+        assert!(!args.contains(&"--no-audio".to_string()));
+        assert!(!args.contains(&"--max-fps".to_string()));
+        assert!(!args.contains(&"-n".to_string()));
     }
 
     #[test]
@@ -160,9 +181,13 @@ mod tests {
             bit_rate_mbps: Some(2),
             max_fps: None,
             no_control: true,
+            no_audio: true,
             record_path: Some("x.mp4".to_string()),
         };
-        assert_eq!(params_summary(&params), "≤720px · 2Mbps · 只读 · 录屏中");
+        assert_eq!(
+            params_summary(&params),
+            "≤720px · 2Mbps · 只读 · 静音 · 录屏中"
+        );
     }
 
     #[test]

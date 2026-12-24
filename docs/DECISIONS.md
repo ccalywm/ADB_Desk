@@ -1145,3 +1145,50 @@
   过滤自身回环（只收 `CMD: MedicalClient`）、串行批量发送与重试节奏、
   逐台结果状态机；`ui/pages/device_discovery.rs` 加复选框多选/全选/
   批量操作条（台数 + 跳过提示）/灰显按钮 + tooltip/结果标记列。
+
+## D-044 截图录屏并入 scrcpy 投屏单页 + 多设备宫格 + 投屏参数移设置（返工 R6 阶段 2）
+
+- **日期：** 2026-12-24（返工 R6 阶段 2，用户反馈第 3+6 点）
+- **问题：** ①「截图与录屏」与「scrcpy 投屏」两页功能同源（都是设备屏幕
+  操作），分两页要来回切换；②用户希望一屏总览所有设备画面（宫格缩略图），
+  并能多选设备同时投屏；③投屏参数挤在投屏页顶部，与设置类内容混杂。
+- **备选方案：** 1) 保持两页只加宫格（否决：用户明确要求合并）；2)
+  **合并为单页**：宫格（缩略图+复选框+投屏操作）+ 截图/录屏/历史右栏 +
+  会话列表底部，投屏参数移设置模块（选定）。
+- **决定：** 方案 2，要点：
+  - **宫格缩略图不经 ScreenCaptureService**——其 latest_screenshot 只存
+    一份且绑定单 serial；页面层直接持 AdbService Clone（共享路径 Arc）按
+    serial 调 `run_bytes_for_device(serial, ["exec-out","screencap","-p"], 30s)`
+    （D-028 二进制安全通道）+ is_png 校验 + Image::from_bytes 解码；
+  - **定时刷新复用 device_info 模式**：代际号防竞态 + inflight 防堆积 +
+    离页 deactivate（约束 3.4-9）；3/5/10 秒可选默认 5，自动刷新默认开
+    + 页内可暂停 + 立即刷新（R6 决策③）；缩略图仅内存不落盘；
+  - **多选投屏** = 对勾选集合循环调 ScrcpyService::start（本就按 serial
+    独立会话）；已在投屏的设备自动跳过并计数；单卡「投屏/停止」按钮
+    提供单选操作；「停止全部」批量收尾；
+  - **投屏参数移设置模块**：ScrcpyConfig 增 no_audio/grid_auto_refresh/
+    grid_refresh_secs（serde(default) 旧配置兼容），domain build_args 增
+    --no-audio（scrcpy 5.1 --help 实测存在），fps 档位扩为
+    [不限制,60,30,20,15] 默认不限制（R6 决策④）；设置页变更经
+    Root::set_scrcpy_params 持久化并推送已存在的投屏页（apply_params）；
+    投屏页宫格设置走 persist_scrcpy_params（仅落盘不推回——页面 lease 中
+    经 Root 再 update 本实体 = 二次借用闪退，KI-031）；
+  - **capture 能力全保留**：截图预览+保存（export_flow 统一导出）、
+    screenrecord 录屏 + moov 校验 + NeedPull→TransferCenter 拉取闭环、
+    历史 20 条、取消 AlertDialog 二次确认；录屏不入历史列表（与原页行为
+    一致：录屏走 last_result 面板显示路径）；
+  - **删除清单**：ui/pages/capture.rs 文件 + ModulePage::Capture 枚举/
+    title/icon/icon_color + nav_items 11→10 + root.rs 六处同步点
+    （observe/select_device/set_export_dir/set_module 懒创建/render 分发/
+    字段）；screen_capture_service 实体保留（长驻服务不变）。
+  - **卡片点击「设为当前设备」直调 root.update(select_device)**，不经本页
+    实体中转——select_device 会反向 sync 本页，若经 view.update 会二次
+    lease 闪退（KI-031 同源）。
+- **冲突实测（用户要求核验项）：** 「投屏进行中同时 screencap」**无冲突**
+  ——两个 scrcpy 会话运行期间宫格刷新正常（时间戳持续推进、零失败文案），
+  实证 adb server 并发无互斥问题。
+- **影响：** scrcpy.rs 673→约 1900 行（合并页）；capture.rs 删除；
+  root.rs/mod.rs/settings.rs/config.rs/domain/scrcpy.rs 相应改动；
+  新增 Root::persist_scrcpy_params、RootSnapshot.scrcpy_params、
+  ScrcpyView::{activate,deactivate,apply_params}。单测 242/242（新增 3：
+  no_audio 组装/默认不传/config 默认值与旧文件兼容）。

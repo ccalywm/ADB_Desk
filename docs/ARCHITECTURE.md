@@ -94,7 +94,7 @@ ADB_Desk/
             │   └── transfer.rs       # TransferCenter：传输任务实体（进度轮询/取消/重试/清空/计时，终态自动写操作日志，EventEmitter）
             └── ui/              # Presentation 层
                 ├── mod.rs
-                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/CaptureView/ScrcpyView/ApiDebugView/NetworkMonitorView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService/NetworkMonitorService 长驻
+                ├── root.rs          # Root 根视图：状态 + ADB/scrcpy 检测编排 + 布局组合 + FileBrowser/LogcatView/AppsView/DeviceInfoView/TerminalView/ScrcpyView/ApiDebugView/NetworkMonitorView 懒创建 + DirPickerView/OperationLog/ScreenCaptureService/ScrcpyService/ApiDebugService/NetworkMonitorService 长驻
                 ├── title_bar.rs     # 顶部工具栏（组件库 TitleBar 自绘，含窗口控制按钮；真实设备状态/折叠开关/主题/设置）
                 ├── sidebar.rs       # 左侧导航栏（Sidebar 组件，10 模块彩色图标 + 设置）
                 ├── bottom_panel.rs  # 底部可折叠面板（顶部拖拽条调高；任务进度接 TransferCenter、操作事件接 OperationLog；终端/错误占位）
@@ -110,11 +110,10 @@ ADB_Desk/
                     ├── apps.rs          # 模块D（第五阶段：AppsView 实体页面，列表+详情+安装/卸载/导出/停用/批量卸载）
                     ├── device_info.rs   # 模块E（第六阶段：DeviceInfoView 实体页面，信息卡片+Win11风格4栏监控条+进程列表+自动刷新1~30秒默认开启）
                     ├── terminal.rs      # 模块F（第六阶段：TerminalView 实体页面，流式输出+历史/收藏/模板+危险命令确认）
-                    ├── capture.rs       # 模块G（第七阶段：CaptureView 实体页面，截图预览/保存 + 录屏控制 + 已保存历史列表）
-                    ├── scrcpy.rs        # 模块I（第八阶段：ScrcpyView 实体页面，scrcpy 状态/参数（分辨率/码率/帧率/只读/同时录屏）/会话列表多设备并发/停止）
+                    ├── scrcpy.rs        # 模块I（第八阶段；返工R6阶段2并入模块G截图录屏：ScrcpyView 实体页面，多设备宫格（screencap缩略图+复选框+3/5/10秒定时刷新默认开可暂停+代际号/inflight防堆积/离页deactivate）+ 多选/单选投屏 + 会话列表 + 截图预览/保存 + 录屏控制/拉取闭环 + 历史20条；投屏参数移设置页）
                     ├── api_debug.rs     # 模块J（第十阶段：ApiDebugView 实体页面，方法/URL/Params/Headers/Body/认证/设置 5 Tab + 响应三视图 + 历史/收藏/环境右栏 + Cookie 面板）
                     ├── network_monitor.rs # 模块K（第十一阶段：NetworkMonitorView 实体页面，能力边界横幅 + 开始/停止监控 + CA 引导对话框 + 过滤行六维 + 统计条 + 虚拟列表 + 详情面板（HTTP 请求/响应 Tab、TLS 元数据视图）+ 导出 JSON/HAR + 探测 Root 能力）
-                    └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ 导出目录 + 后台任务演示）
+                    └── settings.rs      # 设置页（主题 + ADB 路径管理 + scrcpy 路径管理（第八阶段）+ scrcpy 投屏参数（返工R6阶段2：分辨率/码率/帧率[不限制/60/30/20/15]/只读/静音/同时录屏/宫格刷新）+ 导出目录 + 后台任务演示）
 ```
 
 ## 3. 关键设计
@@ -130,10 +129,9 @@ ADB_Desk/
   - `file_browser: Option<Entity<FileBrowser>>`（阶段三，懒创建：首次进入文件管理页时在 set_module 事件上下文创建，约束 3.4-10）
   - `logcat_service: Entity<LogcatService>`（阶段四，长驻：进程生命周期由服务管理）
     + `logcat_view: Option<Entity<LogcatView>>`（懒创建；进入页自动 start、离开页自动 stop，约束 3.4-9）
-  - `screen_capture_service: Entity<ScreenCaptureService>`（阶段七，长驻：录屏跨页面继续，与传输任务同语义）
-    + `capture_view: Option<Entity<CaptureView>>`（懒创建；离开页面录屏不中断，回来状态如实恢复）
+  - `screen_capture_service: Entity<ScreenCaptureService>`（阶段七，长驻：录屏跨页面继续，与传输任务同语义；返工 R6 阶段 2 起 UI 并入 ScrcpyView，独立 capture_view 已删除）
   - `scrcpy_service: Entity<ScrcpyService>`（阶段八，长驻：投屏会话跨页面存活，scrcpy 窗口独立于应用窗口）
-    + `scrcpy_view: Option<Entity<ScrcpyView>>`（懒创建）+ `scrcpy_info: ScrcpyInfo`（检测快照：路径/版本/候选）
+    + `scrcpy_view: Option<Entity<ScrcpyView>>`（懒创建；含截图录屏与设备宫格，离开页 deactivate 宫格循环）+ `scrcpy_info: ScrcpyInfo`（检测快照：路径/版本/候选）
   - `api_debug_service: Entity<ApiDebugService>`（阶段十，长驻：历史/收藏/环境/Cookie 跨页面保留）
     + `api_debug_view: Option<Entity<ApiDebugView>>`（懒创建）
   - `network_monitor_service: Entity<NetworkMonitorService>`（阶段十一，长驻：监控会话/记录缓存跨页面保留——切走页面代理与捕获继续）
@@ -437,7 +435,7 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   监听接 App::quit/hide——gpui_kit 从不设默认菜单，macOS 无主菜单时
   苹果菜单不可点（KI-025）；Windows/Linux 下无视觉效果无害。
 
-### 3.4e 截图与录屏数据流（screen_capture_service.rs + capture.rs，第七阶段已实现）
+### 3.4e 截图与录屏数据流（screen_capture_service.rs + scrcpy.rs 合并页，第七阶段实现；返工 R6 阶段 2 UI 并入投屏页）
 
 ```
 截图（一次性命令，二进制安全通道 D-028）：
@@ -474,10 +472,11 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
 
 - 录屏跨页面切换**继续**（服务 Root 长驻，与传输任务同语义；Logcat 是
   离开页即停的对比形态）；回到页面状态如实恢复。
-- 布局：左预览区 flex_1 + min_w(360px) 保底、右控制区固定 400px——
-  1280×800（macOS 默认窗口）下预览区仍有 ~600px，不塌缩（KI-025 纪律）。
+- 布局（返工 R6 阶段 2 合并后）：左宫格区 flex_1 + min_w(440px) 保底、
+  右控制区固定 400px（截图预览/录屏/历史三卡）——1280×800 下宫格区仍有
+  ~600px，不塌缩（KI-025 纪律，真机实测 max_x=1248）。
 
-### 3.4f scrcpy 投屏数据流（scrcpy_service.rs + scrcpy.rs，第八阶段已实现）
+### 3.4f scrcpy 投屏数据流（scrcpy_service.rs + scrcpy.rs 合并页，第八阶段实现；返工 R6 阶段 2 增宫格与多选）
 
 ```
 scrcpy 检测（启动时异步，同 ADB 检测模式）：
@@ -485,9 +484,21 @@ scrcpy 检测（启动时异步，同 ADB 检测模式）：
     → 后台逐个 `scrcpy --version` 探测（infra::process::run，前 3 个候选）
     → parse_scrcpy_version（"scrcpy 5.1 <url>" 首行）→ 选定注入服务 + 设置页快照
 
+设备宫格（返工 R6 阶段 2）：
+  页面持 Entity<DeviceService>（在线设备）+ AdbService Clone（共享路径）
+    → 定时循环（3/5/10 秒可配默认 5，默认开可暂停；代际号 + inflight
+      防堆积 + 离页 deactivate，同 device_info 模式）
+    → 逐台 exec-out screencap -p（run_bytes_for_device 二进制安全通道
+      D-028，30s 超时，PNG 魔数校验）→ Image::from_bytes 缩略图（仅内存）
+    → 复选框多选 + 单卡「投屏」/「停止」按钮 + 点卡片设为当前设备
+      （root.update 直调 select_device，不经页面实体中转——KI-031）
+  与投屏并发无冲突（真机实证：两会话投屏中宫格刷新正常，adb server 并发）
+
 投屏会话（多设备并发，HashMap<serial, 会话>）：
-  开始投屏 → domain::scrcpy::build_args 组装 argv
-    （-s serial 必选，约束 3.1-8；-m/-b/--max-fps/-n 按 UI 参数；
+  开始投屏（单卡按钮 / 「投屏所选设备」循环调用，按 serial 独立会话）
+    → domain::scrcpy::build_args 组装 argv
+    （-s serial 必选，约束 3.1-8；-m/-b/--max-fps/-n/--no-audio 按设置页
+    参数（返工 R6 阶段 2 参数移设置模块，fps 默认不限制=不传）；
     同时录屏 = 原生 -r <export_dir/命名复用 capture 规则>.mp4，投屏+录制同进程；
     --window-title "ADB Desk 投屏 - <serial>"，window_title() 单一来源）
     → spawn_streaming_env：环境变量注入 ADB=<项目选定 adb>（D-029：

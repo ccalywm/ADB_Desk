@@ -2535,6 +2535,83 @@ RESTART_DEVICE / SEND_INFORMATION（会改设备网络配置或重启医疗终�
 须用户在场时实测）；未触碰项目代码（工作区 R6 阶段 2 在制文件原样保留）；
 未执行 cargo（避免与用户构建抢 target 锁）。
 
+## 返工 R6 阶段 2（2026-12-24，第 3+6 点：截图录屏并入投屏页 + 多设备宫格，D-044）
+
+用户验收阶段 1 通过后开始。四决策沿用规划阶段确认结果（③宫格自动刷新
+默认开+可暂停；④fps 默认「不限制」加 60/30/20/15 档）。
+
+**⑥ 合并单页：** 删除「截图与录屏」导航项（nav_items 11→10）与
+ui/pages/capture.rs；CaptureView 全部能力迁入 ScrcpyView：截图预览+保存
+（export_flow 统一导出）、screenrecord 录屏（时长 30/60/180 下拉+SIGINT
+收尾+moov 校验+NeedPull→TransferCenter 拉取闭环+设备端临时文件清理）、
+历史 20 条（截图入列可重新预览；录屏走 last_result 面板与原页一致）、
+取消录屏 AlertDialog 二次确认。screen_capture_service 实体保留（长驻）。
+root.rs 六处 capture_view 同步点全删；set_module 离开投屏页 deactivate
+宫格循环（约束 3.4-9）。
+
+**③ 多设备宫格：** 页面注入 Entity<DeviceService>（在线设备列表）+
+AdbService Clone（共享路径 Arc）；每格 screencap 缩略图（页面层直调
+run_bytes_for_device(serial, exec-out screencap -p, 30s)，D-028 二进制
+安全通道 + is_png 校验，不经 ScreenCaptureService——其 latest_screenshot
+只存一份绑定单 serial）+ 复选框 + 单卡投屏/停止按钮 + 点卡片设为当前设备
+（root.update 直调 select_device，KI-031：不经页面实体中转防二次 lease）；
+定时刷新 3/5/10 秒（默认 5）+ 自动刷新默认开 + 页内暂停开关 + 立即刷新，
+复用 device_info 代际号+inflight 防堆积模式；离页 deactivate；设备离线
+自动清理格子与勾选（订阅 DevicesChanged）；缩略图仅内存不落盘。
+
+**多选/单选投屏：** 「投屏所选设备」对勾选集合循环调 ScrcpyService::start
+（本就按 serial 独立会话）；已在投屏自动跳过并计数；「停止全部」批量收尾。
+
+**投屏参数移设置模块：** 设置页新增「scrcpy 投屏参数」区块（分辨率上限/
+码率/帧率[不限制,60,30,20,15 默认不限制]/只读/静音/同时录屏/宫格自动刷新/
+宫格刷新间隔）；ScrcpyConfig 增 no_audio/grid_auto_refresh/grid_refresh_secs
+（serde(default) 旧配置兼容）；domain build_args 增 --no-audio（scrcpy 5.1
+--help 实测存在）；设置页变更经 Root::set_scrcpy_params 持久化+推投屏页
+（apply_params 实时生效）；投屏页宫格设置走 persist_scrcpy_params（仅落盘
+不推回，防 KI-031 重入）。
+
+**验证（2026-12-24）：**
+- 242/242 测试（新增 3：--no-audio 组装/默认参数不传 --no-audio 与
+  --max-fps/config 默认值与旧文件兼容）；debug/release 双构建零 rustc
+  警告；clippy 相对阶段 1 基线零新增（顺带把 capture.rs 迁移带来的 2 条
+  ptr_arg 修掉，总数 41→39）。
+- 真机实测（KI-027 纪律：target/r6stage2 独立构建 + PID 14492 锁定 +
+  副屏 TOPMOST + PostMessage + OCR/日志/进程/设备端四重断言；6 台在线
+  设备——GEY6R20521019554/R9WNB0MKQ5J/.9/.18/49.92/49.97）：
+  1. 导航 10 项（「截图与录屏」已消失，scrcpy 投屏上移到原位置）；
+  2. **宫格**：6 台设备卡全部渲染（复选框+名称+缩略图+更新时间戳）；
+     定时刷新实证（7 秒间隔两次截图时间戳推进 17:26:2x→17:27:3x）；
+     暂停后 13 秒时间戳冻结；暂停态「立即刷新」时间戳恢复推进 17:29:00；
+  3. **多选投屏**：勾选 2 台 →「投屏所选设备」→ 日志两会话独立启动
+     （代际 1/代际 2）→ scrcpy 进程 2 个窗口标题正确；「停止全部」→
+     两会话 code=0 优雅退出（WM_CLOSE），scrcpy 进程零残留；
+  4. **投屏中 screencap 无冲突**（用户要求核验项）：两会话投屏进行中
+     宫格时间戳持续推进（17:31:37）零失败文案——adb server 并发实证无互斥；
+  5. **截图回归**：右栏「截图」→ 日志「截图成功：GEY6R20521019554
+     （10197 字节）」→ 预览渲染；
+  6. **录屏闭环回归**：切当前设备（点宫格卡片 → 日志「切换当前设备：
+     R9WNB0MKQ5J」实证 KI-031 路径安全）→ 开始录屏 → 60 秒上限自然结束
+     （screenrecord 2000x1200 编码器拒绝自动降 1280x720 如实记录）→
+     NeedPull → TransferCenter 拉取 → **moov 完整性 true** → 设备端临时
+     文件清理 → 底部任务进度面板显示完成；GEY 设备无 screenrecord 二进制
+     时服务中文报错+临时文件清理（既有行为回归正常）；
+  7. **设置页参数区**：「scrcpy 投屏参数」区块渲染（三下拉+四开关）；
+     fps 下拉五档齐全；选 30fps → config.toml `max_fps = 30` 落盘；
+     开静音 → `no_audio = true` 落盘；
+  8. **参数生效端到端**：回投屏页启动投屏 → scrcpy 进程命令行实证
+     `--max-fps 30 --no-audio`（设置页参数经 apply_params 推页生效）；
+  9. 1280×800 布局回归：投屏页 max_x=1248、设备管理页 1248，无溢出；
+  10. 零残留：测试实例 WM_CLOSE 优雅关闭；孤儿 track-devices adb 按
+     「父进程已死」判据清理 1 个（adb server 与用户实例 13860 的 adb
+     不动）；设备端录屏临时文件零残留；.9 前台仍 com.itc.medicalcare、
+     两设备代理 :0；shots/ 与 target/r6stage2 删除；测试 mp4 产物删除；
+     用户实例（target/debug PID 13860）全程未受影响。
+- **环境插曲如实记录**：实测期间用户自己的一个 scrcpy 会话（49.97，
+  PID 22700）退出——核查 device_service 日志为 49.97 设备 17:37 自行
+  「离线」导致流自然结束，与本测试实例的 stop_all 无关（stop_all 只遍历
+  本实例会话表；第一次停止全部后该进程仍存活，其后设备掉线才退出）。
+- 阶段 2 无遗留问题。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2567,31 +2644,28 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（快速项 ②④⑤⑧⑩①）
-已完成真机实测，⑤ 已按用户验收反馈修正（敏感头原值填入，D-041），
-等待用户验收后进入阶段 2**。
+**返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（②④⑤⑧⑩①，含 ⑤
+反馈修正 D-041）与阶段 2（第 3+6 点，D-044）已完成真机实测，等待用户
+验收阶段 2 后进入阶段 3**。
 
-- R5 九点已全部实装并真机验证（详见上一节，用户验收通过）。
-- **R6 阶段 1 已完成**（本节上方「返工 R6 阶段 1」）：②设备信息 CPU 去重
-  ④网络监控 Header 逐行+单条/全部复制 ⑤选中请求填入 API 调试（**敏感头
-  原值明文填入，D-041 修正后**）⑧设备管理 IP/端口拆框+五个彩色快捷按钮
-  （桌面/投屏/关前台/重启/关机）⑩设置页手动路径 bug 修复（synced_from
-  守卫）+DirPicker 文件模式 ①Linux 支持补齐（xdg-open/标题栏 on_click
-  兜底/locator 路径/挂载点）。240/240 测试、双构建零警告、clippy 零新增、
-  Linux 交叉类型检查（含反向验证）、真机六点全通过、⑤ 反馈修正真机端到端
-  验证（回显服务器实证原值明文送达）、1280 布局回归、零残留。
-- **阶段 1 遗留**：Linux **运行时**行为（标题栏按钮/xdg-open/窗口装饰）
-  待用户在 Linux 环境实测——本机无 Linux 链接器与 C 交叉工具链，仅能做
-  类型检查（已如实说明，不以类型检查通过冒充运行时验收）。
-- **待执行（用户验收阶段 1 后）**：
-  - 阶段 2（第 3+6 点）：合并「截图与录屏」入「scrcpy 投屏」为单页 +
-    多设备宫格（每台在线设备 screencap 缩略图，3/5/10 秒可选默认 5，
-    自动刷新默认开+可暂停+立即刷新，inflight 防堆积+离页 deactivate）+
-    多选/单选投屏 + 投屏参数移到设置模块（分辨率/码率/fps[不限制/60/30/
-    20/15] 默认不限制/只读/--no-audio/同时录屏/宫格刷新间隔）。
-  - 阶段 3（第 7 点）：文件管理——隐藏本地栏/列表↔宫格视图/左右栏宽拖拽/
-    txt 预览编辑+搜索+保存回写（设备端需新增 push_oneshot）/图片预览（已有）/
-    记住样式（[file_manager] 配置段 + save_on_close 落盘）。
+- R5 九点已全部实装并真机验证（用户验收通过）。
+- **R6 阶段 1 已完成并验收**（「返工 R6 阶段 1」+「反馈修正」两节）。
+  遗留：Linux **运行时**行为待用户 Linux 环境实测（类型检查已过，
+  不以类型检查通过冒充运行时验收）。
+- **R6 阶段 2 已完成**（本节上方「返工 R6 阶段 2」）：截图录屏并入
+  scrcpy 投屏单页（导航 11→10，capture.rs 删除，screen_capture_service
+  保留）+ 多设备宫格（screencap 缩略图+复选框+3/5/10 秒定时刷新默认开
+  可暂停+立即刷新，代际号/inflight/离页 deactivate）+ 多选/单选投屏 +
+  投屏参数移设置模块（fps 五档默认不限制/--no-audio/宫格刷新）。
+  242/242 测试、双构建零警告、clippy 零新增、真机十点全通过（含用户
+  要求核验的「投屏中 screencap 无冲突」实证与 scrcpy 命令行
+  `--max-fps 30 --no-audio` 参数生效实证）、1280 布局回归、零残留。
+- **待执行（用户验收阶段 2 后）**：
+  - 阶段 3（第 7 点）：文件管理——隐藏本地栏/列表↔宫格视图/左右栏宽拖拽
+    （复用 network_monitor.rs col_resize_handle 模式）/txt 预览编辑+搜索+
+    保存回写（设备端需新增 file_service::push_oneshot，仿 pull_oneshot；
+    图片预览已有不重做）/记住样式（[file_manager] 配置段 + save_on_close
+    落盘，仿 M5 列宽）。
   - 阶段 4（第 9 点）：自带工具精简——**先解包核验 Linux/mac scrcpy 包内
     是否真含 adb**（用户称三平台都自带；Windows 已实证含 adb.exe）；若某
     平台不含则如实汇报、只为该平台保留 platform-tools 兜底，不擅自决定；

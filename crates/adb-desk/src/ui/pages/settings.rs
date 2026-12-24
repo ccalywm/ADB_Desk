@@ -2,13 +2,15 @@
 // 默认导出目录（第五阶段）、后台任务演示。
 use gpui::{
     AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, hsla,
+    div, hsla, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -97,6 +99,8 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
             border,
             muted_fg,
         ))
+        // scrcpy 投屏参数（返工 R6 阶段 2：从投屏页移入设置模块）
+        .child(render_scrcpy_params_section(ctx, border, muted_fg))
         // 默认导出目录（第五阶段整改：导出 APK / 日志等落地位置）
         .child(render_export_dir_section(ctx, border, muted_fg))
         // 后台任务演示：验证耗时任务不阻塞 UI（第一阶段任务 1.15）
@@ -762,4 +766,289 @@ fn section(title: &str, border: gpui::Hsla, content: impl IntoElement) -> impl I
         .border_color(border)
         .child(Label::new(title).font_semibold())
         .child(content)
+}
+
+// ---- scrcpy 投屏参数（返工 R6 阶段 2：从投屏页移入设置模块）----
+
+/// 分辨率上限可选项（-m；None = 不限制）。
+const MAX_SIZE_OPTIONS: [Option<u32>; 5] = [None, Some(1920), Some(1280), Some(1024), Some(720)];
+/// 码率可选项（-b Mbps；None = scrcpy 默认 8M）。
+const BIT_RATE_OPTIONS: [Option<u32>; 4] = [None, Some(16), Some(4), Some(2)];
+/// 帧率可选项（--max-fps；None = 不限制，R6 决策④默认：跟随设备刷新率）。
+const FPS_OPTIONS: [Option<u32>; 5] = [None, Some(60), Some(30), Some(20), Some(15)];
+/// 宫格刷新间隔可选项（秒，R6 决策③）。
+const GRID_INTERVAL_OPTIONS: [u32; 3] = [3, 5, 10];
+
+/// scrcpy 投屏参数区块：分辨率/码率/帧率/只读/静音/同时录屏/宫格刷新。
+/// 变更即持久化（Root::set_scrcpy_params，低频写盘 D-009），并推给已存在
+/// 的投屏页实时生效。
+fn render_scrcpy_params_section(
+    ctx: &PageContext,
+    border: gpui::Hsla,
+    muted_fg: gpui::Hsla,
+) -> impl IntoElement {
+    let params = ctx.snapshot.scrcpy_params.clone();
+
+    /// 参数变更统一出口：改字段 → Root 持久化 + 推投屏页。
+    fn mutate(
+        ctx: &PageContext,
+        params: crate::config::ScrcpyConfig,
+        cx: &mut gpui::App,
+    ) {
+        let _ = ctx.root.update(cx, |root, cx| root.set_scrcpy_params(params, cx));
+    }
+
+    // 下拉/开关回调都是 Fn（非 FnMut）：捕获不可变 base，闭包体内 clone 出
+    // 局部 p 再改字段（禁止 mutate/move 捕获的 config，否则 E0594/E0507）。
+
+    // 分辨率下拉
+    let size_ctx = ctx.clone();
+    let size_base = params.clone();
+    let size_dropdown = Button::new("cfg-scrcpy-max-size")
+        .outline()
+        .small()
+        .label(match params.max_size {
+            Some(v) => format!("≤{v}px"),
+            None => "不限制".to_string(),
+        })
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            let mut menu = menu.min_w(px(110.));
+            for option in MAX_SIZE_OPTIONS {
+                let is_current = option == size_base.max_size;
+                let label = match option {
+                    Some(v) => format!("≤{v}px"),
+                    None => "不限制".to_string(),
+                };
+                let item_ctx = size_ctx.clone();
+                let item_base = size_base.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{}{label}", if is_current { "✓ " } else { "" }))
+                        .on_click(move |_, _, cx| {
+                            let mut p = item_base.clone();
+                            p.max_size = option;
+                            mutate(&item_ctx, p, cx);
+                        }),
+                );
+            }
+            menu
+        });
+
+    // 码率下拉
+    let rate_ctx = ctx.clone();
+    let rate_base = params.clone();
+    let rate_dropdown = Button::new("cfg-scrcpy-bit-rate")
+        .outline()
+        .small()
+        .label(match params.bit_rate_mbps {
+            Some(v) => format!("{v}Mbps"),
+            None => "默认 8M".to_string(),
+        })
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            let mut menu = menu.min_w(px(110.));
+            for option in BIT_RATE_OPTIONS {
+                let is_current = option == rate_base.bit_rate_mbps;
+                let label = match option {
+                    Some(v) => format!("{v}Mbps"),
+                    None => "默认 8M".to_string(),
+                };
+                let item_ctx = rate_ctx.clone();
+                let item_base = rate_base.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{}{label}", if is_current { "✓ " } else { "" }))
+                        .on_click(move |_, _, cx| {
+                            let mut p = item_base.clone();
+                            p.bit_rate_mbps = option;
+                            mutate(&item_ctx, p, cx);
+                        }),
+                );
+            }
+            menu
+        });
+
+    // 帧率下拉（R6 决策④：默认「不限制」+ 60/30/20/15 档）
+    let fps_ctx = ctx.clone();
+    let fps_base = params.clone();
+    let fps_dropdown = Button::new("cfg-scrcpy-max-fps")
+        .outline()
+        .small()
+        .label(match params.max_fps {
+            Some(v) => format!("{v}fps"),
+            None => "不限制".to_string(),
+        })
+        .dropdown_caret(true)
+        .tooltip("不限制 = 不传 --max-fps，跟随设备刷新率（scrcpy 无默认值，实测）")
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            let mut menu = menu.min_w(px(110.));
+            for option in FPS_OPTIONS {
+                let is_current = option == fps_base.max_fps;
+                let label = match option {
+                    Some(v) => format!("{v}fps"),
+                    None => "不限制".to_string(),
+                };
+                let item_ctx = fps_ctx.clone();
+                let item_base = fps_base.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{}{label}", if is_current { "✓ " } else { "" }))
+                        .on_click(move |_, _, cx| {
+                            let mut p = item_base.clone();
+                            p.max_fps = option;
+                            mutate(&item_ctx, p, cx);
+                        }),
+                );
+            }
+            menu
+        });
+
+    // 宫格刷新间隔下拉（R6 决策③）
+    let grid_ctx = ctx.clone();
+    let grid_base = params.clone();
+    let grid_dropdown = Button::new("cfg-scrcpy-grid-interval")
+        .outline()
+        .small()
+        .label(format!("{} 秒", params.grid_refresh_secs))
+        .dropdown_caret(true)
+        .tooltip("投屏页设备宫格缩略图的自动刷新间隔")
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            let mut menu = menu.min_w(px(90.));
+            for option in GRID_INTERVAL_OPTIONS {
+                let is_current = option == grid_base.grid_refresh_secs;
+                let item_ctx = grid_ctx.clone();
+                let item_base = grid_base.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!(
+                        "{}{option} 秒",
+                        if is_current { "✓ " } else { "" }
+                    ))
+                    .on_click(move |_, _, cx| {
+                        let mut p = item_base.clone();
+                        p.grid_refresh_secs = option;
+                        mutate(&item_ctx, p, cx);
+                    }),
+                );
+            }
+            menu
+        });
+
+    // 开关项：只读/静音/同时录屏/宫格自动刷新（各捕获独立不可变 base）
+    let ctrl_ctx = ctx.clone();
+    let ctrl_base = params.clone();
+    let audio_ctx = ctx.clone();
+    let audio_base = params.clone();
+    let rec_ctx = ctx.clone();
+    let rec_base = params.clone();
+    let gauto_ctx = ctx.clone();
+    let gauto_base = params.clone();
+
+    section(
+        "scrcpy 投屏参数",
+        border,
+        v_flex()
+            .gap_3()
+            .child(
+                Label::new("投屏启动参数（对新启动的会话生效；投屏页设备宫格的刷新设置也在此维护）")
+                    .text_xs()
+                    .text_color(muted_fg),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_center()
+                    .flex_wrap()
+                    .child(param_row("分辨率上限", size_dropdown))
+                    .child(param_row("码率", rate_dropdown))
+                    .child(param_row("帧率", fps_dropdown)),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("只读投屏").text_sm())
+                            .child(
+                                Switch::new("cfg-scrcpy-no-control")
+                                    .small()
+                                    .checked(params.no_control)
+                                    .tooltip("禁用设备控制（-n：仅镜像画面，键鼠不生效）")
+                                    .on_change(move |checked, _, cx| {
+                                        let mut p = ctrl_base.clone();
+                                        p.no_control = *checked;
+                                        mutate(&ctrl_ctx, p, cx);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("静音投屏").text_sm())
+                            .child(
+                                Switch::new("cfg-scrcpy-no-audio")
+                                    .small()
+                                    .checked(params.no_audio)
+                                    .tooltip("不转发设备音频（--no-audio：投屏窗口静音）")
+                                    .on_change(move |checked, _, cx| {
+                                        let mut p = audio_base.clone();
+                                        p.no_audio = *checked;
+                                        mutate(&audio_ctx, p, cx);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("同时录屏").text_sm())
+                            .child(
+                                Switch::new("cfg-scrcpy-record")
+                                    .small()
+                                    .checked(params.record)
+                                    .tooltip("投屏同时录制到本地 mp4（scrcpy 原生 -r，落地默认导出目录）")
+                                    .on_change(move |checked, _, cx| {
+                                        let mut p = rec_base.clone();
+                                        p.record = *checked;
+                                        mutate(&rec_ctx, p, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_6()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("宫格自动刷新").text_sm())
+                            .child(
+                                Switch::new("cfg-scrcpy-grid-auto")
+                                    .small()
+                                    .checked(params.grid_auto_refresh)
+                                    .tooltip("投屏页设备宫格定时刷新缩略图（投屏页内也可临时暂停）")
+                                    .on_change(move |checked, _, cx| {
+                                        let mut p = gauto_base.clone();
+                                        p.grid_auto_refresh = *checked;
+                                        mutate(&gauto_ctx, p, cx);
+                                    }),
+                            ),
+                    )
+                    .child(param_row("宫格刷新间隔", grid_dropdown)),
+            ),
+    )
+}
+
+/// 参数行：标签 + 控件（下拉/开关通用排版）。
+fn param_row(label: &str, control: impl IntoElement) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(Label::new(label).text_sm())
+        .child(control)
 }
