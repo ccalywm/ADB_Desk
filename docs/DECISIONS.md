@@ -1262,9 +1262,13 @@
 - **决定：**
   1. **零新增依赖**：仅用 `std::net::UdpSocket`（bind 0.0.0.0:16666、
      `set_broadcast(true)`、100ms 读超时），符合 D-042；不引入任何新 crate。
-  2. **服务无状态 Clone + 单次发现独立 socket**：`DeviceDiscoveryService`
-     不持有常驻 socket；每次发现 bind → 发送 → 收集 → Drop 释放，避免资源
-     长期占用与跨页面残留。阻塞 socket 操作经 `background_executor().spawn`
+  2. **Clone 共享复用 socket（2026-12-24 用户反馈修正）**：`DeviceDiscoveryService`
+     内部持有 `Arc<Mutex<Option<Arc<UdpSocket>>>>`，首次发现时绑定
+     0.0.0.0:16666 并缓存，之后跨轮次复用，**不再每轮重新 bind**（原实现
+     每轮独立 bind→Drop，用户实测连续两次点击第二次报
+     `Address already in use (os error 48)`）。每轮发送前 `drain_pending`
+     清空空闲期积压的旧报文，避免陈旧设备混入；绑定失败不缓存失败态，
+     下次点击可重试。阻塞 socket 操作仍经 `background_executor().spawn`
      执行（D-031 先例），不阻塞 UI 主线程。
   3. **发现只由用户显式点击触发**：进页不自动扫描、不静默发送（合规要求
      「绝不静默发送」）；扫描开始与结果写 operation_log（`record` 只记录不

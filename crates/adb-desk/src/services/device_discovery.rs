@@ -14,13 +14,16 @@
 // - 零新增依赖：仅用 std::net::UdpSocket（D-042）；
 // - 阻塞 socket 操作放后台执行器（D-031 同先例），不阻塞 UI 主线程；
 // - 本服务不做任何写操作（OPEN_ADB/UPDATE_IP/RESTART_DEVICE 属 N2/N3）；
-// - socket 仅在单次发现期间存活，发现结束即释放（约束 3.4 资源生命周期）。
+// - 套接字首次发现时绑定 0.0.0.0:16666，之后**跨轮次复用**（用户反馈
+//   连续点击两次「开始发现」时每轮重新 bind 会报 Address already in use；
+//   复用同一 socket 后重复点击/取消后再点都能正常发起新一轮）。
+//   空闲期间积压的旧报文在每轮发送前清空（drain_pending），避免陈旧设备混入。
 // - 发现由用户显式点击触发，不自动/静默发送（合规约束：绝不静默发送）。
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::BackgroundExecutor;
@@ -44,7 +47,7 @@ const RECV_BUF_LEN: usize = 8192;
 pub enum DiscoveryError {
     /// 绑定本地 UDP 端口失败（端口被占用等）
     #[error(
-        "绑定本地 UDP 端口 {port} 失败：{message}（可能已有另一个 ADB_Desk 实例正在发现设备，或其它程序占用了 {port} 端口）"
+        "绑定本地 UDP 端口 {port} 失败：{message}（可能已有另一个 ADB_Desk 实例正在发现设备，或其它程序占用了 {port} 端口；若是上次异常退出残留的套接字，重启系统后可释放）"
     )]
     Bind { port: u16, message: String },
     /// 发送发现报文失败
@@ -55,13 +58,18 @@ pub enum DiscoveryError {
     Receive { message: String },
 }
 
-/// 设备发现服务（无状态 Clone；socket 仅在单次发现期间存在）。
+/// 设备发现服务（Clone 共享同一个复用 UDP 套接字；首次发现时绑定 16666，
+/// 之后跨轮次复用）。
 #[derive(Clone, Default)]
-pub struct DeviceDiscoveryService;
+pub struct DeviceDiscoveryService {
+    /// 复用的 UDP 套接字（0.0.0.0:16666）。首次发现时创建，之后跨轮次复用，
+    /// 避免每轮重新 bind 在端口释放延迟或残留占用时直接报端口被占用。
+    socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+}
 
 impl DeviceDiscoveryService {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// 默认发现目标：受限广播 `255.255.255.255:16666`。
@@ -75,29 +83,17 @@ impl DeviceDiscoveryService {
         SocketAddr::V4(SocketAddrV4::new(ip, UDP_PORT))
     }
 
-    /// 异步执行一次发现（阻塞 socket 操作放后台执行器，不阻塞 UI 主线程）。
-    /// 调用方通过 `cancel` 标志软取消：置位后最多一个读超时（100ms）内结束，
-    /// 返回已收集到的设备。
-    pub async fn discover(
-        &self,
-        executor: &BackgroundExecutor,
-        targets: Vec<SocketAddr>,
-        collect: Duration,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
-        executor
-            .spawn(async move { Self::discover_blocking(&targets, collect, &cancel) })
-            .await
-    }
-
-    /// 同步阻塞执行一次发现（供后台执行器/单测调用）：
-    /// 绑定 UDP 16666 → 发送发现包 → 收集窗口内接收解析并去重。
-    pub fn discover_blocking(
-        targets: &[SocketAddr],
-        collect: Duration,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
-        // 绑定 0.0.0.0:16666（设备响应发往 255.255.255.255:16666，本 socket 接收）
+    /// 取复用的 UDP 套接字：已创建直接复用；未创建则绑定 0.0.0.0:16666
+    /// （设备响应发往 255.255.255.255:16666，本 socket 接收）。
+    /// 绑定失败不缓存失败态，下次点击可重试。
+    fn shared_socket(&self) -> Result<Arc<UdpSocket>, DiscoveryError> {
+        let mut guard = self
+            .socket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(socket) = guard.as_ref() {
+            return Ok(socket.clone());
+        }
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, UDP_PORT)).map_err(|err| {
             DiscoveryError::Bind {
                 port: UDP_PORT,
@@ -109,7 +105,60 @@ impl DeviceDiscoveryService {
             .map_err(|err| DiscoveryError::Send {
                 message: err.to_string(),
             })?;
+        socket
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|err| DiscoveryError::Receive {
+                message: err.to_string(),
+            })?;
+        let socket = Arc::new(socket);
+        *guard = Some(socket.clone());
+        tracing::info!("设备发现：已绑定本地 UDP 端口 {UDP_PORT} 并缓存复用");
+        Ok(socket)
+    }
+
+    /// 异步执行一次发现（阻塞 socket 操作放后台执行器，不阻塞 UI 主线程）。
+    /// 调用方通过 `cancel` 标志软取消：置位后最多一个读超时（100ms）内结束，
+    /// 返回已收集到的设备。套接字跨轮次复用，重复点击不会再次 bind。
+    pub async fn discover(
+        &self,
+        executor: &BackgroundExecutor,
+        targets: Vec<SocketAddr>,
+        collect: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
+        let service = self.clone();
+        executor
+            .spawn(async move { service.discover_blocking(&targets, collect, &cancel) })
+            .await
+    }
+
+    /// 同步阻塞执行一次发现（供后台执行器/单测调用）：
+    /// 复用（或首次绑定）UDP 16666 → 清空积压旧报文 → 发送发现包 →
+    /// 收集窗口内接收解析并去重。
+    pub fn discover_blocking(
+        &self,
+        targets: &[SocketAddr],
+        collect: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
+        let socket = self.shared_socket()?;
         Self::run_discovery(&socket, targets, collect, cancel)
+    }
+
+    /// 清空复用套接字里积压的旧报文（上一轮取消后的迟到响应、其它工具的
+    /// 广播等），避免陈旧设备混入本轮发现结果。用 1ms 读超时读空后恢复。
+    fn drain_pending(socket: &UdpSocket) {
+        if socket
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .is_err()
+        {
+            return;
+        }
+        let mut buf = [0u8; RECV_BUF_LEN];
+        while let Ok((len, src)) = socket.recv_from(&mut buf) {
+            tracing::debug!("设备发现：清空套接字中积压的旧报文（来源 {src}，{len} 字节）");
+        }
+        let _ = socket.set_read_timeout(Some(READ_TIMEOUT));
     }
 
     /// 在已绑定 socket 上执行发送与收集（拆出便于单测注入本地回环 socket）。
@@ -124,6 +173,8 @@ impl DeviceDiscoveryService {
             .map_err(|err| DiscoveryError::Receive {
                 message: err.to_string(),
             })?;
+        // 发送前先清空积压旧报文（复用套接字空闲期间可能有迟到响应）
+        Self::drain_pending(socket);
 
         let packet = build_find_device_packet();
         for target in targets {
@@ -319,5 +370,63 @@ END"
         assert_eq!(broadcast.port(), PROTO_PORT);
         let unicast = DeviceDiscoveryService::unicast_target(Ipv4Addr::new(172, 16, 14, 9));
         assert_eq!(unicast.to_string(), "172.16.14.9:16666");
+    }
+
+    #[test]
+    fn 复用套接字发送前清空积压旧报文() {
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        // 空闲期间积压两条旧报文
+        sender.send_to(b"stale-1", receiver_addr).unwrap();
+        sender.send_to(b"stale-2", receiver_addr).unwrap();
+        DeviceDiscoveryService::drain_pending(&receiver);
+        // 清空后不应再读到旧报文（读超时）
+        let mut buf = [0u8; 64];
+        assert!(receiver.recv_from(&mut buf).is_err());
+    }
+
+    #[test]
+    fn 复用同一套接字连续两轮发现均正常() {
+        // 模拟设备：同一 socket 连续应答两轮发现请求（用户反馈的"连续点击
+        // 两次开始发现"场景——旧实现每轮重新 bind 会报端口占用）
+        let fake_device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake_device
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let device_addr = fake_device.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for round in 0..2 {
+                let (len, src) = fake_device
+                    .recv_from(&mut buf)
+                    .unwrap_or_else(|err| panic!("第 {} 轮未收到发现包：{err}", round + 1));
+                assert!(len > 0);
+                let response = device_response(
+                    "dev",
+                    "172.16.14.9",
+                    "42-4C-45-fc-23-63",
+                    "rk3568_11",
+                    "slave",
+                );
+                fake_device.send_to(response.as_bytes(), src).unwrap();
+            }
+        });
+
+        // 同一桌面 socket 复用两轮（不重新 bind）
+        let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cancel = AtomicBool::new(false);
+        for round in 1..=2 {
+            let devices = DeviceDiscoveryService::run_discovery(
+                &desktop,
+                &[device_addr],
+                Duration::from_millis(300),
+                &cancel,
+            )
+            .unwrap_or_else(|err| panic!("第 {round} 轮发现失败：{err}"));
+            assert_eq!(devices.len(), 1, "第 {round} 轮应发现 1 台设备");
+            assert_eq!(devices[0].mac, "42-4C-45-fc-23-63");
+        }
+        responder.join().unwrap();
     }
 }

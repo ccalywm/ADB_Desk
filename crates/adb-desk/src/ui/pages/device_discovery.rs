@@ -32,6 +32,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -47,7 +48,7 @@ use crate::services::operation_log::{self, OpLogLevel};
 
 /// 页面实体：设备发现。
 pub struct DeviceDiscoveryView {
-    /// 设备发现服务（无状态 Clone）
+    /// 设备发现服务（Clone 共享同一个复用 UDP 套接字，跨轮次不重新 bind）
     service: DeviceDiscoveryService,
     /// ADB 设备服务（仅读取在线状态作辅助标记，不作灰显依据，D-043）
     devices: Entity<DeviceService>,
@@ -263,6 +264,7 @@ impl Render for DeviceDiscoveryView {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let accent_bg = cx.theme().accent;
+        let primary = cx.theme().primary;
 
         let weak = cx.weak_entity();
 
@@ -366,11 +368,14 @@ impl Render for DeviceDiscoveryView {
                 .text_color(muted_fg),
             );
 
-        // ---------- 状态行 ----------
+        // ---------- 状态行（发现中：转圈 + 主色文字；失败：危险色；其余：次要色） ----------
         let status_row = h_flex()
             .w_full()
             .gap_2()
             .items_center()
+            .when(scanning, |this| {
+                this.child(Spinner::new().small().color(primary))
+            })
             .child(
                 Label::new(match (&status, &error) {
                     (_, Some(err)) => err.to_string(),
@@ -379,7 +384,13 @@ impl Render for DeviceDiscoveryView {
                         .to_string(),
                 })
                 .text_xs()
-                .text_color(if error.is_some() { danger } else { muted_fg }),
+                .text_color(if error.is_some() {
+                    danger
+                } else if scanning {
+                    primary
+                } else {
+                    muted_fg
+                }),
             );
 
         // ---------- 批量选择条（复用应用管理页批量卸载交互模式） ----------
@@ -454,6 +465,9 @@ impl Render for DeviceDiscoveryView {
                 .justify_center()
                 .gap_3()
                 .child(Icon::new(IconName::Radar).size_12().text_color(muted_fg))
+                .when(scanning, |this| {
+                    this.child(Spinner::new().color(primary))
+                })
                 .child(
                     Label::new(if scanning {
                         "正在搜索网段内应答设备…"
