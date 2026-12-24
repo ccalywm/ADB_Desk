@@ -84,6 +84,12 @@ pub struct HttpCapture {
     pub path: String,
     /// 请求头（**存储即脱敏**，总指令 5.9）
     pub request_headers: HeaderList,
+    /// 敏感请求头的**原值明文**（仅内存，R6 阶段 1 反馈）：
+    /// `#[serde(skip)]` 不进导出 JSON/HAR、不持久化；展示路径仍用脱敏后的
+    /// request_headers，此字段仅供「填入 API 调试」还原可直接发送的请求
+    /// （与 API 调试页模型一致：展示脱敏、发送用原始值）。
+    #[serde(skip)]
+    pub raw_sensitive_headers: HeaderList,
     /// 请求体（None = 无 Body 或二进制不可文本展示；已解 chunked/gzip/charset）
     pub request_body: Option<String>,
     /// 请求体解码说明（二进制标注/解压/字符集回退等如实说明；None = 常规文本）
@@ -746,6 +752,18 @@ pub fn mask_capture_headers(headers: HeaderList) -> HeaderList {
     mask_headers(&headers)
 }
 
+/// 抽取敏感头的**原值明文**（存储前调用；供「填入 API 调试」还原可发送
+/// 的请求）。只进 HttpCapture.raw_sensitive_headers（serde skip 仅内存），
+/// 不进展示/导出/持久化路径——展示仍脱敏（总指令 5.9），发送用原值
+/// （与 api_debug 的「展示脱敏、发送原始」模型一致）。
+pub fn extract_sensitive_headers(headers: &[(String, String)]) -> HeaderList {
+    headers
+        .iter()
+        .filter(|(name, _)| crate::domain::api_debug::is_sensitive_header(name))
+        .cloned()
+        .collect()
+}
+
 // ---- TCP 流重组 ----
 // M3（MQTT 代理）/M4（tcpdump 被动捕获）需要流重组与 MQTT 报文解析；
 // M1+M2 的代理路径是请求/响应模型，无需重组。按「不堆砌代码」原则
@@ -1032,12 +1050,14 @@ pub fn split_query_params(url: &str) -> Vec<(String, String)> {
 
 // ---- 捕获记录 → API 调试请求（返工 R6：一键填入） ----
 
-/// 把捕获的 HTTP 记录转换为 API 调试请求。返回 (请求, 被跳过的脱敏头数)。
+/// 把捕获的 HTTP 记录转换为 API 调试请求。
+/// 返回 (请求, 以原值填入的敏感头数, 拿不到原值被跳过的敏感头数)。
 ///
 /// 纪律：
-/// - **脱敏头必须跳过**——捕获记录存储即脱敏（Authorization/Cookie 等值是
-///   `Bea***ure` 形式掩码），原样填入 API 调试再发出必然 401/鉴权失败，
-///   属「把坏数据当可用数据」，故跳过并由调用方提示用户手动补全；
+/// - **敏感头（Authorization/Cookie 等）用捕获时保留的原值明文填入**
+///   （raw_sensitive_headers，仅内存不导出不持久化）——填掩码值必坏，
+///   跳过则请求不可直接重放（R6 阶段 1 用户反馈）；仅当原值不可得
+///   （如旧版导出文件回读）才跳过并计数，由调用方如实提示；
 /// - **url 用原始编码**（非 decode_url_for_display 的展示解码），保证可精确重放；
 /// - **query 保留在 url 内**（ApiRequest.url 允许含既有 query），不拆进 params，
 ///   避免百分号编码被二次解码破坏 base64 签名类参数；
@@ -1047,7 +1067,7 @@ pub fn split_query_params(url: &str) -> Vec<(String, String)> {
 /// - 响应侧字段（status/response_*）不属于请求，一律不带入。
 pub fn http_capture_to_api_request(
     h: &HttpCapture,
-) -> (crate::domain::api_debug::ApiRequest, usize) {
+) -> (crate::domain::api_debug::ApiRequest, usize, usize) {
     use crate::domain::api_debug::{ApiRequest, AuthKind, BodyKind, HttpMethod, KvItem};
 
     let method = match h.method.to_ascii_uppercase().as_str() {
@@ -1062,19 +1082,32 @@ pub fn http_capture_to_api_request(
         _ => HttpMethod::Get,
     };
 
-    let mut skipped = 0usize;
+    let mut filled_sensitive = 0usize;
+    let mut missing_sensitive = 0usize;
     let headers: Vec<KvItem> = h
         .request_headers
         .iter()
-        .filter(|(name, _)| {
+        .filter_map(|(name, value)| {
             if crate::domain::api_debug::is_sensitive_header(name) {
-                skipped += 1;
-                false
+                // 敏感头：查捕获时保留的原值明文（按头名大小写不敏感）
+                match h
+                    .raw_sensitive_headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                {
+                    Some((_, raw)) => {
+                        filled_sensitive += 1;
+                        Some(KvItem::new(name.clone(), raw.clone()))
+                    }
+                    None => {
+                        missing_sensitive += 1;
+                        None
+                    }
+                }
             } else {
-                true
+                Some(KvItem::new(name.clone(), value.clone()))
             }
         })
-        .map(|(name, value)| KvItem::new(name.clone(), value.clone()))
         .collect();
 
     let content_type = h
@@ -1104,7 +1137,8 @@ pub fn http_capture_to_api_request(
             auth: AuthKind::None,
             body,
         },
-        skipped,
+        filled_sensitive,
+        missing_sensitive,
     )
 }
 
@@ -1265,6 +1299,7 @@ mod tests {
             host: "a".into(),
             path: "/x".into(),
             request_headers: vec![],
+            raw_sensitive_headers: vec![],
             request_body: None,
             request_body_note: None,
             status: Some(200),
@@ -1338,6 +1373,7 @@ mod tests {
                 host: url::Url::parse(url).ok().and_then(|u| u.host_str().map(|s| s.to_string())).unwrap_or_default(),
                 path: "/".into(),
                 request_headers: vec![],
+                raw_sensitive_headers: vec![],
                 request_body: None,
                 request_body_note: None,
                 status: Some(status),
@@ -1485,6 +1521,7 @@ mod tests {
             host: "api.test".into(),
             path: "/x".into(),
             request_headers: vec![("Authorization".into(), "Bea***lue".into())],
+            raw_sensitive_headers: vec![],
             request_body: Some("{}".into()),
             request_body_note: None,
             status: Some(201),
@@ -1730,23 +1767,27 @@ mod tests {
         assert!(split_query_params("http://a.com/p?").is_empty());
     }
 
-    /// 构造 HttpCapture 样例（转换测试用）。
+    /// 构造 HttpCapture 样例（转换测试用）。入参 headers 视为**捕获原值**，
+    /// 与生产链路同构：request_headers 走脱敏、raw_sensitive_headers 走原值抽取。
     fn sample_capture(
         method: &str,
         url: &str,
         headers: Vec<(&str, &str)>,
         body: Option<&str>,
     ) -> HttpCapture {
+        let raw: HeaderList = headers
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let raw_sensitive_headers = extract_sensitive_headers(&raw);
         HttpCapture {
             timestamp_unix: 1,
             method: method.into(),
             url: url.into(),
             host: "api.test".into(),
             path: "/x".into(),
-            request_headers: headers
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+            request_headers: mask_capture_headers(raw),
+            raw_sensitive_headers,
             request_body: body.map(|s| s.to_string()),
             request_body_note: None,
             status: Some(200),
@@ -1774,19 +1815,19 @@ mod tests {
             vec![("Content-Type", "application/json")],
             Some(r#"{"k":1}"#),
         );
-        let (req, skipped) = http_capture_to_api_request(&cap);
+        let (req, filled, missing) = http_capture_to_api_request(&cap);
         assert_eq!(req.method, HttpMethod::Post);
         // url 原始保留（query 不拆进 params）
         assert_eq!(req.url, "http://api.test/x?a=1");
         assert!(req.params.is_empty());
         assert_eq!(req.body, BodyKind::Json(r#"{"k":1}"#.to_string()));
-        assert_eq!(skipped, 0);
+        assert_eq!((filled, missing), (0, 0));
         // Content-Type 头保留（非敏感）
         assert!(req.headers.iter().any(|h| h.key == "Content-Type"));
 
         // 无 Content-Type 但内容像 JSON → 仍判 Json
         let cap2 = sample_capture("GET", "http://a.test/y", vec![], Some("[1,2]"));
-        let (req2, _) = http_capture_to_api_request(&cap2);
+        let (req2, _, _) = http_capture_to_api_request(&cap2);
         assert_eq!(req2.body, BodyKind::Json("[1,2]".to_string()));
 
         // 非 JSON → Raw
@@ -1796,39 +1837,59 @@ mod tests {
             vec![("Content-Type", "text/plain")],
             Some("hello"),
         );
-        let (req3, _) = http_capture_to_api_request(&cap3);
+        let (req3, _, _) = http_capture_to_api_request(&cap3);
         assert_eq!(req3.method, HttpMethod::Put);
         assert_eq!(req3.body, BodyKind::Raw("hello".to_string()));
 
         // 无 Body → None；二进制（text=None）也 → None
         let cap4 = sample_capture("DELETE", "http://a.test/w", vec![], None);
-        let (req4, _) = http_capture_to_api_request(&cap4);
+        let (req4, _, _) = http_capture_to_api_request(&cap4);
         assert_eq!(req4.method, HttpMethod::Delete);
         assert_eq!(req4.body, BodyKind::None);
     }
 
     #[test]
-    fn 捕获转api请求_脱敏头跳过并计数() {
-        // Authorization/Cookie/X-Api-Key 是存储即脱敏的掩码值，填入即坏 → 跳过
+    fn 捕获转api请求_敏感头以原值明文填入() {
+        // R6 阶段 1 反馈：Authorization/Cookie 等必须填入可直接使用的原值，
+        // 展示侧仍是掩码（存储即脱敏不变），填入侧走 raw_sensitive_headers
         let cap = sample_capture(
             "GET",
             "http://api.test/x",
             vec![
-                ("Authorization", "Bea***ure"),
-                ("Cookie", "sid=***xyz"),
-                ("X-Api-Key", "abc***def"),
+                ("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+                ("Cookie", "sid=abc123; theme=dark"),
+                ("X-Api-Key", "ak-9f8e7d6c5b4a"),
                 ("Accept", "application/json"),
                 ("User-Agent", "app/1.0"),
             ],
             None,
         );
-        let (req, skipped) = http_capture_to_api_request(&cap);
-        assert_eq!(skipped, 3, "三个脱敏头应被跳过");
-        assert_eq!(req.headers.len(), 2, "只保留非敏感头");
-        assert!(req.headers.iter().all(|h| !h.key.eq_ignore_ascii_case("authorization")));
-        assert!(req.headers.iter().any(|h| h.key == "Accept"));
-        assert!(req.headers.iter().any(|h| h.key == "User-Agent"));
-        // 认证不臆造（脱敏值无法还原）
+        // 展示侧确实已脱敏（存储即脱敏纪律未被破坏）
+        assert_eq!(
+            cap.request_headers
+                .iter()
+                .find(|(n, _)| n == "Authorization")
+                .map(|(_, v)| v.as_str()),
+            Some("Bea***sig")
+        );
+        let (req, filled, missing) = http_capture_to_api_request(&cap);
+        assert_eq!((filled, missing), (3, 0), "三个敏感头应全部以原值填入");
+        assert_eq!(req.headers.len(), 5, "敏感头与普通头都保留");
+        let get = |k: &str| {
+            req.headers
+                .iter()
+                .find(|h| h.key.eq_ignore_ascii_case(k))
+                .map(|h| h.value.as_str())
+                .unwrap_or("")
+        };
+        // 原值明文完整回填（可直接发送，非掩码）
+        assert_eq!(get("Authorization"), "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
+        assert_eq!(get("Cookie"), "sid=abc123; theme=dark");
+        assert_eq!(get("X-Api-Key"), "ak-9f8e7d6c5b4a");
+        // 非敏感头不受影响
+        assert_eq!(get("Accept"), "application/json");
+        assert_eq!(get("User-Agent"), "app/1.0");
+        // 认证不臆造（凭据以 Header 原值形态带入，auth 保持 None）
         assert!(matches!(
             req.auth,
             crate::domain::api_debug::AuthKind::None
@@ -1836,14 +1897,31 @@ mod tests {
     }
 
     #[test]
+    fn 捕获转api请求_原值不可得的敏感头跳过并计数() {
+        // 边界：raw_sensitive_headers 缺失（如旧版导出文件回读的反序列化记录）
+        // → 掩码值不可用，跳过并计数，由 UI 如实提示手动补全
+        let mut cap = sample_capture(
+            "GET",
+            "http://api.test/x",
+            vec![("Authorization", "Bearer secret"), ("Accept", "*/*")],
+            None,
+        );
+        cap.raw_sensitive_headers.clear();
+        let (req, filled, missing) = http_capture_to_api_request(&cap);
+        assert_eq!((filled, missing), (0, 1));
+        assert_eq!(req.headers.len(), 1, "只剩非敏感头");
+        assert!(req.headers.iter().all(|h| !h.key.eq_ignore_ascii_case("authorization")));
+    }
+
+    #[test]
     fn 捕获转api请求_未知方法兜底get() {
         // 被动抓包「（未捕获）」等异常方法串 → 兜底 GET，不 panic 不臆造
         let cap = sample_capture("（未捕获）", "http://api.test/x", vec![], None);
-        let (req, _) = http_capture_to_api_request(&cap);
+        let (req, _, _) = http_capture_to_api_request(&cap);
         assert_eq!(req.method, crate::domain::api_debug::HttpMethod::Get);
         // 大小写不敏感
         let cap2 = sample_capture("post", "http://a.test/x", vec![], None);
-        let (req2, _) = http_capture_to_api_request(&cap2);
+        let (req2, _, _) = http_capture_to_api_request(&cap2);
         assert_eq!(req2.method, crate::domain::api_debug::HttpMethod::Post);
     }
 }

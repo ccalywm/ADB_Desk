@@ -26,8 +26,8 @@ use std::collections::{HashMap, VecDeque};
 use crate::domain::http_stream::{HttpStreamMessage, HttpStreamParser, HttpStreamRole};
 use crate::domain::mqtt::MqttStreamParser;
 use crate::domain::net_capture::{
-    decode_http_payload, mask_capture_headers, rebuild_url, CaptureMode, CaptureRecord,
-    DecryptStatus, HeaderList, HttpCapture, MqttCapture, TlsMeta,
+    decode_http_payload, extract_sensitive_headers, mask_capture_headers, rebuild_url, CaptureMode,
+    CaptureRecord, DecryptStatus, HeaderList, HttpCapture, MqttCapture, TlsMeta,
 };
 use crate::domain::pcap::{format_ipv4, parse_tcp, PcapStreamParser};
 use crate::domain::tcp_stream::{FlowKey, TcpFlowTable};
@@ -459,7 +459,9 @@ fn build_http_record(
         url,
         host,
         path,
-        request_headers: mask_capture_headers(req.headers),
+        request_headers: mask_capture_headers(req.headers.clone()),
+        // 敏感头原值明文仅内存保留（serde skip）：供「填入 API 调试」还原
+        raw_sensitive_headers: extract_sensitive_headers(&req.headers),
         request_body: req_decoded.text,
         request_body_note: req_decoded.note,
         status,
@@ -500,6 +502,7 @@ fn build_orphan_response_record(
         host: addrs.server.clone(),
         path: String::new(),
         request_headers: Vec::new(),
+        raw_sensitive_headers: Vec::new(),
         request_body: None,
         request_body_note: Some("中途接入：仅捕获到响应半边".to_string()),
         status: Some(status),

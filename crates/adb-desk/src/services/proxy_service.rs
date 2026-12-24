@@ -25,9 +25,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::domain::net_capture::{
-    content_length, decode_http_body, dechunk, header_get, is_chunked, mask_capture_headers,
-    now_unix_secs, parse_request_head, parse_response_head, rebuild_url, CaptureMode,
-    CaptureRecord, DecodedBody, DecryptStatus, HttpCapture, TlsMeta, REQUEST_HEAD_LIMIT,
+    content_length, decode_http_body, dechunk, extract_sensitive_headers, header_get, is_chunked,
+    mask_capture_headers, now_unix_secs, parse_request_head, parse_response_head, rebuild_url,
+    CaptureMode, CaptureRecord, DecodedBody, DecryptStatus, HttpCapture, TlsMeta,
+    REQUEST_HEAD_LIMIT,
 };
 use crate::services::cert_authority::CertAuthority;
 
@@ -961,6 +962,9 @@ fn record_http(
         host: host.to_string(),
         path: path.to_string(),
         request_headers: mask_capture_headers(req_headers.to_vec()),
+        // 敏感头原值明文仅内存保留（serde skip）：供「填入 API 调试」还原
+        // 可直接发送的请求；展示/导出仍走上面的脱敏值
+        raw_sensitive_headers: extract_sensitive_headers(req_headers),
         request_body: req_body.and_then(|b| b.text.clone()),
         request_body_note: req_body.and_then(|b| b.note.clone()),
         status,
@@ -1165,7 +1169,7 @@ mod tests {
         let mut client =
             TcpStream::connect(("127.0.0.1", proxy_port)).expect("连接代理失败");
         let req = format!(
-            "GET http://127.0.0.1:{server_port}/api/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{server_port}\r\nUser-Agent: adbdesk-test\r\nConnection: close\r\n\r\n"
+            "GET http://127.0.0.1:{server_port}/api/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{server_port}\r\nUser-Agent: adbdesk-test\r\nAuthorization: Bearer tok-plain-1234567890\r\nConnection: close\r\n\r\n"
         );
         client.write_all(req.as_bytes()).unwrap();
         // 读完整响应（Connection: close 后 EOF 界定）
@@ -1186,7 +1190,7 @@ mod tests {
                 assert!(h.url.contains("/api/items?x=1"), "URL 异常：{}", h.url);
                 assert_eq!(h.host, format!("127.0.0.1:{server_port}"));
                 assert_eq!(h.request_body, None);
-                let body = h.response_body.expect("响应体应被捕获");
+                let body = h.response_body.as_deref().expect("响应体应被捕获");
                 assert!(body.contains("from-test-server"), "响应体异常：{body}");
                 assert_eq!(h.mode, CaptureMode::Proxy);
                 assert_eq!(h.decrypt, DecryptStatus::Decrypted);
@@ -1196,6 +1200,33 @@ mod tests {
                     .request_headers
                     .iter()
                     .any(|(n, v)| n == "User-Agent" && v == "adbdesk-test"));
+                // 敏感头：展示侧是掩码（存储即脱敏），原值明文只在
+                // raw_sensitive_headers（仅内存字段，供「填入 API 调试」还原）
+                assert_eq!(
+                    h.request_headers
+                        .iter()
+                        .find(|(n, _)| n == "Authorization")
+                        .map(|(_, v)| v.as_str()),
+                    Some("Bea***890"),
+                    "展示侧必须脱敏"
+                );
+                assert_eq!(
+                    h.raw_sensitive_headers
+                        .iter()
+                        .find(|(n, _)| n == "Authorization")
+                        .map(|(_, v)| v.as_str()),
+                    Some("Bearer tok-plain-1234567890"),
+                    "原值必须完整保留（明文可直接发送）"
+                );
+                // 导出 JSON/HAR 不得泄漏原值（serde skip）
+                let json = crate::domain::net_capture::export_json_diagnostic(&[
+                    &CaptureRecord::Http(h.clone()),
+                ]);
+                assert!(
+                    !json.contains("tok-plain-1234567890"),
+                    "导出文件不得含敏感头原值"
+                );
+                assert!(json.contains("Bea***890"), "导出应为脱敏值");
             }
             other => panic!("应为 Http 记录，实际 {other:?}"),
         }

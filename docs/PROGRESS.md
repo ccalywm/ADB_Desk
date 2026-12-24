@@ -2295,7 +2295,8 @@ name+value 渲染（仿 Query 参数表），敏感头行尾「已脱敏」黄�
 **⑤ 选中请求填入 API 调试：** domain 纯函数 `http_capture_to_api_request`
 （method→HttpMethod match 兜底 GET / url 原始编码整串 / HeaderList→KvItem /
 body 按 Content-Type 与 JSON 形态判定 Json|Raw|None）+ 3 单测；**脱敏头
-跳过并计数**（掩码值填入必坏，通知提示手动补全）；HTTP 详情按钮组新增
+跳过并计数**（掩码值填入必坏，通知提示手动补全）——*此处后被用户验收反馈
+推翻：敏感头改为原值明文填入，见下节「反馈修正」与 D-041*；HTTP 详情按钮组新增
 「填入 API 调试」——Root::fill_api_debug（服务 draft → set_module 跳页 →
 view.apply_draft_after_external_load 重建编辑器；KI-029 纪律：事件回调
 捕获外层 window，不 update_in）。
@@ -2385,6 +2386,60 @@ Danger 二次确认（confirm_power，文案同快捷操作页）；执行经 Ro
      shots/ 与 target/r6check 删除；用户 release 实例配置未被触碰。
 - 阶段 1 遗留：Linux **运行时**行为待用户 Linux 环境实测（类型检查已过）。
 
+## 返工 R6 阶段 1 反馈修正（2026-12-24，用户反馈第⑤点：填入 API 调试
+应复制敏感头原值明文，D-041）
+
+用户验收阶段 1 时反馈：「填入 API 调试」跳过 Authorization/Cookie 等敏感头
+导致填入不可直接使用，要求复制重要信息、明文不乱码。
+
+**根因：** HttpCapture「存储即脱敏」（两处采集点在构造记录时就把敏感头
+变掩码，原值当场丢弃），跳过是被迫行为。
+
+**修正（D-041 分层隐私模型：展示/导出仍脱敏，跨模块重放用原值）：**
+- HttpCapture 增**仅内存**字段 `raw_sensitive_headers`（`#[serde(skip)]`，
+  不进导出 JSON/HAR、不持久化）；`extract_sensitive_headers` 在脱敏前保留
+  原值（proxy_service::record_http 与 root_capture::build_http_record 两处
+  采集点 + 孤立响应构造点补空）；
+- `http_capture_to_api_request` 返回改 (请求, 原值填入数, 缺原值跳过数)：
+  敏感头按头名（大小写不敏感）从 raw_sensitive_headers 还原原值填入；
+  原值不可得（旧版导出文件回读）才跳过计数——诚实降级不静默；
+- UI：按钮 tooltip 改「敏感头以捕获原值填入，可直接发送（列表展示仍脱敏）」；
+  通知三分支（含 N 个敏感头原值/N 个无原值请手动补全/常规）。
+- **明文无乱码依据：** 原值与展示值同一解析链（httparse+from_utf8_lossy），
+  ASCII 值经编辑器（UTF-8）与 ureq 发送无二次编码；真机实证回显服务器收到
+  字节与捕获原值逐字符一致。
+
+**验证（2026-12-24）：**
+- 240/240 测试（改写 2：敏感头以原值填入/未知方法兜底；新增 1：原值不可得
+  跳过并计数；代理端到端测试补 3 断言：展示侧掩码 Bea***890、raw 字段原值
+  完整、导出 JSON 不含原值只含掩码）；debug/release 双构建零 rustc 警告；
+  clippy 相对基线零新增（触及文件零警告）。
+- 真机实测（KI-027 纪律：target/r6fix 独立构建 + PID 22256 锁定 + 副屏
+  TOPMOST + PostMessage + OCR/剪贴板/日志/回显服务器四重断言）：
+  1. 构造 pcap（GET /api/v1/patient/list?ward=3，Authorization: Bearer
+     TOK-PLAIN-7788XYZ + Cookie: sid=abc-session-token; theme=dark）→
+     「回放 pcap」系统文件框自动填路径 → 日志「解析完成 → 1 条记录」；
+  2. **展示侧仍脱敏**：详情请求 Tab Headers 5 条；「复制 Headers」剪贴板
+     实证 `Authorization: Bea***XYZ（已脱敏）`、`Cookie: sid***ark（已脱敏）`；
+  3. **填入原值明文**：「填入 API 调试」→ 日志「5 个头」（此前 2 个）→
+     通知「已填入 API 调试（含 2 个敏感头原值，可直接发送）」→ Headers Tab
+     OCR 实证 `Bearer TOK-PLAlN-7788XYZ`（OCR 字形误差 I→l）与
+     `sid=abc-session-token; theme=dark` 完整回填；
+  4. **端到端可发送**：点「发送」→ 宿主机 18099 回显服务器记录实际字节
+     `authorization: Bearer TOK-PLAIN-7788XYZ`、`cookie: sid=abc-session-token;
+     theme=dark`（与捕获原值逐字符一致，无掩码无乱码）→ 响应 200/ECHO-OK/
+     13ms 正确渲染；
+  5. **隐私边界确认**：api_debug.json 历史里 `request_headers` 仍是掩码
+     `Bea***XYZ`；`request` 完整定义含原值属**既有行为**（「收藏后可原样
+     重发」设计，用户手输敏感头同样落盘），非本次引入，已在 D-041 如实标注。
+- 零残留：测试实例优雅关闭、回显服务器停止、4 个孤儿 track-devices adb
+  清理（adb server 2960 与既有 shell 5812 不动）、shots/ 与 target/r6fix、
+  target/m5check 删除；用户 release 实例未运行（本轮开始时已自行关闭）。
+- 环境插曲如实记录：测试初期副屏 TOPMOST 窗口被杂散输入连点 12 次页面切换
+  （KI-027 同族），停止受扰后才开始断言；PowerShell Start-Process 重定向的
+  日志文件在实例死后仍被句柄占用（孤儿 adb 继承），按「父进程已死」判据
+  清理后删除成功。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2418,16 +2473,18 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 ## 下一步（唯一）
 
 **返工 R6（用户新反馈十点）分 4 阶段执行；阶段 1（快速项 ②④⑤⑧⑩①）
-已完成真机实测，等待用户验收后进入阶段 2**。
+已完成真机实测，⑤ 已按用户验收反馈修正（敏感头原值填入，D-041），
+等待用户验收后进入阶段 2**。
 
 - R5 九点已全部实装并真机验证（详见上一节，用户验收通过）。
 - **R6 阶段 1 已完成**（本节上方「返工 R6 阶段 1」）：②设备信息 CPU 去重
-  ④网络监控 Header 逐行+单条/全部复制 ⑤选中请求填入 API 调试（脱敏头
-  跳过）⑧设备管理 IP/端口拆框+五个彩色快捷按钮（桌面/投屏/关前台/重启/
-  关机）⑩设置页手动路径 bug 修复（synced_from 守卫）+DirPicker 文件模式
-  ①Linux 支持补齐（xdg-open/标题栏 on_click 兜底/locator 路径/挂载点）。
-  239/239 测试、双构建零警告、clippy 零新增、Linux 交叉类型检查（含反向
-  验证）、真机六点全通过、1280 布局回归、零残留。
+  ④网络监控 Header 逐行+单条/全部复制 ⑤选中请求填入 API 调试（**敏感头
+  原值明文填入，D-041 修正后**）⑧设备管理 IP/端口拆框+五个彩色快捷按钮
+  （桌面/投屏/关前台/重启/关机）⑩设置页手动路径 bug 修复（synced_from
+  守卫）+DirPicker 文件模式 ①Linux 支持补齐（xdg-open/标题栏 on_click
+  兜底/locator 路径/挂载点）。240/240 测试、双构建零警告、clippy 零新增、
+  Linux 交叉类型检查（含反向验证）、真机六点全通过、⑤ 反馈修正真机端到端
+  验证（回显服务器实证原值明文送达）、1280 布局回归、零残留。
 - **阶段 1 遗留**：Linux **运行时**行为（标题栏按钮/xdg-open/窗口装饰）
   待用户在 Linux 环境实测——本机无 Linux 链接器与 C 交叉工具链，仅能做
   类型检查（已如实说明，不以类型检查通过冒充运行时验收）。

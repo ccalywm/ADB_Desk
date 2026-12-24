@@ -960,3 +960,38 @@
   `foreground_activity`；domain/apk.rs 加 ForegroundApp +
   parse_foreground_activity。7 个单测（音量解析/缺字段跳过/枚举一致性/
   亮度解析/launcher 判定/前台 activity 真机形态与回退）。
+
+## D-041 「填入 API 调试」敏感头以原值明文填入（返工 R6 阶段 1 反馈）
+
+- **日期：** 2026-12-24（返工 R6 阶段 1 用户验收反馈：「填入 API 调试的功能
+  应该复制 Authorization/Cookie 等重要信息，否则填入无法直接使用，而且需要
+  明文不要乱码」）
+- **问题：** 阶段 1 实现的「填入 API 调试」跳过了敏感头（Authorization/
+  Cookie 等）——捕获记录「存储即脱敏」，掩码值填入必坏（401），当时选择
+  跳过并提示手动补全。用户反馈：跳过等于填入不可用，要求填原值明文。
+- **备选方案：** 1) 维持跳过（否决：用户明确要求可直接使用）；2) 捕获记录
+  整体不再脱敏（否决：破坏总指令 5.9 隐私默认，列表/导出全泄漏）；
+  3) **HttpCapture 增加仅内存字段 `raw_sensitive_headers`**
+  （`#[serde(skip)]`），脱敏前保留敏感头原值，填入 API 调试时按头名还原
+  （选定）。
+- **决定：** 方案 3。分层隐私模型——**展示/导出/持久化仍脱敏，跨模块重放
+  用原值**（与 API 调试页既有模型一致：「展示/日志/导出用脱敏值，发送时用
+  原始值」，mask_headers 文档原文）。代理路径（proxy_service::record_http）
+  与被动抓包/回放路径（root_capture::build_http_record）两处采集点在
+  mask_capture_headers 前经 extract_sensitive_headers 保留原值。
+- **乱码问题：** 原值与展示值是同一解析链产物（httparse + from_utf8_lossy，
+  Latin-1 宽松转换），Bearer/Cookie 均 ASCII，回填到编辑器（UTF-8）与
+  ureq 发送链路无二次编码变换；真机实测回显服务器收到的字节与捕获原值
+  逐字符一致（TOK-PLAIN-7788XYZ / sid=abc-session-token; theme=dark）。
+- **明文边界（如实说明）：** ① 网络监控 UI 展示/单条复制/全部复制/JSON
+  诊断/HAR 导出仍为掩码（`Bea***XYZ（已脱敏）`，剪贴板实证）；② 原值经
+  「填入」进入 API 调试 draft 与发送链路——draft 仅内存不持久化；③ API
+  调试**历史记录**（api_debug.json）既有行为会连 `request` 完整定义落盘
+  （「收藏后可原样重发」设计，用户手输敏感头同样如此），非本次改动引入，
+  如实标注：填入并发送后历史文件含原值。
+- **影响：** net_capture.rs 加字段+extract_sensitive_headers、转换函数返回
+  (请求, 填入数, 缺原值跳过数)；proxy_service/root_capture 两处采集点；
+  network_monitor.rs 按钮 tooltip/通知文案（「含 N 个敏感头原值，可直接
+  发送」）；单测 240/240（改写 2 + 新增 1：原值填入/原值不可得跳过/导出
+  不含原值断言）。旧版导出文件回读的记录无原值（serde skip），跳过并提示
+  手动补全（诚实降级）。

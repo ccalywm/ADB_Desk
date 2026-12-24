@@ -1719,9 +1719,11 @@ impl NetworkMonitorView {
                         )
                     });
 
-                // 转 API 调试请求（返工 R6 第 5 点）：渲染期只做纯函数转换与
-                // 克隆快照，点击回调里经 root.update 填入并跳页（KI-011）
-                let (api_request, masked_skipped) =
+                // 转 API 调试请求（返工 R6 第 5 点 + 阶段 1 反馈）：渲染期只做
+                // 纯函数转换与克隆快照，点击回调里经 root.update 填入并跳页
+                // （KI-011）。敏感头以捕获时保留的原值明文填入（仅内存，
+                // 展示仍脱敏），拿不到原值才跳过并计数
+                let (api_request, sensitive_filled, sensitive_missing) =
                     crate::domain::net_capture::http_capture_to_api_request(h);
 
                 let weak_copy_body = weak.clone();
@@ -1894,10 +1896,11 @@ impl NetworkMonitorView {
                                             .small()
                                             .icon(IconName::Send)
                                             .label("填入 API 调试")
-                                            .tooltip("把此请求（方法/URL/Headers/Body）填入 API 调试页并跳转；脱敏头会跳过，需手动补全")
+                                            .tooltip("把此请求（方法/URL/Headers/Body）填入 API 调试页并跳转；Authorization/Cookie 等敏感头以捕获原值填入，可直接发送（列表展示仍脱敏）")
                                             .on_click(move |_, window, cx| {
                                                 let req = api_request.clone();
-                                                let skipped = masked_skipped;
+                                                let filled = sensitive_filled;
+                                                let missing = sensitive_missing;
                                                 let root = weak_to_api.clone();
                                                 // 经 Root 填入并跳页（KI-011：事件回调中 update root；
                                                 // KI-029：不对本页实体用 update_in）
@@ -1905,12 +1908,20 @@ impl NetworkMonitorView {
                                                     let _ = view.root.update(cx, |rt, cx| {
                                                         rt.fill_api_debug(req, window, cx);
                                                     });
-                                                    if skipped > 0 {
+                                                    if missing > 0 {
                                                         crate::services::operation_log::notify_warn(
                                                             window,
                                                             cx,
                                                             format!(
-                                                                "已填入 API 调试；跳过 {skipped} 个脱敏头（Authorization/Cookie 等），请手动补全"
+                                                                "已填入 API 调试；{missing} 个敏感头（Authorization/Cookie 等）无原值可还原（旧记录），请手动补全"
+                                                            ),
+                                                        );
+                                                    } else if filled > 0 {
+                                                        crate::services::operation_log::notify_info(
+                                                            window,
+                                                            cx,
+                                                            format!(
+                                                                "已填入 API 调试（含 {filled} 个敏感头原值，可直接发送）"
                                                             ),
                                                         );
                                                     } else {
