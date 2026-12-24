@@ -6,6 +6,7 @@
 // 页面所需的 Root 数据一律由 Root::render 组装进 PageContext 快照传入。
 use gpui::{AnyElement, App, Entity, SharedString, WeakEntity, Window};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
 
 use crate::services::device_service::DeviceService;
 use crate::ui::root::{AdbInfo, Root};
@@ -29,6 +30,10 @@ pub mod terminal;
 pub struct PageContext {
     pub root: WeakEntity<Root>,
     pub device_service: Entity<DeviceService>,
+    /// 设备管理页无线连接 IP/端口输入框（Root 长驻实体：跨模块切换保留内容，
+    /// 回车触发连接；用户反馈修正）
+    pub devices_ip_input: Entity<InputState>,
+    pub devices_port_input: Entity<InputState>,
     /// Root 渲染数据的只读快照（渲染期间禁止 read_with Root，见 KI-011）
     pub snapshot: RootSnapshot,
 }
@@ -52,9 +57,6 @@ pub struct RootSnapshot {
     pub selected_device: Option<String>,
     /// 默认导出目录（设置页回显；None = 未设置，导出时弹窗询问）
     pub export_dir: Option<String>,
-    /// 设备管理页无线连接输入框上次内容（IP/端口；切换模块后回填）
-    pub wireless_connect_ip: String,
-    pub wireless_connect_port: String,
 }
 
 /// 主内容区的模块页面。前 8 项对应左侧导航，Settings 通过工具栏或侧栏底部进入。

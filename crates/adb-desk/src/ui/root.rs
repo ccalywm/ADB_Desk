@@ -8,6 +8,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
     Render, SharedString, Subscription, Styled as _, Window, div,
 };
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -116,6 +117,10 @@ pub struct Root {
     /// 设备发现页面实体（第十三阶段 N1，模块 M；首次进入时在 set_module 中懒创建）。
     device_discovery_view:
         Option<Entity<crate::ui::pages::device_discovery::DeviceDiscoveryView>>,
+    /// 设备管理页无线连接 IP/端口输入框（长驻实体：跨模块切换保留内容，
+    /// 订阅回车触发连接；用户反馈修正）。
+    devices_ip_input: Entity<InputState>,
+    devices_port_input: Entity<InputState>,
     /// 设备信息页面实体（首次进入设备信息页时在 set_module 中懒创建）。
     device_info_view: Option<Entity<crate::ui::pages::device_info::DeviceInfoView>>,
     /// ADB 终端命令服务（阶段六，无状态 Clone 共享 adb 路径）。
@@ -154,7 +159,8 @@ pub struct Root {
 
 impl Root {
     /// 创建根视图：初始化设备服务并启动 ADB 检测（异步，不阻塞窗口显示）。
-    pub fn new(config: AppConfig, cx: &mut Context<Self>) -> Self {
+    /// `window` 用于创建长驻输入框实体（设备管理页无线连接 IP/端口）。
+    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let adb = AdbService::new(cx.background_executor().clone());
         let device_service = cx.new(|_| DeviceService::new(adb.clone()));
         let file_service = FileManagerService::new(adb.clone());
@@ -309,6 +315,61 @@ impl Root {
             },
         );
 
+        // 设备管理页无线连接输入框（长驻实体）：跨模块切换保留内容，
+        // 创建时按配置上次输入回填（用户反馈：连接失败后切模块再回来 IP 丢失）。
+        // 订阅两个输入框的回车事件触发连接（与「连接」按钮共用同一逻辑）。
+        let saved_ip = config.wireless_connect_ip.clone();
+        let saved_port = if config.wireless_connect_port.is_empty() {
+            "5555".to_string()
+        } else {
+            config.wireless_connect_port.clone()
+        };
+        let devices_ip_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("设备 IP，如 192.168.1.100");
+            if !saved_ip.is_empty() {
+                // set_value 单行输入光标落在末尾（default_value 会停在最左）
+                state.set_value(saved_ip, window, cx);
+            }
+            state
+        });
+        let devices_port_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("5555");
+            state.set_value(saved_port, window, cx);
+            state
+        });
+        let ip_for_enter = devices_ip_input.clone();
+        let port_for_enter = devices_port_input.clone();
+        let enter_ip_sub = cx.subscribe_in(
+            &devices_ip_input,
+            window,
+            move |root: &mut Self, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    root.trigger_wireless_connect(
+                        ip_for_enter.clone(),
+                        port_for_enter.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let ip_for_enter_port = devices_ip_input.clone();
+        let port_for_enter_port = devices_port_input.clone();
+        let enter_port_sub = cx.subscribe_in(
+            &devices_port_input,
+            window,
+            move |root: &mut Self, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    root.trigger_wireless_connect(
+                        ip_for_enter_port.clone(),
+                        port_for_enter_port.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+
         let mut root = Self {
             sidebar_collapsed: config.sidebar_collapsed,
             bottom_panel_open: config.bottom_panel_open,
@@ -331,6 +392,8 @@ impl Root {
             device_control_service,
             quick_actions_view: None,
             device_discovery_view: None,
+            devices_ip_input,
+            devices_port_input,
             device_info_view: None,
             command_service,
             terminal_view: None,
@@ -345,7 +408,15 @@ impl Root {
             operation_log,
             dir_picker: None,
             adb_info: AdbInfo::default(),
-            _subscriptions: vec![observe_sub, event_sub, transfer_sub, transfer_event_sub, oplog_sub],
+            _subscriptions: vec![
+                observe_sub,
+                event_sub,
+                transfer_sub,
+                transfer_event_sub,
+                oplog_sub,
+                enter_ip_sub,
+                enter_port_sub,
+            ],
         };
         root.start_adb_detection(cx);
         root.start_scrcpy_detection(cx);
@@ -951,6 +1022,45 @@ impl Root {
         cx.notify();
     }
 
+    /// 触发无线连接（「连接」按钮与 IP/端口输入框回车共用）：
+    /// 校验 IP → 记录本次输入 → 拼 host:port → 调 DeviceService.connect_wireless。
+    pub fn trigger_wireless_connect(
+        &mut self,
+        ip_input: Entity<InputState>,
+        port_input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ip = ip_input.read(cx).value().trim().to_string();
+        if ip.is_empty() {
+            crate::services::operation_log::notify_warn(window, cx, "请输入设备 IP");
+            return;
+        }
+        // 记录本次输入（含连接失败场景）：切模块/重启后输入框按此回填
+        let raw_port = port_input.read(cx).value().trim().to_string();
+        self.set_wireless_connect_input(ip.clone(), raw_port.clone(), cx);
+        // IP 里自带端口（用户粘了完整 host:port）则原样用；
+        // 否则拼端口框的值（空回退 adb tcpip 默认 5555）
+        let host = if ip.contains(':') {
+            ip
+        } else {
+            let port = if raw_port.is_empty() {
+                "5555".to_string()
+            } else {
+                raw_port
+            };
+            format!("{ip}:{port}")
+        };
+        // 结果写入 service.last_message / last_error，页面自动刷新
+        let task = self
+            .device_service
+            .update(cx, |service, cx| service.connect_wireless(host, cx));
+        cx.spawn(async move |_this, _cx| {
+            let _ = task.await;
+        })
+        .detach();
+    }
+
     /// 切换设备收藏状态。
     pub fn toggle_device_favorite(&mut self, serial: String, cx: &mut Context<Self>) {
         let entry = self.config.devices.entry(serial).or_default();
@@ -1444,9 +1554,9 @@ impl Render for Root {
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
                 export_dir: self.config.export_dir.clone(),
-                wireless_connect_ip: self.config.wireless_connect_ip.clone(),
-                wireless_connect_port: self.config.wireless_connect_port.clone(),
             },
+            devices_ip_input: self.devices_ip_input.clone(),
+            devices_port_input: self.devices_port_input.clone(),
         };
         let theme_mode = self.config.theme_mode;
 

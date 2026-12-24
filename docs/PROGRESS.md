@@ -2835,6 +2835,28 @@ N2/N3 未开工（等 N1 真机验收后继续；N3 批量改 IP 方案须先与
 通过且 rustc 零警告；`cargo clippy --all-targets` 总数 39（与基线一致，
 本次改动零新增）。界面行为由用户验证（见汇报用户验证清单）。
 
+## 返工 R7 追加修正（2026-12-25，用户反馈三点）
+
+1. **重命名回填光标在末尾**：`open_alias_dialog` 创建 `InputState` 改用
+   `set_value`（单行输入光标落在文本末尾；`default_value` 会停在最左），
+   再次编辑可在原名基础上继续输入。
+2. **IP/端口输入框回车直接连接**：无线连接两个输入框从 `use_keyed_state`
+   改为 **Root 长驻实体**（`Root::new` 接收 `window` 创建 `devices_ip_input`
+   / `devices_port_input`，按配置回填并用 `set_value` 光标末尾；`main.rs`
+   调用处同步传 `window`）；`Root::new` 用 `cx.subscribe_in` 订阅两个输入框
+   的 `InputEvent::PressEnter` → `Root::trigger_wireless_connect`（与「连接」
+   按钮共用：校验 IP → 记录输入 → 拼 host:port → connect_wireless）；
+   `PageContext` 传入两个实体，`RootSnapshot` 移除 wireless 字段（配置字段
+   `wireless_connect_ip/port` 保留用于持久化）。跨模块切换内容保留不再依赖
+   页面重建回填。
+3. **侧栏底部设置整行可点**：`sidebar.rs` 外层加
+   `div().id("sidebar-settings-item").w_full().on_click(...)` 覆盖整行，
+   内层 `Button` 保留原外观与点击（点文本与点空白处都能进入设置页）。
+
+**验证：** `cargo test --offline` 260/260 通过；`cargo build --offline`
+通过且 rustc 零警告；`cargo clippy --all-targets` 总数 39（与基线一致，
+本次改动零新增）。界面行为由用户验证。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

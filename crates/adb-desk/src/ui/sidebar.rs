@@ -1,6 +1,9 @@
 // 左侧导航栏：8 个功能模块入口 + 底部设置入口，支持折叠为图标模式。
 // 点击菜单项通过 WeakEntity<Root> 切换当前模块页面。
-use gpui::{IntoElement, ParentElement as _, Styled as _, WeakEntity, px};
+use gpui::{
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, div, px,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -53,17 +56,32 @@ pub fn render(collapsed: bool, active: ModulePage, root: WeakEntity<Root>) -> im
             SidebarFooter::new()
                 .collapsed(collapsed)
                 .child(
-                    Button::new("open-settings-from-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Settings)
-                        .when(!collapsed, |this| this.label("设置"))
-                        .tooltip("设置")
-                        .on_click(move |_, window, cx| {
-                            let _ = footer_root.update(cx, |r, cx| {
-                                r.set_module(ModulePage::Settings, window, cx)
-                            });
-                        }),
+                    // 整行可点击：外层 div 铺满侧栏宽度并绑定点击，
+                    // 内层按钮同样 w_full 并保留悬停/提示（用户反馈：点空白处无效）。
+                    div()
+                        .id("sidebar-settings-item")
+                        .w_full()
+                        .on_click({
+                            let footer_root = footer_root.clone();
+                            move |_, window, cx| {
+                                let _ = footer_root.update(cx, |r, cx| {
+                                    r.set_module(ModulePage::Settings, window, cx)
+                                });
+                            }
+                        })
+                        .child(
+                            Button::new("open-settings-from-sidebar")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Settings)
+                                .when(!collapsed, |this| this.label("设置"))
+                                .tooltip("设置")
+                                .on_click(move |_, window, cx| {
+                                    let _ = footer_root.update(cx, |r, cx| {
+                                        r.set_module(ModulePage::Settings, window, cx)
+                                    });
+                                }),
+                        ),
                 ),
         )
 }

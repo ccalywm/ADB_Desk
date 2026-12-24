@@ -118,7 +118,7 @@ fn main() {
             // 主题模式先拷出（ThemeModeChoice 是 Copy），config 整体 move 进闭包
             let startup_theme = config.theme_mode;
             gpui_kit::open_window(options, cx, move |window, cx| {
-                let root = cx.new(|cx| Root::new(config, cx));
+                let root = cx.new(|cx| Root::new(config, window, cx));
                 // 窗口已创建：应用主题（含夜间柔化 + 原生标题栏深浅色同步）。
                 // 启动前的 Theme::change 在 HWND 创建前调用，柔化能生效但
                 // 标题栏同步无效，故此处用真实 window 再走一次完整 apply_theme。

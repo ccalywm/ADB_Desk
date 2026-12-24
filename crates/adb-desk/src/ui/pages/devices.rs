@@ -26,7 +26,7 @@ use crate::domain::device::{ConnectionType, Device, DeviceState};
 use crate::ui::pages::PageContext;
 
 /// 渲染设备管理页。
-pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyElement {
     let service = ctx.device_service.read(cx);
     let devices = service.devices().to_vec();
     let last_error = service.last_error().cloned();
@@ -41,33 +41,11 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
     let online_color = hsla(0.38, 0.72, 0.45, 1.0);
 
     // 顶部操作栏（返工 R6：IP 与端口拆成两个输入框——端口默认 5555，
-    // 免去每次手输 ":5555"。use_keyed_state 跨渲染保留输入内容，
-    // settings.rs 同款先例——render/paint 阶段调用，KI-010 合规。
-    // 页面切走后 use_keyed_state 随元素卸载释放，因此创建时用配置里上次
-    // 输入的内容回填（连接失败后切模块再回来 IP 不丢失，用户反馈修正）。
+    // 免去每次手输 ":5555"。输入框是 Root 长驻实体：跨模块切换保留内容，
+    // 创建时按配置上次输入回填，回车触发连接；用户反馈修正）。
     let connect_ctx = ctx.clone();
-    let saved_ip = ctx.snapshot.wireless_connect_ip.clone();
-    let saved_port = ctx.snapshot.wireless_connect_port.clone();
-    let ip_input = window.use_keyed_state("devices-ip-input", cx, |window, cx| {
-        let state = InputState::new(window, cx).placeholder("设备 IP，如 192.168.1.100");
-        if saved_ip.is_empty() {
-            state
-        } else {
-            state.default_value(saved_ip)
-        }
-    });
-    let port_input = window.use_keyed_state("devices-port-input", cx, |window, cx| {
-        let port = if saved_port.is_empty() {
-            "5555".to_string()
-        } else {
-            saved_port
-        };
-        InputState::new(window, cx)
-            .placeholder("5555")
-            .default_value(port)
-    });
-    let ip_for_click = ip_input.clone();
-    let port_for_click = port_input.clone();
+    let ip_input = ctx.devices_ip_input.clone();
+    let port_input = ctx.devices_port_input.clone();
     let refresh_ctx = ctx.clone();
     let pair_ctx = ctx.clone();
     let restart_ctx = ctx.clone();
@@ -99,36 +77,11 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
                 .label("连接")
                 .tooltip("adb connect <IP>:<端口>")
                 .on_click(move |_, window, cx| {
-                    let ip = ip_for_click.read(cx).value().trim().to_string();
-                    if ip.is_empty() {
-                        crate::services::operation_log::notify_warn(window, cx, "请输入设备 IP");
-                        return;
-                    }
-                    // 记录本次输入（含连接失败场景）：切模块/重启后输入框按此回填
-                    let raw_port = port_for_click.read(cx).value().trim().to_string();
+                    let ip_input = connect_ctx.devices_ip_input.clone();
+                    let port_input = connect_ctx.devices_port_input.clone();
                     let _ = connect_ctx.root.update(cx, |root, cx| {
-                        root.set_wireless_connect_input(ip.clone(), raw_port.clone(), cx);
+                        root.trigger_wireless_connect(ip_input, port_input, window, cx);
                     });
-                    // IP 里自带端口（用户粘了完整 host:port）则原样用；
-                    // 否则拼端口框的值（空回退 adb tcpip 默认 5555）
-                    let host = if ip.contains(':') {
-                        ip
-                    } else {
-                        let port = if raw_port.is_empty() {
-                            "5555".to_string()
-                        } else {
-                            raw_port
-                        };
-                        format!("{ip}:{port}")
-                    };
-                    // 结果写入 service.last_message / last_error，页面自动刷新
-                    let task = connect_ctx
-                        .device_service
-                        .update(cx, |service, cx| service.connect_wireless(host, cx));
-                    cx.spawn(async move |_| {
-                        let _ = task.await;
-                    })
-                    .detach();
                 }),
         )
         .child(
@@ -654,12 +607,13 @@ fn open_alias_dialog(
 ) {
     tracing::info!("打开重命名对话框：{serial}（当前别名：{current_alias:?}）");
     let input_state = cx.new(|cx| {
-        let state = InputState::new(window, cx).placeholder("设备别名（留空清除）");
-        if current_alias.is_empty() {
-            state
-        } else {
-            state.default_value(current_alias)
+        let mut state = InputState::new(window, cx).placeholder("设备别名（留空清除）");
+        if !current_alias.is_empty() {
+            // set_value 单行输入光标落在末尾（default_value 会停在最左），
+            // 用户反馈：再次编辑应在原名基础上继续输入
+            state.set_value(current_alias, window, cx);
         }
+        state
     });
     window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
         let input_state = input_state.clone();
