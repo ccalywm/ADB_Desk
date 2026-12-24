@@ -28,7 +28,7 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
@@ -2602,7 +2602,14 @@ impl Render for FileBrowser {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .relative()
                         .child(device_list)
+                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧）
+                        .child(
+                            Scrollbar::vertical(&self.device_list)
+                                .id("device-file-vscroll")
+                                .viewport_from_layout(),
+                        )
                         // 外部文件拖入 → 上传
                         .on_drop(move |paths: &ExternalPaths, window, cx| {
                             let _ = weak_drop_ext.update(cx, |b, cx| {
@@ -3089,7 +3096,14 @@ impl Render for FileBrowser {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .relative()
                         .child(local_list)
+                        // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧）
+                        .child(
+                            Scrollbar::vertical(&self.local_list)
+                                .id("local-file-vscroll")
+                                .viewport_from_layout(),
+                        )
                         .on_drop(move |payload: &DeviceDragPayload, window, cx| {
                             let _ = weak_drop_device.update(cx, |b, cx| {
                                 b.drop_download_device(payload, window, cx)

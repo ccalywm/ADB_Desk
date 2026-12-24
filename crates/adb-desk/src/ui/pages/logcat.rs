@@ -31,7 +31,7 @@ use gpui_kit::component::list::{
     ListDelegate, ListItem, ListState as PopupListState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
     h_flex, v_flex,
@@ -1446,6 +1446,12 @@ impl Render for LogcatView {
                         .relative()
                         .child(row_list.size_full())
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
+                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                        .child(
+                            Scrollbar::vertical(&self.list)
+                                .id("logcat-vscroll")
+                                .viewport_from_layout(),
+                        )
                         .into_any_element()
                 } else {
                     div()
@@ -1454,14 +1460,22 @@ impl Render for LogcatView {
                         .min_h_0()
                         .w_full()
                         .relative()
-                        .overflow_x_scrollbar()
+                        // 横向滚动容器包一层，避免纵向滚动条随横向内容滚出视口
                         .child(
-                            row_list
-                                .size_full()
-                                // 内容宽撑出横向滚动范围（估算值，钳制上限防拖爆）
-                                .min_w(px(content_w)),
+                            div().size_full().overflow_x_scrollbar().child(
+                                row_list
+                                    .size_full()
+                                    // 内容宽撑出横向滚动范围（估算值，钳制上限防拖爆）
+                                    .min_w(px(content_w)),
+                            ),
                         )
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
+                        // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                        .child(
+                            Scrollbar::vertical(&self.list)
+                                .id("logcat-vscroll")
+                                .viewport_from_layout(),
+                        )
                         .into_any_element()
                 }
             })

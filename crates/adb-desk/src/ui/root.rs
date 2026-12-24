@@ -938,6 +938,19 @@ impl Root {
         self.push_aliases(cx);
     }
 
+    /// 保存设备管理页无线连接输入框上次内容（IP/端口）。
+    /// 切换模块后页面重建时按此回填（用户反馈：连接失败后切模块再回来 IP 丢失），
+    /// 同时持久化到配置（重启后也保留）。
+    pub fn set_wireless_connect_input(&mut self, ip: String, port: String, cx: &mut Context<Self>) {
+        if self.config.wireless_connect_ip == ip && self.config.wireless_connect_port == port {
+            return;
+        }
+        self.config.wireless_connect_ip = ip;
+        self.config.wireless_connect_port = port;
+        self.config.save();
+        cx.notify();
+    }
+
     /// 切换设备收藏状态。
     pub fn toggle_device_favorite(&mut self, serial: String, cx: &mut Context<Self>) {
         let entry = self.config.devices.entry(serial).or_default();
@@ -1431,6 +1444,8 @@ impl Render for Root {
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
                 export_dir: self.config.export_dir.clone(),
+                wireless_connect_ip: self.config.wireless_connect_ip.clone(),
+                wireless_connect_port: self.config.wireless_connect_port.clone(),
             },
         };
         let theme_mode = self.config.theme_mode;

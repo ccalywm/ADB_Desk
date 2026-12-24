@@ -268,6 +268,10 @@ pub struct AppConfig {
     pub adb_path: Option<String>,
     /// 全局当前设备序列号（顶栏下拉选择，文件管理/Logcat 等模块共用；None = 自动取第一台在线设备）
     pub selected_device: Option<String>,
+    /// 设备管理页无线连接输入框上次内容：IP（切换模块/重启后回填，默认保留）
+    pub wireless_connect_ip: String,
+    /// 设备管理页无线连接输入框上次内容：端口（默认 "5555"）
+    pub wireless_connect_port: String,
     /// 默认导出目录（导出 APK / 日志等；None = 每次弹窗让用户选择）
     pub export_dir: Option<String>,
     /// Logcat 有界缓存容量（条数；溢出丢弃最旧并计数，约束 3.2-5）
@@ -301,6 +305,8 @@ impl Default for AppConfig {
             bottom_panel_height: default_bottom_panel_height(),
             adb_path: None,
             selected_device: None,
+            wireless_connect_ip: String::new(),
+            wireless_connect_port: "5555".to_string(),
             export_dir: None,
             logcat_buffer_capacity: default_logcat_buffer_capacity(),
             logcat_view: LogcatViewConfig::default(),

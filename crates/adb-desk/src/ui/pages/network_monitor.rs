@@ -26,7 +26,7 @@ use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     h_flex, v_flex,
@@ -1131,6 +1131,12 @@ impl Render for NetworkMonitorView {
                     .w_full()
                     .relative()
                     .child(row_list.size_full())
+                    // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle）
+                    .child(
+                        Scrollbar::vertical(&self.list_state)
+                            .id("netmon-vscroll")
+                            .viewport_from_layout(),
+                    )
                     .when(self.visible.is_empty(), |this| {
                         this.child(
                             v_flex()

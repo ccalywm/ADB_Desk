@@ -2804,6 +2804,37 @@ N2/N3 未开工（等 N1 真机验收后继续；N3 批量改 IP 方案须先与
   占用（pid 20516 已不存在，无法 kill），新构建首次绑定仍会失败；需重启系统
   释放该残留后再验证（重启后首次点击即可绑定成功，后续重复点击复用 socket）。
 
+## 返工 R7：用户反馈四项修正（2026-12-24）
+
+用户反馈：0. 第十三阶段当前无设备可被发现，**先挂起、明天继续**（N1 保持
+「编码完成待真机验证」状态，不继续 N2）；2. 设备管理重命名弹窗未保留上次
+输入的名字；3. 设备管理 IP 输入框连接失败后切换模块再回来内容丢失；4. 文件
+管理、Logcat、应用管理、设备信息进程列表、网络监控可滚动但无滚动条。
+
+**修正内容：**
+- **重命名回填**（`ui/pages/devices.rs`）：`device_card` 取 `device.alias`
+  传入 `open_alias_dialog`，对话框创建 `InputState` 时以当前别名
+  `default_value` 回填（留空清除语义不变，再次编辑在原名基础上修改）。
+- **IP/端口输入保留**（`config.rs`、`ui/pages/mod.rs` RootSnapshot、
+  `ui/root.rs`、`ui/pages/devices.rs`）：`AppConfig` 新增
+  `wireless_connect_ip`（默认空）/ `wireless_connect_port`（默认 "5555"，
+  `#[serde(default)]` 容器兼容旧配置）；Root 新增 `set_wireless_connect_input`
+  在点击「连接」时写回配置并保存（连接失败同样保留，重启后也在）；
+  `RootSnapshot` 透传，devices 页创建 `InputState` 时按上次内容回填
+  （`use_keyed_state` 随页面卸载释放的根因已确认）。
+- **虚拟列表滚动条**（`file_manager.rs` / `logcat.rs` / `apps.rs` /
+  `device_info.rs` / `network_monitor.rs`）：gpui `ListState` 未自带滚动条，
+  统一在列表容器加 `.relative()` 并叠加
+  `Scrollbar::vertical(&list_state).id(...).viewport_from_layout()`
+  （gpui-base 已为 ListState 实现 ScrollbarHandle）。文件管理设备/本地两栏
+  （列表与宫格共用 ListState）各一条；Logcat 换行/非换行两分支均加，非换行
+  外层再包一层横向滚动容器，避免纵向滚动条随横向内容滚出视口；应用管理、
+  设备信息进程列表、网络监控各一条。
+
+**验证：** `cargo test --offline` 260/260 通过；`cargo build --offline`
+通过且 rustc 零警告；`cargo clippy --all-targets` 总数 39（与基线一致，
+本次改动零新增）。界面行为由用户验证（见汇报用户验证清单）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2836,9 +2867,10 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**第十三阶段「设备发现与 UDP 救援」（模块 M）：N1 编码已完成（Rust 服务 +
-UI 发现列表，见上方「第十三阶段 N1 实现」章节），等待用户真机验证；验收
-通过后进入 N2（OPEN_ADB + 自动 adb connect）**。
+**第十三阶段「设备发现与 UDP 救援」（模块 M）当前挂起（用户 2026-12-24
+指示：无设备可被发现，明天再继续）**。N1 编码已完成（含重复点击修正，见
+上方「第十三阶段 N1 实现」「第十三阶段 N1 修正」），等待有设备时真机验证；
+验收通过后进入 N2（OPEN_ADB + 自动 adb connect）。
 
 - 返工 R6 阶段 1~4 已全部完成（阶段 4 由用户验收通过后启动第十三阶段）。
 - 第十三阶段里程碑（D-042）：N1 设备发现（**已完成编码待用户验证**）→

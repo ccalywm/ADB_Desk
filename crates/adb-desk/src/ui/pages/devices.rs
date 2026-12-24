@@ -42,15 +42,29 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
 
     // 顶部操作栏（返工 R6：IP 与端口拆成两个输入框——端口默认 5555，
     // 免去每次手输 ":5555"。use_keyed_state 跨渲染保留输入内容，
-    // settings.rs 同款先例——render/paint 阶段调用，KI-010 合规）
+    // settings.rs 同款先例——render/paint 阶段调用，KI-010 合规。
+    // 页面切走后 use_keyed_state 随元素卸载释放，因此创建时用配置里上次
+    // 输入的内容回填（连接失败后切模块再回来 IP 不丢失，用户反馈修正）。
     let connect_ctx = ctx.clone();
+    let saved_ip = ctx.snapshot.wireless_connect_ip.clone();
+    let saved_port = ctx.snapshot.wireless_connect_port.clone();
     let ip_input = window.use_keyed_state("devices-ip-input", cx, |window, cx| {
-        InputState::new(window, cx).placeholder("设备 IP，如 192.168.1.100")
+        let state = InputState::new(window, cx).placeholder("设备 IP，如 192.168.1.100");
+        if saved_ip.is_empty() {
+            state
+        } else {
+            state.default_value(saved_ip)
+        }
     });
     let port_input = window.use_keyed_state("devices-port-input", cx, |window, cx| {
+        let port = if saved_port.is_empty() {
+            "5555".to_string()
+        } else {
+            saved_port
+        };
         InputState::new(window, cx)
             .placeholder("5555")
-            .default_value("5555")
+            .default_value(port)
     });
     let ip_for_click = ip_input.clone();
     let port_for_click = port_input.clone();
@@ -90,13 +104,21 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
                         crate::services::operation_log::notify_warn(window, cx, "请输入设备 IP");
                         return;
                     }
+                    // 记录本次输入（含连接失败场景）：切模块/重启后输入框按此回填
+                    let raw_port = port_for_click.read(cx).value().trim().to_string();
+                    let _ = connect_ctx.root.update(cx, |root, cx| {
+                        root.set_wireless_connect_input(ip.clone(), raw_port.clone(), cx);
+                    });
                     // IP 里自带端口（用户粘了完整 host:port）则原样用；
                     // 否则拼端口框的值（空回退 adb tcpip 默认 5555）
                     let host = if ip.contains(':') {
                         ip
                     } else {
-                        let port = port_for_click.read(cx).value().trim().to_string();
-                        let port = if port.is_empty() { "5555".to_string() } else { port };
+                        let port = if raw_port.is_empty() {
+                            "5555".to_string()
+                        } else {
+                            raw_port
+                        };
                         format!("{ip}:{port}")
                     };
                     // 结果写入 service.last_message / last_error，页面自动刷新
@@ -243,6 +265,7 @@ fn device_card(
     let fav_ctx = ctx.clone();
     let disconnect_ctx = ctx.clone();
     let serial_for_alias = serial.clone();
+    let alias_for_dialog = device.alias.clone().unwrap_or_default();
     let serial_for_fav = serial.clone();
     let serial_for_disconnect = serial.clone();
     // 快捷操作按钮组用（返工 R6）
@@ -345,7 +368,13 @@ fn device_card(
                         .icon(IconName::Pencil)
                         .label("重命名")
                         .on_click(move |_, window, cx| {
-                            open_alias_dialog(alias_ctx.clone(), serial_for_alias.clone(), window, cx);
+                            open_alias_dialog(
+                                alias_ctx.clone(),
+                                serial_for_alias.clone(),
+                                alias_for_dialog.clone(),
+                                window,
+                                cx,
+                            );
                         }),
                 )
                 .when(is_wireless, |this| {
@@ -614,11 +643,24 @@ fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// 重命名（设置别名）对话框。
-fn open_alias_dialog(ctx: PageContext, serial: String, window: &mut Window, cx: &mut App) {
-    tracing::info!("打开重命名对话框：{serial}");
-    let input_state =
-        cx.new(|cx| InputState::new(window, cx).placeholder("设备别名（留空清除）"));
+/// 重命名（设置别名）对话框。`current_alias` 为当前已保存别名（回填到输入框，
+/// 再次编辑在原名基础上修改，用户反馈修正）。
+fn open_alias_dialog(
+    ctx: PageContext,
+    serial: String,
+    current_alias: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    tracing::info!("打开重命名对话框：{serial}（当前别名：{current_alias:?}）");
+    let input_state = cx.new(|cx| {
+        let state = InputState::new(window, cx).placeholder("设备别名（留空清除）");
+        if current_alias.is_empty() {
+            state
+        } else {
+            state.default_value(current_alias)
+        }
+    });
     window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
         let input_state = input_state.clone();
         let ctx = ctx.clone();
