@@ -1447,12 +1447,15 @@ impl Render for LogcatView {
                         .child(row_list.size_full())
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
                         // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
-                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                        // 必须包一层 absolute + inset_0（原因同应用管理滚动条）。
                         .child(
-                            Scrollbar::vertical(&self.list)
-                                .id("logcat-vscroll")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.list)
+                                    .id("logcat-vscroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                         )
                         .into_any_element()
                 } else {
@@ -1473,12 +1476,15 @@ impl Render for LogcatView {
                         )
                         .when_some(empty_overlay, |this, overlay| this.child(overlay))
                         // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
-                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                        // 必须包一层 absolute + inset_0（原因同应用管理滚动条）。
                         .child(
-                            Scrollbar::vertical(&self.list)
-                                .id("logcat-vscroll")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.list)
+                                    .id("logcat-vscroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                         )
                         .into_any_element()
                 }

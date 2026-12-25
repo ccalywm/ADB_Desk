@@ -1272,12 +1272,17 @@ impl Render for AppsView {
                         .relative()
                         .child(app_list.size_full())
                         // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
-                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                        // 必须包一层 absolute + inset_0：Scrollbar 自身是 absolute
+                        // 宽高 100% 且无 inset，裸 div 父容器为 block 布局时静态位置
+                        // 会落在前一个占满高度的列表之后（右下角），只剩角落一小截。
                         .child(
-                            Scrollbar::vertical(&self.list_state)
-                                .id("apps-vscroll")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.list_state)
+                                    .id("apps-vscroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                         )
                         .on_drop(move |paths: &ExternalPaths, window, cx| {
                             let _ = weak_drop.update(cx, |view, cx| {

@@ -2890,6 +2890,24 @@ N2/N3 未开工（等 N1 真机验收后继续；N3 批量改 IP 方案须先与
 `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --all-targets` 总数
 39（与基线一致，本次改动零新增）。界面行为由用户验证。
 
+## 返工 R7 三次修正（2026-12-25，用户反馈：滚动条显示在右下角底部、一滑就消失）
+
+根因：七处虚拟列表把 `Scrollbar` 直接作为裸 `div()` 容器的子元素。gpui-pre 的
+`Scrollbar` 元素自身是 `position: absolute` + 宽高 100% 且无 inset；gpui 中裸
+`div()` 默认 `display: Block`（非 flex），block 布局下绝对定位子元素的静态
+位置落在前一个占满高度的列表之后（容器底部），滚动时滑块移出可视区被裁掉。
+gpui-component 的滚动容器用 `div().absolute().inset_0()` 包裹 `Scrollbar`
+（`scrollable.rs` 的 `render_scrollbar`）即为规避此问题；`List` 能直接放是因为
+其外层是 `v_flex().relative().size_full()`。
+
+修正：`file_manager.rs`（设备/本地两栏）、`apps.rs`、`device_info.rs`、
+`logcat.rs`（换行/非换行两分支）、`network_monitor.rs` 共七处统一改为
+`div().absolute().inset_0().child(Scrollbar::vertical(...))`。已记录 KI-034。
+
+**验证：** `cargo test --offline` 261/261 通过；`cargo build --offline` 通过且
+rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
+改动零新增）。界面行为由用户验证。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

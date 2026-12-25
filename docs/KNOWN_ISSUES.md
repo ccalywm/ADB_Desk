@@ -699,3 +699,28 @@
      `apply_detection` 静默回退到其他候选、无日志无提示，用户看不到任何
      变化。已补 `manual_rejected` 字段 + 设置页红色警告条 + apply 日志。
      **规则：用户显式操作后必须有可见反馈（成功/失败都要），静默回退等于 bug。**
+
+## KI-034 虚拟列表 Scrollbar 直接放裸 div 父容器 → 被布局到右下角只剩一小截
+
+- **记录日期：** 2026-12-25（返工 R7 三次修正，用户反馈「滚动条确实有，
+  但显示在右下角底部，一滑动就没有了」并附截图）
+- **问题描述：** 七处虚拟列表直接写
+  `div().relative().child(list).child(Scrollbar::vertical(&state).mode(Always).viewport_from_layout())`。
+  gpui-pre 的 `Scrollbar` 元素在 `request_layout` 里把自身样式设为
+  `position: absolute`、`width/height: 100%` 且 **不设置任何 inset**；
+  而 gpui 中裸 `div()` 的默认 `display` 是 `Block`（不是 flex！只有
+  `v_flex()/h_flex()/.flex()` 才是 flex）。在 block 布局里，绝对定位子
+  元素 auto inset 的静态位置落在前一个流内子元素之后（列表是
+  `size_full()` 占满整高），于是 Scrollbar 被摆到父容器底部；滚动时
+  滑块随偏移移出可视区被父级 `overflow_hidden` 裁掉，表现为「一滑就没了」。
+  在 flex 父容器里（如 gpui-component 的 `List`：`v_flex().relative().size_full()`）
+  绝对定位子元素的静态位置区是容器内容盒，直接放才是正确的——所以只看
+  `List` 源码照抄会踩坑。
+- **影响范围：** 所有把 `Scrollbar`（或任何「absolute + 100% 且无 inset」
+  的自定义 Element）直接挂在裸 `div()` 下的地方。返工 R7 七处均已修。
+- **当前状态：** 已修复——七处统一按 gpui-component `Scrollable::render_scrollbar`
+  的做法包一层 `div().absolute().inset_0()` 全尺寸包裹层，包裹层是唯一父级，
+  Scrollbar 的静态位置回到左上角、宽高 100% 铺满列表区。
+- **解决方案（纪律）：** `Scrollbar` 叠加到普通 `div()` 容器上时，必须包一层
+  `div().absolute().inset_0()`（与 gpui-component 一致）；或者把父容器改成
+  `v_flex()`/`.flex()`。不要依赖「父容器 `.relative()` 就够了」。

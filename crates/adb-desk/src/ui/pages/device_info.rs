@@ -937,12 +937,15 @@ impl Render for DeviceInfoView {
                     .relative()
                     .child(proc_list.size_full())
                     // 虚拟列表纵向滚动条（ListState 实现 ScrollbarHandle；
-                    // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                    // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                    // 必须包一层 absolute + inset_0（原因同应用管理滚动条）。
                     .child(
-                        Scrollbar::vertical(&self.list_state)
-                            .id("devinfo-proc-vscroll")
-                            .mode(ScrollbarMode::Always)
-                            .viewport_from_layout(),
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.list_state)
+                                .id("devinfo-proc-vscroll")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        ),
                     )
                     .when(process_count == 0, |this| {
                         this.child(

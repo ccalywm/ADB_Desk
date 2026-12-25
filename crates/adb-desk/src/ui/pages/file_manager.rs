@@ -2605,12 +2605,17 @@ impl Render for FileBrowser {
                         .relative()
                         .child(device_list)
                         // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧；
-                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                        // 必须包一层 absolute + inset_0：Scrollbar 元素自身是 absolute
+                        // 宽高 100% 且无 inset，裸 div 父容器是 block 布局，静态位置会落
+                        // 在前一个占满高度的列表之后（右下角），滚动条只剩角落一小截。
                         .child(
-                            Scrollbar::vertical(&self.device_list)
-                                .id("device-file-vscroll")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.device_list)
+                                    .id("device-file-vscroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                         )
                         // 外部文件拖入 → 上传
                         .on_drop(move |paths: &ExternalPaths, window, cx| {
@@ -3101,12 +3106,15 @@ impl Render for FileBrowser {
                         .relative()
                         .child(local_list)
                         // 虚拟列表滚动条（ListState 实现 ScrollbarHandle，叠加在列表右侧；
-                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）
+                        // Always 常驻显示——用户反馈自动隐藏时看不到滚动条）。
+                        // 必须包一层 absolute + inset_0（原因同设备栏滚动条）。
                         .child(
-                            Scrollbar::vertical(&self.local_list)
-                                .id("local-file-vscroll")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(&self.local_list)
+                                    .id("local-file-vscroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                         )
                         .on_drop(move |payload: &DeviceDragPayload, window, cx| {
                             let _ = weak_drop_device.update(cx, |b, cx| {
