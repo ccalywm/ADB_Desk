@@ -2990,6 +2990,57 @@ rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一�
 **验证（补充后）：** `cargo test --offline` 263/263 通过；`cargo build --offline`
 通过且 rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致。
 
+## 第十三阶段 N2 实现：打开 ADB + 自动连接（2026-12-25，D-048）
+
+用户确认设备类型映射后指示「开始 N2 阶段」。按 DEVELOPMENT_PLAN.md 第十三阶段
+N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb connect <IP>:5555`**。
+
+- **domain（`domain/udp_rescue.rs`）**：
+  - `ADB_DEFAULT_PORT = 5555`、`adb_connect_addr(ip)` 拼 `<IP>:5555`；
+  - `build_open_adb_packet(mac) -> Option<Vec<u8>>`：构造
+    `ACTIONCODE: MedicalRequestOpenAdb` / `CMD: MedicalServer` /
+    `PHYSICAL_ADDRESS: <MAC>`（真机行数核对 108 字节），MAC 原样回传不转换
+    冒号/短横线；MAC 为空/仅空白/含空白或控制字符返回 None 拒绝构造
+    （硬性安全规则：绝不发送空 MAC 写报文）；
+  - `is_open_adb_receipt(text)`：仅 `ACTIONCODE=MedicalRequestOpenAdb` +
+    `CMD=MedicalClient` 视为回执（过滤命令回环与其它命令回执；真机 76 字节
+    回执单测锁定）；移除 `action::OPEN_ADB` 的 `#[allow(dead_code)]`。
+- **service（`services/device_discovery.rs`）**：
+  - 新增 `OpenAdbStatus { Receipt, Timeout, Cancelled }` 与
+    `DiscoveryError::{EmptyMac, InvalidIp}`（Send 错误文案改为通用「发送 UDP
+    报文失败」）；
+  - `open_adb`（异步）/`open_adb_blocking`（同步，先校验并组包：空 MAC 与
+    非法 IP 在触碰 socket 前拒绝；单播设备 `ip:16666`，复用 UDP 16666
+    socket）；`run_open_adb`（可注入 socket 便于本地回环单测）：
+    每次尝试发送前清空积压旧报文 → 等待回执 1.5 秒（
+    `OPEN_ADB_ATTEMPT_WAIT`）→ 未收到则保证相邻发送间隔 ≥2 秒（
+    `OPEN_ADB_RETRY_INTERVAL`）再重试，最多 3 次（`OPEN_ADB_MAX_ATTEMPTS`）
+    → `Timeout`；收到回执立即 `Receipt` 不重发；等待期间 100ms 读超时循环
+    检查取消标志；新增 `BATCH_DEVICE_INTERVAL = 300ms` 供页面批量串行间隔。
+- **UI（`ui/pages/device_discovery.rs`）**：
+  - 行内新增「打开 ADB」按钮（非 Android 灰显 + tooltip「非 Android 设备，
+    不支持 ADB 操作」；发现中/操作中禁用并 tooltip 说明）；批量条新增
+    「打开 ADB（N）」（`danger`，仅已勾选 Android 设备，已自动跳过非 Android
+    台数提示）；
+  - 两者均经 AlertDialog `ButtonVariant::Danger` 二次确认：回显全部目标
+    （名称/类型/IP/MAC）与全部参数（ACTIONCODE / CMD / PHYSICAL_ADDRESS /
+    自动连接地址）及重试节奏；确认后串行逐台执行（相邻间隔 300ms）；
+  - 收到回执后经 `AdbService::connect` 自动连接 `<IP>:5555`（最多 3 次、
+    间隔 1 秒；失败保留 ADB 原始输出并附中文解释）；逐台结果回写列表行
+    （打开中 / 连接中 / 已打开并连接 / 失败原因 / 已取消 + 转圈），发送、
+    逐台结果与汇总全部写 operation_log；
+  - 发现与打开 ADB 共用 UDP socket 故互斥（一方进行中禁用另一方）；
+    「取消操作」与离页 `deactivate` 均置位取消标志并按代际号丢弃旧结果；
+  - `ui/root.rs` 创建页面时传入 `self.adb.clone()`。
+- **测试**：新增 8 个单测（总 271/271）：报文格式与空 MAC 拒绝、回执判定与
+  方向过滤、连接地址固定 5555、回执成功不重发、首次超时按间隔重试第二次
+  成功、重试耗尽超时且恰好 3 次、空 MAC/非法 IP 在触碰 socket 前拒绝、
+  取消置位立即结束且不发送。
+- **验证：** `cargo test --offline` 271/271 通过（3 条既有 non_snake_case
+  测试名警告与基线一致）；`cargo build --offline` 通过且 rustc 零警告；
+  `cargo clippy --offline --all-targets` 警告数 23 bin / 38 test 与基线一致
+  （本次改动零新增）。N2 真机验证（需 adb 关闭状态的设备）由用户执行。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -3022,23 +3073,27 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**第十三阶段「设备发现与 UDP 救援」（模块 M）已恢复（用户 2026-12-25
-指示「第十三阶段可以继续了」）**。N1 编码完成并已按用户要求修正设备类型
-展示与 Android 判定（见上方「第十三阶段 N1 修正」和 D-047）；当前在
-Windows 开发机等待用户真机验证 N1（发现列表、类型中文名展示、pda 可勾选、
-非 Android 灰显、批量选择条），验收通过后进入 N2（OPEN_ADB + 自动 adb
-connect）。N1 编码期间的已知环境问题：此前 macOS 机器 UDP 16666 被僵尸
-套接字占用，Windows 机器需确认防火墙允许 UDP 16666 入站。
+**第十三阶段「设备发现与 UDP 救援」（模块 M）N2 编码已完成，等待用户真机
+验证（N2 实现见上方「第十三阶段 N2 实现」和 D-048）**。用户 2026-12-25
+确认设备类型映射后指示「开始 N2 阶段」，已完成 OPEN_ADB（单个 + 批量）
++ 自动 `adb connect <IP>:5555`（见 D-048）；N1 的设备类型展示与 Android
+判定修正（D-047）保持。验收通过并获用户确认后再进入 N3（改 IP + 重启；
+**UPDATE_IP 批量方案实现前须先与用户确认**：基准 IP+递增逐台预览 vs
+禁用批量）。N1/N2 编码期间的已知环境问题：此前 macOS 机器 UDP 16666 被
+僵尸套接字占用，Windows 机器需确认防火墙允许 UDP 16666 入站。
 
 - 返工 R6 阶段 1~4 已全部完成（阶段 4 由用户验收通过后启动第十三阶段）。
 - 第十三阶段里程碑（D-042）：N1 设备发现（**已完成编码+类型展示修正，待
-  用户真机验证**）→ N2 打开 ADB + 自动连接 → N3 改 IP + 重启（均必然重启
-  设备；**UPDATE_IP 批量方案实现前须与用户确认**：基准 IP+递增逐台预览
-  vs 禁用批量）→ N4 下发平台信息默认不做（待用户明确要求）。
+  用户真机验证**）→ N2 打开 ADB + 自动连接（**已完成编码，待用户真机
+  验证**）→ N3 改 IP + 重启（均必然重启设备；**UPDATE_IP 批量方案实现前
+  须与用户确认**：基准 IP+递增逐台预览 vs 禁用批量）→ N4 下发平台信息
+  默认不做（待用户明确要求）。
 - 返工 R7 四次修正（滚动条包裹层、内存泄漏修复等）均已完成，滚动条用户已
   确认正常；内存泄漏用户持续观察，有其他问题另行反馈。
 - 仍待用户补测的协议未知项：`openADBStartTimer` 是否限时自动关闭 adb
-  须在 **adb 处于关闭状态**的设备上实测（影响 N2 救援窗口 UX）。
+  须在 **adb 处于关闭状态**的设备上实测（N2 收到回执后会立即自动
+  `adb connect`，若存在限时自动关 adb 需据实测结果再评估 UX；此项须在
+  adb 关闭状态的设备上验证 N2 完整救援链路）。
 - 用户验证清单与结果待用户反馈后回填本文件。
 
 - 历史进度：R5 九点已验收通过；返工 R6 四个阶段全部完成（阶段 1 验收通过，
@@ -3047,8 +3102,9 @@ connect）。N1 编码期间的已知环境问题：此前 macOS 机器 UDP 1666
   方向判别（CMD 区分）、四里程碑拆分（N1 发现 / N2 开 adb / N3 改 IP+重启 /
   N4 平台信息默认不做）、合规与风险提示见 DEVELOPMENT_PLAN.md 第十三阶段；
   模块归属 D-042、非 Android 灰显与批量操作安全规则 D-043、N1 实现决策
-  D-046。**N1 协议验证完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」
-  章节**（FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
+  D-046、类型展示与 Android 判定修订 D-047、N2 实现决策 D-048。**N1 协议
+  验证完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」章节**
+  （FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
 - N3 改 IP/重启会真实重启医疗终端，须在用户在场时实测；N2 前须在 adb
   关闭的设备上补测 `openADBStartTimer` 是否限时自动关 adb。
 - Linux 运行时行为（R6 阶段 1 遗留）与 macOS 跨平台验证（第八/九/十阶段

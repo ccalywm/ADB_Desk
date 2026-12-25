@@ -1283,12 +1283,16 @@ impl Root {
                 view.update(cx, |view, cx| view.sync_serial(serial, cx));
             }
         }
-        // 设备发现页（第十三阶段 N1，模块 M）：懒创建；进页不自动发送发现
-        // 报文（合规约束：绝不静默发送，须用户显式点击「开始发现」）
+        // 设备发现页（第十三阶段 N1/N2，模块 M）：懒创建；进页不自动发送发现
+        // 报文、不自动下发写操作（合规约束：绝不静默发送，须用户显式点击
+        // 「开始发现」或「打开 ADB」并二次确认）
         if module == ModulePage::DeviceDiscovery && self.device_discovery_view.is_none() {
             let devices = self.device_service.clone();
+            let adb = self.adb.clone();
             let view = cx.new(|cx| {
-                crate::ui::pages::device_discovery::DeviceDiscoveryView::new(devices, window, cx)
+                crate::ui::pages::device_discovery::DeviceDiscoveryView::new(
+                    devices, adb, window, cx,
+                )
             });
             self.device_discovery_view = Some(view);
         }

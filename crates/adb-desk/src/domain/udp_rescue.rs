@@ -1,4 +1,4 @@
-// 设备发现与 UDP 救援域模型（第十三阶段 N1，D-042/D-043）。
+// 设备发现与 UDP 救援域模型（第十三阶段 N1/N2，D-042/D-043/D-048）。
 // 纯函数，无 gpui 依赖，可独立单元测试。
 //
 // 协议来源（禁止凭记忆修改，改动前必须对照 DEVELOPMENT_PLAN.md 第十三阶段
@@ -6,7 +6,7 @@
 // - 反编译 `com.itc.basemodule.receiver.UdpBroadcastThread` + 用户提供
 //   `com.itc.basemodule.constants.UDP` 常量类；
 // - 2026-12-24 真机脚本实证（桌面 172.16.14.212 ↔ 设备 172.16.14.9:5555，
-//   FIND_DEVICE 85 字节请求 → 383 字节响应；OPEN_ADB 76 字节回执）。
+//   FIND_DEVICE 85 字节请求 → 383 字节响应；OPEN_ADB 108 字节请求 → 76 字节回执）。
 //
 // 关键陷阱（实现时逐条遵守）：
 // 1. 命令与响应共用同一个 ACTIONCODE，方向**只看 CMD 字段**：
@@ -31,7 +31,6 @@ pub mod action {
     /// 发现设备（FIND_DEVICE，只读，不重启设备）
     pub const FIND_DEVICE: &str = "MedicalRequestNet";
     /// 打开 ADB（OPEN_ADB，N2 实现；回执后调 openADBStartTimer）
-    #[allow(dead_code)]
     pub const OPEN_ADB: &str = "MedicalRequestOpenAdb";
     /// 修改 IP（UPDATE_IP，N3 实现；必然重启设备）
     #[allow(dead_code)]
@@ -148,6 +147,52 @@ pub fn build_find_device_packet() -> Vec<u8> {
         &[("CMD", cmd::SERVER), ("DEVICE_TYPE", "ANY")],
     )
     .into_bytes()
+}
+
+/// ADB 网络调试默认端口（`adb connect <IP_0>:5555`）。
+pub const ADB_DEFAULT_PORT: u16 = 5555;
+
+/// 构造 `adb connect` 目标地址 `<IP_0>:5555`。
+pub fn adb_connect_addr(ip: &str) -> String {
+    format!("{}:{}", ip.trim(), ADB_DEFAULT_PORT)
+}
+
+/// 构造 OPEN_ADB 打开 ADB 报文（N2，真机实证请求 108 字节、回执 76 字节）：
+/// ```
+/// ITC/1.1 200 OK\r\n
+/// ACTIONCODE: MedicalRequestOpenAdb\r\n
+/// CMD: MedicalServer\r\n
+/// PHYSICAL_ADDRESS: <MAC>\r\n
+/// ```
+/// 硬性安全规则：
+/// - `PHYSICAL_ADDRESS` 必须显式携带，且**原样回传** FIND_DEVICE 响应中的
+///   `PHYSICAL_ADDRESS_0`（不自行转换冒号/短横线：设备内部做 `:`→`-` 归一后
+///   比对，原样回传最稳妥）；
+/// - MAC 为空、仅空白或含空白/控制字符时**拒绝构造**（返回 None）——
+///   缺字段会让设备端 NPE 重启监听线程（约 2 秒空窗），且任何写操作都
+///   绝不允许发送无目标 MAC 的报文（D-043 硬性安全规则）。
+pub fn build_open_adb_packet(mac: &str) -> Option<Vec<u8>> {
+    let mac = mac.trim();
+    if mac.is_empty() || mac.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(
+        build_message(
+            action::OPEN_ADB,
+            &[("CMD", cmd::SERVER), ("PHYSICAL_ADDRESS", mac)],
+        )
+        .into_bytes(),
+    )
+}
+
+/// 判断报文是否为 OPEN_ADB 设备回执（真机实证 76 字节）：
+/// `ACTIONCODE: MedicalRequestOpenAdb` + `CMD: MedicalClient` + `END`。
+/// 方向过滤同发现响应：桌面自己下发的命令（`CMD: MedicalServer`）回环不算回执。
+pub fn is_open_adb_receipt(text: &str) -> bool {
+    let Some(message) = parse_itc_message(text) else {
+        return false;
+    };
+    message.action_code() == Some(action::OPEN_ADB) && message.cmd() == Some(cmd::CLIENT)
 }
 
 /// 芯片类型兜底判定结果（仅用于未登记 `DEVICE_TYPE` 时判断是否明确非 Android）。
@@ -693,5 +738,57 @@ GARBAGE: 1\n";
         assert_eq!(classify_platform("new_device", "rk3568_11"), PlatformKind::Android);
         assert_eq!(classify_platform("new_device", ""), PlatformKind::Android);
         assert_eq!(classify_platform("", ""), PlatformKind::Android);
+    }
+
+    #[test]
+    fn 打开adb包格式与空mac拒绝() {
+        let packet = build_open_adb_packet("42-4C-45-fc-23-63").expect("有效 MAC 应可构造报文");
+        // 实测长度：16 + 35 + 20 + 37 = 108 字节
+        assert_eq!(packet.len(), 108);
+        let text = String::from_utf8(packet).unwrap();
+        assert_eq!(
+            text,
+            "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestOpenAdb\r\n\
+CMD: MedicalServer\r\n\
+PHYSICAL_ADDRESS: 42-4C-45-fc-23-63\r\n"
+        );
+        // 第 2 行（index 1）必须是 ACTIONCODE（设备端解析循环固定读该下标）
+        assert!(text.split("\r\n").nth(1).unwrap().starts_with("ACTIONCODE: "));
+        // 原样回传：冒号形态 MAC 不做冒号/短横线归一转换
+        let colon =
+            String::from_utf8(build_open_adb_packet(" aa:bb:cc:dd:ee:ff ").unwrap()).unwrap();
+        assert!(colon.contains("PHYSICAL_ADDRESS: aa:bb:cc:dd:ee:ff\r\n"));
+        // 硬性安全规则：空 MAC / 空白 / 含换行或空白控制字符一律拒绝构造
+        assert!(build_open_adb_packet("").is_none());
+        assert!(build_open_adb_packet("   ").is_none());
+        assert!(build_open_adb_packet("42-4C-45\r\nCMD: MedicalServer").is_none());
+        assert!(build_open_adb_packet("42 4C 45").is_none());
+    }
+
+    #[test]
+    fn 打开adb回执判定与方向过滤() {
+        // 真机实证 76 字节回执
+        let receipt = "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestOpenAdb\r\n\
+CMD: MedicalClient\r\n\
+END\r\n";
+        assert_eq!(receipt.len(), 76);
+        assert!(is_open_adb_receipt(receipt));
+        // 桌面自己下发的命令（CMD: MedicalServer）回环不算回执
+        let request =
+            String::from_utf8(build_open_adb_packet("42-4C-45-fc-23-63").unwrap()).unwrap();
+        assert!(!is_open_adb_receipt(&request));
+        // 其它命令回执不是 OPEN_ADB 回执
+        let discovery = "ITC/1.1 200 OK\r\nACTIONCODE: MedicalRequestNet\r\nCMD: MedicalClient\r\nEND";
+        assert!(!is_open_adb_receipt(discovery));
+        assert!(!is_open_adb_receipt("garbage"));
+        assert!(!is_open_adb_receipt(""));
+    }
+
+    #[test]
+    fn adb连接地址固定5555端口() {
+        assert_eq!(adb_connect_addr("172.16.14.9"), "172.16.14.9:5555");
+        assert_eq!(adb_connect_addr(" 172.16.14.9 "), "172.16.14.9:5555");
     }
 }

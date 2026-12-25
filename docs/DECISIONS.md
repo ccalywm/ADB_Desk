@@ -1359,3 +1359,76 @@
   `services/device_discovery.rs`（测试断言）、`docs/DEVELOPMENT_PLAN.md`
   （判定方式/验收标准/风险 ⑦）。真机 N1 验收清单同步要求核对类型展示与
   pda/非 Android 勾选行为。
+
+## D-048 设备发现 N2 实现决策（OPEN_ADB + 自动 adb connect）
+
+- **日期：** 2026-12-25（用户确认设备类型映射后指示「开始 N2 阶段」）
+- **问题：** 落地 OPEN_ADB 写操作（单个 + 批量）与自动 `adb connect` 时需确定：
+  报文与回执形态、安全拒绝边界、重试与串行节奏、回执归属判定、自动连接
+  重试策略、UI 二次确认与互斥/取消语义。
+- **决定：**
+  1. **报文与回执（domain 纯函数）**：
+     - `build_open_adb_packet(mac) -> Option<Vec<u8>>` 构造
+       `ACTIONCODE: MedicalRequestOpenAdb` + `CMD: MedicalServer` +
+       `PHYSICAL_ADDRESS: <MAC>`（真机请求 108 字节）；MAC **原样回传**
+       `PHYSICAL_ADDRESS_0`（不做冒号/短横线转换，设备内部归一后比对）；
+       MAC 为空/仅空白/含空白或控制字符时**返回 None 拒绝构造**（硬性安全
+       规则：绝不允许写操作发送无目标 MAC 的报文，单测锁定）；
+     - `is_open_adb_receipt(text)`：仅 `ACTIONCODE=MedicalRequestOpenAdb`
+       且 `CMD=MedicalClient` 视为回执（桌面命令回环 `MedicalServer`、
+       其它命令回执、畸形包一律忽略）；真机回执 76 字节单测锁定；
+     - `adb_connect_addr(ip)` 固定拼 `<IP>:5555`（`ADB_DEFAULT_PORT`）。
+  2. **服务层（`DeviceDiscoveryService`）**：
+     - `open_adb` / `open_adb_blocking`：先校验并组包（空 MAC 在触碰
+       socket 前返回 `DiscoveryError::EmptyMac`；非法 IP 返回
+       `DiscoveryError::InvalidIp`）→ 复用同一 UDP 16666 socket →
+       **单播**发往设备 `ip:16666` → 等待回执；返回
+       `OpenAdbStatus::{Receipt, Timeout, Cancelled}`；
+     - **重试参数按文档硬性要求**：最多 3 次尝试（首试 + 2 次重试），
+       单次等待回执 1.5 秒（`OPEN_ADB_ATTEMPT_WAIT`），未收到回执时
+       保证距上次发送 **≥2 秒**（`OPEN_ADB_RETRY_INTERVAL`，设备端畸形包
+       NPE 重启监听线程约 2 秒空窗）再重发；收到回执立即返回、不重发；
+     - 每次尝试前清空积压旧报文（`drain_pending`），避免上一轮发现响应
+       或迟到回执被误判为本轮回执；等待期间以 100ms 读超时循环检查取消；
+     - **回执归属**：批量由 UI 层**串行逐台**下发（收到当前台回执/超时才
+       处理下一台），故窗口内收到的匹配回执归属当前目标；不校验来源 IP
+       （设备回执经广播发往 16666，来源可能因多网卡变化，串行已消除歧义）。
+  3. **自动 `adb connect`（UI 层经 AdbService，全部 ADB 走服务封装）**：
+     收到回执后立即 `adb connect <IP>:5555`；因刚开启 adb 时 adbd 可能需
+     片刻才监听 5555，失败时短暂重试（最多 3 次、间隔 1 秒，可取消）；
+     成功/失败均保留 ADB 原始输出并按 `connect_failure_explain` 给出中文
+     解释；`DeviceService` 的 track-devices 自动推送新设备上线（页面
+     「ADB 已在线」标记随订阅刷新）。
+  4. **批量节奏**：UI 层串行逐台执行，相邻两台之间间隔
+     `BATCH_DEVICE_INTERVAL = 300ms`（可被取消打断）；单台完成后立即回写
+     该台结果，不必等整批结束。
+  5. **UI 二次确认与安全边界**：
+     - 行内「打开 ADB」与批量条「打开 ADB（N）」均打开 AlertDialog
+       （`ButtonVariant::Danger`），回显全部目标（名称/类型/IP/MAC）与
+       全部下发参数（ACTIONCODE / CMD / PHYSICAL_ADDRESS / 自动连接地址）
+       及重试节奏；未确认绝不发送；发送与逐台结果、汇总全部写
+       operation_log；
+     - 非 Android 设备按钮灰显 disabled + tooltip「非 Android 设备，不支持
+       ADB 操作」（行内按钮始终展示、灰显不隐藏，延续 D-043）；非 Android
+       设备不可勾选，批量确认框提示已自动跳过台数；
+     - **互斥**：发现与打开 ADB 共用同一 UDP 套接字，发现中禁用「打开 ADB」、
+       打开 ADB 中禁用「开始发现」，避免互相抢读报文；
+     - 支持「取消操作」与离页 `deactivate`（取消标志 + 代际号，旧任务结果
+       丢弃；离页时清空逐台结果）；每台在列表行回显进度/结果（打开中/
+       连接中/成功/失败原因/已取消）并带转圈。
+  6. **数据模型**：页面 `op_status: HashMap<MAC 归一, DeviceOpenState>`
+     逐台独立记录结果；`DeviceOpenState = Opening | Connecting |
+     Connected(detail) | Failed(reason) | Cancelled`。
+- **原因：** 严格遵循 D-043 硬性安全规则（空 MAC 绝不发送）与批量节奏要求；
+  回执归属用串行发送保证简单可靠；自动连接无需用户二次操作即可回到常规
+  ADB 流程（D-042 N2 目标）；UI 层集中做互斥/取消/日志，服务层保持可注入
+  socket 的纯阻塞实现便于单测。
+- **影响：** `domain/udp_rescue.rs`（`build_open_adb_packet`、
+  `is_open_adb_receipt`、`adb_connect_addr`、`ADB_DEFAULT_PORT` + 单测）、
+  `services/device_discovery.rs`（`OpenAdbStatus`、`DiscoveryError::EmptyMac`
+  /`InvalidIp`、`open_adb`/`open_adb_blocking`/`run_open_adb`、重试与批量
+  间隔常量 + 回环单测）、`ui/pages/device_discovery.rs`（行内/批量按钮、
+  Danger 二次确认、自动连接、逐台结果回写、取消与互斥）、`ui/root.rs`
+  （创建时传入 `AdbService`）。单测 271/271（新增 8：报文格式/空 MAC 拒绝、
+  回执判定/方向过滤、连接地址、回执成功不重发、重试间隔与第二次成功、
+  重试耗尽超时、空 MAC/非法 IP 拒绝、取消不发送）。

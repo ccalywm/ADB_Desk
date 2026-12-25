@@ -1,4 +1,4 @@
-// 模块 M：设备发现与 UDP 救援（第十三阶段 N1，D-042/D-043）。
+// 模块 M：设备发现与 UDP 救援（第十三阶段 N1/N2，D-042/D-043/D-047/D-048）。
 //
 // 形态与 Logcat/设备信息一致（D-014）：实体页面，Root 在 set_module 事件
 // 上下文懒创建（KI-012）。
@@ -14,46 +14,159 @@
 //   平台判定以 DEVICE_TYPE 为准（用户 2026-12-25 确认：除明确非 Android
 //   的类型外均为 Android，pda 也是 Android）；
 // - 批量选择：复选框多选 + 全选/清空 + 已选台数 + 已跳过非 Android 台数提示
-//   （复用应用管理页批量卸载的交互模式；批量下发操作属 N2/N3）；
+//   （复用应用管理页批量卸载的交互模式）；
 // - 能力边界与风险常驻提示（合规约束）。
+//
+// N2 范围（打开 ADB OPEN_ADB + 自动连接，单个 + 批量）：
+// - 行内「打开 ADB」按钮 + 批量条「打开 ADB（N）」：均经 AlertDialog Danger
+//   二次确认（列出目标设备名称/类型/IP/MAC 与全部下发参数），绝不静默发送；
+// - 确认后串行逐台下发 OPEN_ADB（带各自目标 MAC，单播设备 ip:16666）→
+//   收到 `MedicalRequestOpenAdb` + `CMD: MedicalClient` 回执 → 自动
+//   `adb connect <IP>:5555`（经 AdbService，短暂重试）→ 逐台结果回写列表行
+//   并写 operation_log（复用设备发现服务 / 批量间隔 300ms）；
+// - 非 Android 设备按钮灰显 + tooltip（不可操作）；发现与打开 ADB 共用 UDP
+//   套接字，故二者互斥（一方进行中时另一方禁用）；
+// - 支持取消操作与离页中止（取消标志 + 代际号丢弃旧结果）。
 //
 // 渲染纪律（KI-011/012/014/019/025/031）：渲染期只读自身字段与下游
 // devices 实体；对话框在同步事件回调打开；异步结果经 update_in 回投；
 // 布局只用 v_flex/h_flex；滚动容器 flex_1 + min_h_0。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, div, px,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::device::DeviceState;
-use crate::domain::udp_rescue::DiscoveredDevice;
+use crate::domain::udp_rescue::{adb_connect_addr, DiscoveredDevice};
+use crate::services::adb::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
 use crate::services::device_discovery::{
-    DeviceDiscoveryService, DEFAULT_COLLECT_WINDOW,
+    BATCH_DEVICE_INTERVAL, DEFAULT_COLLECT_WINDOW, DeviceDiscoveryService, OPEN_ADB_ATTEMPT_WAIT,
+    OPEN_ADB_MAX_ATTEMPTS, OPEN_ADB_RETRY_INTERVAL, OpenAdbStatus,
 };
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::operation_log::{self, OpLogLevel};
+
+/// 收到 OPEN_ADB 回执后自动 `adb connect` 的最大尝试次数（刚开启 adb 时
+/// adbd 可能需片刻才监听 5555，失败时短暂重试）。
+const ADB_CONNECT_ATTEMPTS: u32 = 3;
+/// 自动 `adb connect` 重试间隔。
+const ADB_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 单台设备的 N2 操作（OPEN_ADB + 自动连接）进度/结果（回写到列表行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceOpenState {
+    /// 正在下发 OPEN_ADB / 等待设备回执
+    Opening,
+    /// 已收到回执，正在 adb connect
+    Connecting,
+    /// 成功：收到回执且 adb connect 成功（携带 adb 原始成功输出）
+    Connected(String),
+    /// 失败：回执超时、发送失败或 adb connect 失败（中文原因）
+    Failed(String),
+    /// 用户取消 / 离页中止
+    Cancelled,
+}
+
+impl DeviceOpenState {
+    /// 是否仍在执行中（行内转圈）。
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Opening | Self::Connecting)
+    }
+
+    /// 行内结果文案。
+    fn label(&self) -> String {
+        match self {
+            Self::Opening => "正在打开 ADB（等待设备回执）…".to_string(),
+            Self::Connecting => "已收到回执，正在自动 adb connect…".to_string(),
+            Self::Connected(detail) => format!("已打开 ADB 并连接：{detail}"),
+            Self::Failed(reason) => format!("失败：{reason}"),
+            Self::Cancelled => "已取消".to_string(),
+        }
+    }
+}
+
+/// 设备名称展示文本（空名称回退占位）。
+fn device_display_name(device: &DiscoveredDevice) -> String {
+    if device.name.trim().is_empty() {
+        "（未命名设备）".to_string()
+    } else {
+        device.name.clone()
+    }
+}
+
+/// 收到 OPEN_ADB 回执后自动连接 ADB（`adb connect <IP>:5555`）。
+/// 刚开启 adb 时 adbd 可能需片刻才监听 5555，失败时短暂重试（最多
+/// ADB_CONNECT_ATTEMPTS 次，间隔 ADB_CONNECT_RETRY_INTERVAL，可被取消）。
+/// 返回 Ok(adb 原始成功输出) 或 Err(中文失败原因，保留 ADB 原始输出)。
+async fn connect_adb_with_retry(
+    adb: &AdbService,
+    host_port: &str,
+    cancel: &Arc<AtomicBool>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=ADB_CONNECT_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".to_string());
+        }
+        match adb.connect(host_port).await {
+            Ok(output) => {
+                // 不同 adb 版本成功/失败信息所在流不一致，取非空流
+                let raw = if output.stdout.trim().is_empty() {
+                    output.stderr.trim().to_string()
+                } else {
+                    output.stdout.trim().to_string()
+                };
+                if let Some(explain) = connect_failure_explain(&raw) {
+                    last_err = format!("{explain}（ADB 原始输出：{raw}）");
+                } else if raw.is_empty() {
+                    return Ok(format!("已连接 {host_port}"));
+                } else {
+                    return Ok(raw);
+                }
+            }
+            Err(err) => {
+                last_err = match err {
+                    AdbError::Timeout { .. } => {
+                        format!("连接超时：{host_port} 在 {CONNECT_TIMEOUT_SECS} 秒内无响应")
+                    }
+                    other => format!("{other}"),
+                };
+            }
+        }
+        if attempt < ADB_CONNECT_ATTEMPTS {
+            executor.timer(ADB_CONNECT_RETRY_INTERVAL).await;
+        }
+    }
+    Err(last_err)
+}
 
 /// 页面实体：设备发现。
 pub struct DeviceDiscoveryView {
     /// 设备发现服务（Clone 共享同一个复用 UDP 套接字，跨轮次不重新 bind）
     service: DeviceDiscoveryService,
+    /// ADB 服务（N2：收到回执后自动 adb connect，统一经 AdbService）
+    adb: AdbService,
     /// ADB 设备服务（仅读取在线状态作辅助标记，不作灰显依据，D-043）
     devices: Entity<DeviceService>,
     /// 发现到的设备（按 MAC 去重，保持首次出现顺序）
@@ -66,6 +179,16 @@ pub struct DeviceDiscoveryView {
     generation: u64,
     /// 当前发现任务的取消标志（取消/离页时置位，socket 收集循环尽快退出）
     cancel_flag: Option<Arc<AtomicBool>>,
+    /// N2 操作进行中（OPEN_ADB + 自动 adb connect，串行逐台）
+    opening: bool,
+    /// N2 操作代际号（离页/重新发起时递增，旧任务结果自行丢弃）
+    op_generation: u64,
+    /// 当前 N2 操作的取消标志（取消操作/离页时置位，串行循环尽快退出）
+    op_cancel: Option<Arc<AtomicBool>>,
+    /// N2 当前进度文案
+    op_progress: Option<SharedString>,
+    /// 逐台 N2 结果（键 = MAC 归一）
+    op_status: HashMap<String, DeviceOpenState>,
     /// 可选单播目标 IP（留空 = 受限广播 255.255.255.255）
     ip_input: Entity<InputState>,
     /// 最近一次状态提示（中文）
@@ -77,9 +200,10 @@ pub struct DeviceDiscoveryView {
 
 impl DeviceDiscoveryView {
     /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
-    /// 进页不自动发送发现报文（合规：绝不静默发送，须用户显式点击）。
+    /// 进页不自动发送发现报文、不自动下发写操作（合规：绝不静默发送）。
     pub fn new(
         devices: Entity<DeviceService>,
+        adb: AdbService,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -90,12 +214,18 @@ impl DeviceDiscoveryView {
         });
         let mut view = Self {
             service: DeviceDiscoveryService::new(),
+            adb,
             devices: devices.clone(),
             discovered: Vec::new(),
             checked: HashSet::new(),
             scanning: false,
             generation: 0,
             cancel_flag: None,
+            opening: false,
+            op_generation: 0,
+            op_cancel: None,
+            op_progress: None,
+            op_status: HashMap::new(),
             ip_input,
             status: None,
             error: None,
@@ -109,8 +239,8 @@ impl DeviceDiscoveryView {
         view
     }
 
-    /// 离开页面（Root set_module 调用）：取消进行中的发现并丢弃其结果
-    /// （约束 3.4-9：非当前页面不采集数据；socket 在收集循环退出后释放）。
+    /// 离开页面（Root set_module 调用）：取消进行中的发现/打开 ADB 并丢弃
+    /// 其结果（约束 3.4-9：非当前页面不采集数据）。
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = self.cancel_flag.take() {
             flag.store(true, Ordering::Relaxed);
@@ -120,11 +250,29 @@ impl DeviceDiscoveryView {
             self.scanning = false;
             self.status = Some("已离开页面，发现已取消".into());
         }
+        if let Some(flag) = self.op_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.op_generation += 1;
+        if self.opening {
+            self.opening = false;
+            self.op_progress = None;
+            self.op_status.clear();
+            self.status = Some("已离开页面，打开 ADB 操作已取消".into());
+        }
         cx.notify();
     }
 
     /// 发起一次设备发现（用户显式点击触发）。
     fn start_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "正在打开 ADB，请等待完成或取消后再开始发现",
+            );
+            return;
+        }
         let raw = self.ip_input.read(cx).value().trim().to_string();
         let target = if raw.is_empty() {
             DeviceDiscoveryService::broadcast_target()
@@ -197,6 +345,10 @@ impl DeviceDiscoveryView {
                                 .iter()
                                 .any(|d| d.dedup_key() == *key && d.is_operable())
                         });
+                        // N2 逐台结果只保留仍在列表中的设备（防陈旧结果残留）
+                        view.op_status.retain(|key, _| {
+                            discovered.iter().any(|d| d.dedup_key() == *key)
+                        });
                         let summary = if was_cancelled {
                             format!("已取消发现（已收集 {count} 台）")
                         } else if non_android > 0 {
@@ -257,6 +409,477 @@ impl DeviceDiscoveryView {
         }
         cx.notify();
     }
+
+    /// 检查是否允许发起 N2 操作：发现与打开 ADB 共用 UDP 套接字，须互斥
+    /// （一方进行中时另一方禁用并提示）。
+    fn open_adb_blocked(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.scanning {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "正在发现设备，请等待发现结束或取消后再打开 ADB",
+            );
+            return true;
+        }
+        if self.opening {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "已有打开 ADB 操作进行中，请等待完成或取消",
+            );
+            return true;
+        }
+        false
+    }
+
+    /// 单台设备「打开 ADB」二次确认（约束 3.5-2 / D-042：AlertDialog Danger
+    /// 列出目标设备与全部下发参数；绝不静默发送，KI-019 同步回调打开）。
+    fn confirm_open_adb_single(
+        &mut self,
+        device: DiscoveredDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !device.is_operable() {
+            operation_log::notify_warn(window, cx, "非 Android 设备，不支持 ADB 操作");
+            return;
+        }
+        if self.open_adb_blocked(window, cx) {
+            return;
+        }
+        if device.mac.trim().is_empty() {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "目标 MAC 为空，已拒绝发送（写操作必须显式携带目标 MAC）",
+            );
+            return;
+        }
+        let this = cx.weak_entity();
+        let device_for_ok = device.clone();
+        let mac = device.mac.trim().to_string();
+        let connect_addr = adb_connect_addr(&device.ip);
+        let name = device_display_name(&device);
+        let type_label = device.type_label();
+        let ip = device.ip.clone();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
+            let danger = cx.theme().danger;
+            let this = this.clone();
+            let device_for_ok = device_for_ok.clone();
+            alert
+                .title("打开设备 ADB 并自动连接？")
+                .width(px(560.))
+                .child(
+                    Label::new(
+                        "将通过 ITC UDP 协议向该设备下发 OPEN_ADB 命令开启网络调试端口（5555），随后自动执行 adb connect。该操作不重启设备；协议无鉴权，请确认目标无误。",
+                    )
+                    .text_sm()
+                    .text_color(danger),
+                )
+                .description(format!(
+                    "目标设备：{name}\n类型：{type_label}\nIP：{ip}\nMAC：{mac}\n\n下发参数：ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer，PHYSICAL_ADDRESS={mac}\n自动连接：adb connect {connect_addr}"
+                ))
+                .show_cancel(true)
+                .ok_text("确认打开 ADB")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let this = this.clone();
+                    let device = device_for_ok.clone();
+                    let _ = this.update(cx, |view, cx| {
+                        view.execute_open_adb(vec![device], cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 批量「打开 ADB」二次确认（D-043：仅勾选的可操作设备；逐台回显目标与
+    /// 全部参数，非 Android 自动跳过）。
+    fn confirm_open_adb_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_adb_blocked(window, cx) {
+            return;
+        }
+        let targets: Vec<DiscoveredDevice> = self
+            .discovered
+            .iter()
+            .filter(|d| d.is_operable() && self.checked.contains(&d.dedup_key()))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            operation_log::notify_warn(window, cx, "请先勾选要打开 ADB 的设备");
+            return;
+        }
+        // 防御：任一目标 MAC 为空即整批拒绝（绝不发送空 MAC 写报文）
+        if targets.iter().any(|d| d.mac.trim().is_empty()) {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "存在 MAC 为空的目标设备，已拒绝发送（写操作必须显式携带目标 MAC）",
+            );
+            return;
+        }
+        let count = targets.len();
+        let non_android = self.discovered.iter().filter(|d| !d.is_operable()).count();
+        let mut lines = String::new();
+        for (ix, device) in targets.iter().enumerate() {
+            lines.push_str(&format!(
+                "{}. {}（{}） IP {} MAC {}\n   下发 PHYSICAL_ADDRESS={}，自动 adb connect {}\n",
+                ix + 1,
+                device_display_name(device),
+                device.type_label(),
+                device.ip,
+                device.mac,
+                device.mac,
+                adb_connect_addr(&device.ip),
+            ));
+        }
+        let skip_note = if non_android > 0 {
+            format!("\n非 Android 设备（{non_android} 台）不支持 ADB 操作，已自动跳过。")
+        } else {
+            String::new()
+        };
+        let description = format!(
+            "将按顺序逐台下发（相邻设备间隔 ≥{}ms；单台最多尝试 {} 次、每次等待 {}ms、重试间隔 ≥{}ms），收到回执后自动 adb connect：\n{}下发参数：ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer，PHYSICAL_ADDRESS=<各自 MAC 原样回传>{skip_note}",
+            BATCH_DEVICE_INTERVAL.as_millis(),
+            OPEN_ADB_MAX_ATTEMPTS,
+            OPEN_ADB_ATTEMPT_WAIT.as_millis(),
+            OPEN_ADB_RETRY_INTERVAL.as_millis(),
+            lines,
+        );
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
+            let danger = cx.theme().danger;
+            let this = this.clone();
+            let targets = targets.clone();
+            alert
+                .title(format!("批量打开 ADB 并自动连接（{count} 台）？"))
+                .width(px(640.))
+                .child(
+                    Label::new(
+                        "将按顺序逐台下发 OPEN_ADB 命令开启网络调试端口（5555），并在收到各台回执后自动执行 adb connect。该操作不重启设备；协议无鉴权，请核对下列全部目标。",
+                    )
+                    .text_sm()
+                    .text_color(danger),
+                )
+                .description(description.clone())
+                .show_cancel(true)
+                .ok_text(format!("确认打开 {count} 台"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let this = this.clone();
+                    let targets = targets.clone();
+                    let _ = this.update(cx, |view, cx| view.execute_open_adb(targets, cx));
+                    true
+                })
+        });
+    }
+
+    /// 执行 N2 操作：串行逐台下发 OPEN_ADB（每台带各自目标 MAC，单播设备
+    /// ip:16666）→ 收到回执后自动 `adb connect <IP>:5555`（短暂重试）→
+    /// 逐台结果回写列表行并写 operation_log；批量相邻两台间隔 ≥300ms。
+    /// 取消/离页置位取消标志，代际号变化后旧结果自行丢弃。
+    fn execute_open_adb(&mut self, devices: Vec<DiscoveredDevice>, cx: &mut Context<Self>) {
+        if devices.is_empty() || self.opening {
+            return;
+        }
+        // 防御：空 MAC 整批拒绝（硬性安全规则：绝不发送空 MAC 写报文）
+        if devices.iter().any(|d| d.mac.trim().is_empty()) {
+            self.error =
+                Some("存在 MAC 为空的目标设备，已拒绝发送（写操作必须显式携带目标 MAC）".into());
+            cx.notify();
+            return;
+        }
+        if let Some(flag) = self.op_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.op_generation += 1;
+        let gen = self.op_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.op_cancel = Some(cancel.clone());
+        self.opening = true;
+        self.error = None;
+        self.checked.clear();
+        for device in &devices {
+            self.op_status
+                .insert(device.dedup_key(), DeviceOpenState::Opening);
+        }
+        let total = devices.len();
+        let targets_summary: Vec<String> = devices
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}（{}） IP {} MAC {}",
+                    device_display_name(d),
+                    d.type_label(),
+                    d.ip,
+                    d.mac
+                )
+            })
+            .collect();
+        self.op_progress = Some(format!("正在打开 ADB（0/{total}）…").into());
+        tracing::info!("打开 ADB 开始：共 {total} 台（代际 {gen}）");
+        operation_log::record(
+            cx,
+            OpLogLevel::Info,
+            format!(
+                "设备发现：下发 OPEN_ADB（共 {total} 台，ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer）：{}",
+                targets_summary.join("；")
+            ),
+        );
+        cx.notify();
+
+        let service = self.service.clone();
+        let adb = self.adb.clone();
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut ok_count = 0usize;
+            let mut fail_count = 0usize;
+            let mut cancelled_count = 0usize;
+            for (ix, device) in devices.iter().enumerate() {
+                let key = device.dedup_key();
+                let name = device_display_name(device);
+                let type_label = device.type_label();
+                let mac = device.mac.trim().to_string();
+                // 批量相邻两台间隔 ≥300ms（首台不等；可被取消打断）
+                if ix > 0 && !cancel.load(Ordering::Relaxed) {
+                    executor.timer(BATCH_DEVICE_INTERVAL).await;
+                }
+                let current = this
+                    .update(cx, |view, _| view.op_generation == gen)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled_count += 1;
+                    let _ = this.update(cx, |view, cx| {
+                        view.op_status
+                            .insert(key.clone(), DeviceOpenState::Cancelled);
+                        cx.notify();
+                    });
+                    continue;
+                }
+                let _ = this.update(cx, |view, cx| {
+                    view.op_progress = Some(
+                        format!("正在打开 ADB（{}/{}）：{}…", ix + 1, total, name).into(),
+                    );
+                    view.op_status
+                        .insert(key.clone(), DeviceOpenState::Opening);
+                    cx.notify();
+                });
+
+                // 1) UDP 下发 OPEN_ADB 并等待回执（重试 3 次、间隔 ≥2s、可取消）
+                let result = service
+                    .open_adb(&executor, &device.ip, &device.mac, cancel.clone())
+                    .await;
+                let current = this
+                    .update(cx, |view, _| view.op_generation == gen)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok(OpenAdbStatus::Receipt) => {
+                        // 2) 收到回执：自动 adb connect <IP>:5555（短暂重试）
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Connecting);
+                            view.op_progress = Some(
+                                format!(
+                                    "已收到回执，正在连接 ADB（{}/{}）：{}…",
+                                    ix + 1,
+                                    total,
+                                    name
+                                )
+                                .into(),
+                            );
+                            cx.notify();
+                        });
+                        let host_port = adb_connect_addr(&device.ip);
+                        let connect_result =
+                            connect_adb_with_retry(&adb, &host_port, &cancel, &executor).await;
+                        let current = this
+                            .update(cx, |view, _| view.op_generation == gen)
+                            .unwrap_or(false);
+                        if !current {
+                            return;
+                        }
+                        match connect_result {
+                            Ok(detail) => {
+                                ok_count += 1;
+                                tracing::info!(
+                                    "打开 ADB 成功：{name}（{host_port}）：{detail}"
+                                );
+                                let _ = this.update(cx, |view, cx| {
+                                    view.op_status.insert(
+                                        key.clone(),
+                                        DeviceOpenState::Connected(detail.clone()),
+                                    );
+                                    operation_log::record(
+                                        cx,
+                                        OpLogLevel::Success,
+                                        format!(
+                                            "设备发现：OPEN_ADB 成功（{name} {type_label} MAC {mac}）：已收到回执并连接 {host_port}（{detail}）"
+                                        ),
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                            Err(reason) => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    // 用户在自动连接阶段取消：记为已取消而非连接失败
+                                    cancelled_count += 1;
+                                    tracing::info!(
+                                        "打开 ADB 已取消（已收到回执，连接阶段中止）：{name}（{host_port}）"
+                                    );
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.op_status.insert(
+                                            key.clone(),
+                                            DeviceOpenState::Cancelled,
+                                        );
+                                        operation_log::record(
+                                            cx,
+                                            OpLogLevel::Warning,
+                                            format!(
+                                                "设备发现：OPEN_ADB 已收到回执（{name} {type_label} MAC {mac}），但自动 adb connect {host_port} 被用户取消或离页中止"
+                                            ),
+                                        );
+                                        cx.notify();
+                                    });
+                                } else {
+                                    fail_count += 1;
+                                    tracing::warn!(
+                                        "打开 ADB 后连接失败：{name}（{host_port}）：{reason}"
+                                    );
+                                    let state_reason = format!(
+                                        "已收到设备回执，但自动 adb connect 失败：{reason}"
+                                    );
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.op_status.insert(
+                                            key.clone(),
+                                            DeviceOpenState::Failed(state_reason.clone()),
+                                        );
+                                        operation_log::record(
+                                            cx,
+                                            OpLogLevel::Error,
+                                            format!(
+                                                "设备发现：OPEN_ADB 已收到回执（{name} {type_label} MAC {mac}），但 adb connect {host_port} 失败：{reason}"
+                                            ),
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(OpenAdbStatus::Timeout) => {
+                        fail_count += 1;
+                        let reason = format!(
+                            "未收到设备回执（最多尝试 {OPEN_ADB_MAX_ATTEMPTS} 次，每次等待 {} 秒、重试间隔 ≥{} 秒；请确认设备内 ITC 医护 App 正在运行、网络可达）",
+                            OPEN_ADB_ATTEMPT_WAIT.as_secs_f32(),
+                            OPEN_ADB_RETRY_INTERVAL.as_secs_f32(),
+                        );
+                        tracing::warn!(
+                            "打开 ADB 超时：{name} MAC {mac}：{reason}"
+                        );
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Failed(reason.clone()));
+                            operation_log::record(
+                                cx,
+                                OpLogLevel::Error,
+                                format!(
+                                    "设备发现：OPEN_ADB 超时无响应（{name} {type_label} IP {} MAC {mac}）：{reason}",
+                                    device.ip
+                                ),
+                            );
+                            cx.notify();
+                        });
+                    }
+                    Ok(OpenAdbStatus::Cancelled) => {
+                        cancelled_count += 1;
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Cancelled);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        fail_count += 1;
+                        let reason = format!("下发 OPEN_ADB 失败：{err}");
+                        tracing::warn!("打开 ADB 失败：{name} MAC {mac}：{err}");
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Failed(reason.clone()));
+                            operation_log::record(
+                                cx,
+                                OpLogLevel::Error,
+                                format!(
+                                    "设备发现：{reason}（{name} {type_label} IP {} MAC {mac}）",
+                                    device.ip
+                                ),
+                            );
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            // 3) 收尾：回写汇总状态 + 通知（按代际号丢弃过期结果）
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.op_generation != gen {
+                    return;
+                }
+                view.opening = false;
+                view.op_cancel = None;
+                view.op_progress = None;
+                let summary = if cancelled_count > 0 && ok_count == 0 && fail_count == 0 {
+                    format!("打开 ADB 已取消（共 {total} 台）")
+                } else if cancelled_count > 0 {
+                    format!(
+                        "打开 ADB 已取消：成功 {ok_count} 台、失败 {fail_count} 台、取消 {cancelled_count} 台（共 {total} 台）"
+                    )
+                } else if fail_count == 0 {
+                    format!("打开 ADB 完成：成功 {ok_count} 台（已自动 adb connect）")
+                } else if ok_count == 0 {
+                    format!("打开 ADB 失败：{fail_count} 台均未成功（共 {total} 台）")
+                } else {
+                    format!(
+                        "打开 ADB 部分成功：成功 {ok_count} 台、失败 {fail_count} 台（共 {total} 台）"
+                    )
+                };
+                view.status = Some(summary.clone().into());
+                tracing::info!("打开 ADB 结束：{summary}");
+                operation_log::record(cx, OpLogLevel::Info, format!("设备发现：{summary}"));
+                if cancelled_count > 0 {
+                    operation_log::notify_warn(window, cx, summary);
+                } else if fail_count == 0 {
+                    operation_log::notify_success(window, cx, summary);
+                } else if ok_count == 0 {
+                    operation_log::notify_error(window, cx, summary);
+                } else {
+                    operation_log::notify_warn(window, cx, summary);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 取消进行中的 N2 操作（软取消：置位后单台当前等待最多 100ms 内结束，
+    /// 剩余设备在线程内标记为已取消）。
+    fn cancel_open_adb(&mut self, cx: &mut Context<Self>) {
+        if !self.opening {
+            return;
+        }
+        if let Some(flag) = &self.op_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.op_progress = Some("正在取消打开 ADB…".into());
+        tracing::info!("打开 ADB：用户请求取消");
+        cx.notify();
+    }
 }
 
 impl Render for DeviceDiscoveryView {
@@ -283,6 +906,9 @@ impl Render for DeviceDiscoveryView {
         };
 
         let scanning = self.scanning;
+        let opening = self.opening;
+        let op_progress = self.op_progress.clone();
+        let op_status = self.op_status.clone();
         let status = self.status.clone();
         let error = self.error.clone();
         let discovered = self.discovered.clone();
@@ -332,6 +958,7 @@ impl Render for DeviceDiscoveryView {
                         .icon(IconName::Radar)
                         .label("开始发现")
                         .tooltip("向 UDP 16666 发送 FIND_DEVICE 发现包（留空 IP = 受限广播；填写 IP = 单播）")
+                        .disabled(opening)
                         .on_click(move |_, window, cx| {
                             let _ = weak_start
                                 .update(cx, |view, cx| view.start_scan(window, cx));
@@ -372,29 +999,40 @@ impl Render for DeviceDiscoveryView {
                 .text_color(muted_fg),
             );
 
-        // ---------- 状态行（发现中：转圈 + 主色文字；失败：危险色；其余：次要色） ----------
+        // ---------- 状态行（发现/打开 ADB 中：转圈 + 主色文字；失败：危险色；其余：次要色） ----------
+        let busy = scanning || opening;
+        let status_text = if opening {
+            op_progress
+                .clone()
+                .map(|text| text.to_string())
+                .unwrap_or_else(|| "正在打开 ADB…".to_string())
+        } else {
+            match (&status, &error) {
+                (_, Some(err)) => err.to_string(),
+                (Some(text), None) => text.to_string(),
+                (None, None) => "尚未发现设备：点击「开始发现」通过 UDP 16666 搜索应答设备。"
+                    .to_string(),
+            }
+        };
         let status_row = h_flex()
             .w_full()
             .gap_2()
             .items_center()
-            .when(scanning, |this| {
+            .when(busy, |this| {
                 this.child(Spinner::new().small().color(primary))
             })
             .child(
-                Label::new(match (&status, &error) {
-                    (_, Some(err)) => err.to_string(),
-                    (Some(text), None) => text.to_string(),
-                    (None, None) => "尚未发现设备：点击「开始发现」通过 UDP 16666 搜索应答设备。"
-                        .to_string(),
-                })
-                .text_xs()
-                .text_color(if error.is_some() {
-                    danger
-                } else if scanning {
-                    primary
-                } else {
-                    muted_fg
-                }),
+                Label::new(status_text)
+                    .text_xs()
+                    .text_color(if opening {
+                        primary
+                    } else if error.is_some() {
+                        danger
+                    } else if scanning {
+                        primary
+                    } else {
+                        muted_fg
+                    }),
             );
 
         // ---------- 批量选择条（复用应用管理页批量卸载交互模式） ----------
@@ -449,7 +1087,43 @@ impl Render for DeviceDiscoveryView {
                                 });
                             }),
                     )
+                    .when(!opening, |this| {
+                        let weak_batch_open = weak.clone();
+                        this.child(
+                            Button::new("discovery-batch-open-adb")
+                                .danger()
+                                .small()
+                                .icon(IconName::Smartphone)
+                                .label(format!("打开 ADB（{checked_count}）"))
+                                .disabled(scanning)
+                                .tooltip("对已勾选的 Android 设备逐台下发 OPEN_ADB（二次确认后执行），收到回执后自动 adb connect <IP>:5555")
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_batch_open.update(cx, |view, cx| {
+                                        view.confirm_open_adb_checked(window, cx)
+                                    });
+                                }),
+                        )
+                    })
                 })
+            })
+            .when(opening, |this| {
+                let weak_op_cancel = weak.clone();
+                this.child(
+                    Label::new("打开 ADB 进行中…")
+                        .text_xs()
+                        .text_color(primary),
+                )
+                .child(
+                    Button::new("discovery-op-cancel")
+                        .outline()
+                        .small()
+                        .icon(IconName::X)
+                        .label("取消操作")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_op_cancel
+                                .update(cx, |view, cx| view.cancel_open_adb(cx));
+                        }),
+                )
             })
             .when(non_android_count > 0, |this| {
                 this.child(
@@ -505,6 +1179,11 @@ impl Render for DeviceDiscoveryView {
                     let weak_check = weak.clone();
                     let check_key = key.clone();
                     let check_id = SharedString::from(format!("discovery-check-{key}"));
+                    let weak_open = weak.clone();
+                    let device_for_open = device.clone();
+                    let open_id = SharedString::from(format!("discovery-open-adb-{key}"));
+                    let can_open = operable && !scanning && !opening;
+                    let op_state = op_status.get(&key).cloned();
 
                     v_flex()
                         .w_full()
@@ -589,7 +1268,31 @@ impl Render for DeviceDiscoveryView {
                                             .text_color(danger)
                                             .flex_none(),
                                     )
-                                }),
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(open_id)
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Smartphone)
+                                        .label("打开 ADB")
+                                        .disabled(!can_open)
+                                        .when(!operable, |this| {
+                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
+                                        })
+                                        .when(operable && scanning, |this| {
+                                            this.tooltip("正在发现设备，请等待发现结束或取消")
+                                        })
+                                        .when(operable && opening, |this| {
+                                            this.tooltip("正在打开 ADB，请等待完成或取消")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let device = device_for_open.clone();
+                                            let _ = weak_open.update(cx, |view, cx| {
+                                                view.confirm_open_adb_single(device, window, cx)
+                                            });
+                                        }),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -629,6 +1332,32 @@ impl Render for DeviceDiscoveryView {
                                         .text_color(muted_fg),
                                 ),
                         )
+                        .when(op_state.is_some(), |this| {
+                            let state = op_state.clone().expect("op_state 已判空");
+                            let state_color = match &state {
+                                DeviceOpenState::Opening | DeviceOpenState::Connecting => primary,
+                                DeviceOpenState::Connected(_) => success,
+                                DeviceOpenState::Failed(_) => danger,
+                                DeviceOpenState::Cancelled => muted_fg,
+                            };
+                            let active = state.is_active();
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .pl(px(22.))
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .when(active, |this| {
+                                        this.child(Spinner::new().small().color(primary))
+                                    })
+                                    .child(
+                                        Label::new(format!("操作：{}", state.label()))
+                                            .text_xs()
+                                            .text_color(state_color),
+                                    ),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect();
