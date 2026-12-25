@@ -724,3 +724,38 @@
 - **解决方案（纪律）：** `Scrollbar` 叠加到普通 `div()` 容器上时，必须包一层
   `div().absolute().inset_0()`（与 gpui-component 一致）；或者把父容器改成
   `v_flex()`/`.flex()`。不要依赖「父容器 `.relative()` 就够了」。
+
+## KI-035 `img(Arc<Image>)` 的 gpui 资源缓存永不回收 → scrcpy 宫格定时刷新内存飙升
+
+- **记录日期：** 2026-12-25（用户反馈：进入 scrcpy 投屏模块且连接设备后，
+  ADB Desk 进程内存从 <40MB 飙升到 400MB+ 且持续上涨）
+- **根因（gpui-pre 0.3.16 源码核对）：**
+  1. `Image::from_bytes(format, bytes)` 的 `id = hash(&bytes)`（`platform.rs`
+     `from_bytes`），每次 `adb exec-out screencap -p` 的 PNG（含状态栏时间等）
+     字节都不同 → 每轮都是新的 `ImageId`；
+  2. `img(Arc<Image>)` 在 prepaint 走 `ImageSource::Image(data) =>
+     window.use_asset::<AssetLogger<ImageDecoder>>(data, cx)`，`asset_entry`
+     把**解码后的 `Result<Arc<RenderImage>, _>`（全分辨率 BGRA，1080p ≈ 8MB、
+     2K ≈ 16MB）永久缓存在 `App.loading_assets`**，注释明言
+     "Pending loads and completed results are cached until [`Self::remove_asset`]"，
+     没有任何自动淘汰；窗口 sprite atlas 用 `Weak<RenderImage>` 判断图片是否
+     已释放，强引用一直在缓存里故纹理也不会及时回收；
+  3. scrcpy 页面宫格自动刷新（默认开、每 5 秒一轮）每轮对每台在线设备重拍
+     screencap 并 `Image::from_bytes` 替换 `GridCell.image`，旧图只从格子字段
+     丢弃、从未 `remove_asset` → 每 5 秒 × 设备数 永久新增 ~8–16MB，几分钟即
+     400MB+。同理：投屏页连续截图预览/历史预览切换、文件管理图片预览每次
+     替换都会新增一份缓存（只是触发频率低）。
+- **影响范围：** 所有用 `Image::from_bytes` 动态生成、且会被替换/丢弃的
+  `img(Arc<Image>)`（`scrcpy.rs` 宫格 + 截图预览、`file_manager.rs` 图片预览）。
+- **当前状态：** 已修复。新增 `ui::release_image_asset(&Arc<Image>, &mut App)`
+  （`ImageSource::Image(image).remove_asset(cx)`），在替换/清理旧图前调用：
+  - `scrcpy.rs`：`refresh_grid` 替换 `cell.image` 前；`prune_grid` 移除离线设备
+    单元时；`replace_preview`（截图预览/历史预览替换）时；顺带把
+    `out.stdout.clone()` 改为移动，少一次整张 PNG 拷贝；
+  - `file_manager.rs`：新增 `FileBrowser::replace_preview`，所有预览状态赋值
+    （17 处，含 Loading/Text/Error/Editor/Image/None）统一经它替换并释放旧图。
+- **解决方案（纪律）：** gpui-pre 中 `img(Arc<Image>)` 依赖 App 级资源缓存，
+  **不会**随 `Arc<Image>` 释放自动回收。凡动态生成/会替换的 `Image`，替换时必须
+  调用 `ImageSource::Image(old).remove_asset(cx)`（或统一用
+  `crate::ui::release_image_asset`）；渲染期禁改状态、释放操作放事件/异步回调。
+  定期刷新图片的界面须在替换前释放旧图，并在移出列表/关闭预览时释放。

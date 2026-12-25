@@ -1314,15 +1314,21 @@ impl FileBrowser {
                 match result {
                     Ok(hash) => {
                         tracing::info!("设备文件 {name} SHA-256：{hash}");
-                        browser.preview = Preview::Text {
-                            name: format!("{name}（设备端 SHA-256）"),
-                            content: hash.into(),
-                        };
+                        browser.replace_preview(
+                            Preview::Text {
+                                name: format!("{name}（设备端 SHA-256）"),
+                                content: hash.into(),
+                            },
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        browser.preview = Preview::Error {
-                            message: err.to_string().into(),
-                        };
+                        browser.replace_preview(
+                            Preview::Error {
+                                message: err.to_string().into(),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -1359,16 +1365,22 @@ impl FileBrowser {
             let _ = this.update(cx, |browser, cx| match hash {
                 Ok(h) => {
                     tracing::info!("本地文件 {display_path} SHA-256：{h}");
-                    browser.preview = Preview::Text {
-                        name: format!("{display_path}（本地 SHA-256）"),
-                        content: h.into(),
-                    };
+                    browser.replace_preview(
+                        Preview::Text {
+                            name: format!("{display_path}（本地 SHA-256）"),
+                            content: h.into(),
+                        },
+                        cx,
+                    );
                     cx.notify();
                 }
                 Err(err) => {
-                    browser.preview = Preview::Error {
-                        message: err.to_string().into(),
-                    };
+                    browser.replace_preview(
+                        Preview::Error {
+                            message: err.to_string().into(),
+                        },
+                        cx,
+                    );
                     cx.notify();
                 }
             });
@@ -1380,7 +1392,7 @@ impl FileBrowser {
 
     fn open_device_preview(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
         if is_image_name(&entry.name) && entry.size <= MAX_IMAGE_PREVIEW {
-            self.preview = Preview::Loading(entry.name.clone());
+            self.replace_preview(Preview::Loading(entry.name.clone()), cx);
             cx.notify();
             let Some(serial) = self.serial.clone() else {
                 return;
@@ -1401,13 +1413,13 @@ impl FileBrowser {
                 });
                 let _ = std::fs::remove_file(&tmp);
                 let _ = this.update(cx, |browser, cx| {
-                    browser.set_image_preview(&name, loaded);
+                    browser.set_image_preview(&name, loaded, cx);
                     cx.notify();
                 });
             })
             .detach();
         } else if entry.size <= MAX_TEXT_PREVIEW {
-            self.preview = Preview::Loading(entry.name.clone());
+            self.replace_preview(Preview::Loading(entry.name.clone()), cx);
             cx.notify();
             let Some(serial) = self.serial.clone() else {
                 return;
@@ -1432,24 +1444,30 @@ impl FileBrowser {
                             window,
                             cx,
                         ),
-                        Err(err) => browser.preview = Preview::Error {
-                            message: err.to_string().into(),
-                        },
+                        Err(err) => browser.replace_preview(
+                            Preview::Error {
+                                message: err.to_string().into(),
+                            },
+                            cx,
+                        ),
                     }
                     cx.notify();
                 });
             })
             .detach();
         } else {
-            self.preview = Preview::Error {
-                message: format!(
-                    "文件过大（{}），超出预览上限（文本 {} / 图片 {}）",
-                    human_size(entry.size),
-                    human_size(MAX_TEXT_PREVIEW),
-                    human_size(MAX_IMAGE_PREVIEW)
-                )
-                .into(),
-            };
+            self.replace_preview(
+                Preview::Error {
+                    message: format!(
+                        "文件过大（{}），超出预览上限（文本 {} / 图片 {}）",
+                        human_size(entry.size),
+                        human_size(MAX_TEXT_PREVIEW),
+                        human_size(MAX_IMAGE_PREVIEW)
+                    )
+                    .into(),
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1459,7 +1477,7 @@ impl FileBrowser {
         let name = entry.name.clone();
         let size = entry.size;
         if is_image_name(&name) && size <= MAX_IMAGE_PREVIEW {
-            self.preview = Preview::Loading(name.clone());
+            self.replace_preview(Preview::Loading(name.clone()), cx);
             cx.notify();
             cx.spawn(async move |this, cx| {
                 let loaded = cx
@@ -1473,7 +1491,7 @@ impl FileBrowser {
                     })
                     .await;
                 let _ = this.update(cx, |browser, cx| {
-                    browser.set_image_preview(&name, loaded);
+                    browser.set_image_preview(&name, loaded, cx);
                     cx.notify();
                 });
             })
@@ -1490,16 +1508,22 @@ impl FileBrowser {
                     );
                 }
                 Err(err) => {
-                    self.preview = Preview::Error {
-                        message: format!("无法按文本读取（可能是二进制文件）：{err}").into(),
-                    };
+                    self.replace_preview(
+                        Preview::Error {
+                            message: format!("无法按文本读取（可能是二进制文件）：{err}").into(),
+                        },
+                        cx,
+                    );
                 }
             }
             cx.notify();
         } else {
-            self.preview = Preview::Error {
-                message: format!("文件过大（{}），超出文本预览上限", human_size(size)).into(),
-            };
+            self.replace_preview(
+                Preview::Error {
+                    message: format!("文件过大（{}），超出文本预览上限", human_size(size)).into(),
+                },
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1516,10 +1540,13 @@ impl FileBrowser {
     ) {
         if text.contains('\0') {
             tracing::info!("文本预览回退只读（含 NUL 字节，疑似二进制）：{name}");
-            self.preview = Preview::Text {
-                name,
-                content: truncate_preview(&text).into(),
-            };
+            self.replace_preview(
+                Preview::Text {
+                    name,
+                    content: truncate_preview(&text).into(),
+                },
+                cx,
+            );
             return;
         }
         let initial = text.clone();
@@ -1554,15 +1581,18 @@ impl FileBrowser {
             target.display(),
             text.chars().count()
         );
-        self.preview = Preview::Editor(TextEditor {
-            name,
-            target,
-            state,
-            original: text,
-            dirty: false,
-            saving: false,
-            _sub: sub,
-        });
+        self.replace_preview(
+            Preview::Editor(TextEditor {
+                name,
+                target,
+                state,
+                original: text,
+                dirty: false,
+                saving: false,
+                _sub: sub,
+            }),
+            cx,
+        );
     }
 
     /// 保存按钮入口：本地直接保存；设备端覆盖前 AlertDialog 二次确认
@@ -1737,36 +1767,55 @@ impl FileBrowser {
         });
     }
 
+    /// 替换预览状态：先释放旧图片在 gpui 资源缓存中的解码结果（KI-035），
+    /// 避免反复预览不同图片时缓存无界增长。
+    fn replace_preview(&mut self, preview: Preview, cx: &mut Context<Self>) {
+        if let Preview::Image { image, .. } = &self.preview {
+            crate::ui::release_image_asset(image, cx);
+        }
+        self.preview = preview;
+    }
+
     fn set_image_preview(
         &mut self,
         name: &str,
         loaded: Result<Vec<u8>, crate::services::file_service::FileError>,
+        cx: &mut Context<Self>,
     ) {
         match loaded {
             Ok(bytes) => match image_format_from_name(name) {
                 Some(format) => {
                     let image = Image::from_bytes(format, bytes);
-                    self.preview = Preview::Image {
-                        name: name.to_string(),
-                        image: Arc::new(image),
-                    };
+                    self.replace_preview(
+                        Preview::Image {
+                            name: name.to_string(),
+                            image: Arc::new(image),
+                        },
+                        cx,
+                    );
                 }
                 None => {
-                    self.preview = Preview::Error {
-                        message: "不支持的图片格式".into(),
-                    };
+                    self.replace_preview(
+                        Preview::Error {
+                            message: "不支持的图片格式".into(),
+                        },
+                        cx,
+                    );
                 }
             },
             Err(err) => {
-                self.preview = Preview::Error {
-                    message: err.to_string().into(),
-                };
+                self.replace_preview(
+                    Preview::Error {
+                        message: err.to_string().into(),
+                    },
+                    cx,
+                );
             }
         }
     }
 
     fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview = Preview::None;
+        self.replace_preview(Preview::None, cx);
         cx.notify();
     }
 

@@ -264,7 +264,15 @@ impl ScrcpyView {
         // 设备列表变化 → 清理离线设备的宫格单元与勾选（渲染期不改状态）
         view._subs
             .push(cx.subscribe(&devices, |this, devices, _event, cx| {
-                this.prune_grid(devices.read(cx));
+                let online: HashSet<String> = {
+                    let devs = devices.read(cx);
+                    devs.devices()
+                        .iter()
+                        .filter(|d| d.state == DeviceState::Online)
+                        .map(|d| d.serial.clone())
+                        .collect()
+                };
+                this.prune_grid(&online, cx);
                 cx.notify();
             }));
         view.ensure_tick_loop(cx);
@@ -333,14 +341,21 @@ impl ScrcpyView {
     // ---- 宫格 ----
 
     /// 清理离线/移除设备的宫格单元与勾选（设备列表事件回调，非渲染期）。
-    fn prune_grid(&mut self, devices: &DeviceService) {
-        let online: HashSet<String> = devices
-            .devices()
-            .iter()
-            .filter(|d| d.state == DeviceState::Online)
-            .map(|d| d.serial.clone())
+    /// 移除单元时同步释放其缩略图在 gpui 资源缓存中的解码结果（KI-035）。
+    fn prune_grid(&mut self, online: &HashSet<String>, cx: &mut Context<Self>) {
+        let removed: Vec<String> = self
+            .grid_cells
+            .keys()
+            .filter(|serial| !online.contains(*serial))
+            .cloned()
             .collect();
-        self.grid_cells.retain(|serial, _| online.contains(serial));
+        for serial in removed {
+            if let Some(cell) = self.grid_cells.remove(&serial) {
+                if let Some(image) = cell.image {
+                    crate::ui::release_image_asset(&image, cx);
+                }
+            }
+        }
         self.grid_selected.retain(|serial| online.contains(serial));
     }
 
@@ -417,12 +432,16 @@ impl ScrcpyView {
                             return false; // 暂停/离页：中途退出
                         }
                         let cell = view.grid_cells.entry(serial.clone()).or_default();
-                        match &result {
+                        match result {
                             Ok(out) if out.code == Some(0) && is_png(&out.stdout) => {
-                                cell.image = Some(Arc::new(Image::from_bytes(
-                                    ImageFormat::Png,
-                                    out.stdout.clone(),
-                                )));
+                                // 替换缩略图前释放旧图的 gpui 资源缓存（KI-035：
+                                // use_asset 缓存不会自动回收，否则每轮刷新都会
+                                // 永久新增一份全分辨率位图，内存持续上涨）
+                                let new_image =
+                                    Arc::new(Image::from_bytes(ImageFormat::Png, out.stdout));
+                                if let Some(old) = cell.image.replace(new_image) {
+                                    crate::ui::release_image_asset(&old, cx);
+                                }
                                 cell.updated =
                                     Some(crate::services::operation_log::local_timestamp());
                                 cell.error = None;
@@ -652,6 +671,15 @@ impl ScrcpyView {
 
     // ---- 截图（自 capture.rs 迁移）----
 
+    /// 替换预览状态：先释放旧预览图在 gpui 资源缓存中的解码结果（KI-035），
+    /// 避免连续截图/切历史预览时内存持续增长。
+    fn replace_preview(&mut self, preview: PreviewState, cx: &mut Context<Self>) {
+        if let PreviewState::Image { image, .. } = &self.preview {
+            crate::ui::release_image_asset(image, cx);
+        }
+        self.preview = preview;
+    }
+
     /// 从服务读取最新 PNG 字节并解码为预览图像。
     fn load_preview_from_service(&mut self, cx: &mut Context<Self>) {
         let (png, serial) = {
@@ -664,11 +692,14 @@ impl ScrcpyView {
         let Some(png) = png else { return };
         let image = Image::from_bytes(ImageFormat::Png, png.clone());
         let name = screenshot_file_name(serial.as_deref().unwrap_or("device"), unix_now_secs());
-        self.preview = PreviewState::Image {
-            image: Arc::new(image),
-            suggested_name: name,
-            png: Arc::new(png),
-        };
+        self.replace_preview(
+            PreviewState::Image {
+                image: Arc::new(image),
+                suggested_name: name,
+                png: Arc::new(png),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -790,11 +821,14 @@ impl ScrcpyView {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| path.display().to_string());
                         let image = Image::from_bytes(ImageFormat::Png, bytes.clone());
-                        view.preview = PreviewState::Image {
-                            image: Arc::new(image),
-                            suggested_name: name,
-                            png: Arc::new(bytes),
-                        };
+                        view.replace_preview(
+                            PreviewState::Image {
+                                image: Arc::new(image),
+                                suggested_name: name,
+                                png: Arc::new(bytes),
+                            },
+                            cx,
+                        );
                     }
                     Err(err) => {
                         tracing::warn!("读取历史截图失败：{err}");

@@ -2908,6 +2908,35 @@ gpui-component 的滚动容器用 `div().absolute().inset_0()` 包裹 `Scrollbar
 rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
 改动零新增）。界面行为由用户验证。
 
+## 返工 R7 四次修正：scrcpy 投屏页内存无界增长（2026-12-25，用户反馈严重问题）
+
+用户反馈：scrcpy 投屏模块连接设备后，APP 内存从 <40MB 飙升到 400MB 甚至
+越来越多。优先排查结论见 KNOWN_ISSUES.md KI-035：
+
+- **根因：** 宫格缩略图自动刷新（默认开，5 秒/轮）每轮对每台在线设备执行
+  `adb exec-out screencap -p` 并 `Image::from_bytes` 生成新图。gpui-pre 的
+  `Image::from_bytes` 以字节哈希为 `ImageId`，每次截图内容不同都是新 id；
+  而 `img(Arc<Image>)` 走 `window.use_asset` 把解码后的全分辨率
+  `RenderImage`（1080p ≈ 8MB、2K ≈ 16MB）永久缓存进 `App.loading_assets`，
+  **只有显式 `remove_asset` 才移除**；窗口 sprite atlas 靠 `Weak<RenderImage>`
+  判断释放，强引用一直留在 App 缓存里导致纹理也滞留。每 5 秒 × 设备数新增
+  8–16MB，几分钟即 400MB+ 并持续上涨。截图预览/历史预览替换、文件管理图片
+  预览替换存在同一泄漏路径（触发频率低）。
+- **修复：**
+  - `ui/mod.rs` 新增 `release_image_asset(&Arc<Image>, &mut App)`：
+    `gpui::ImageSource::Image(old).remove_asset(cx)`；
+  - `scrcpy.rs`：`refresh_grid` 替换 `cell.image` 前释放旧图（`out.stdout`
+    改为 move，去掉多余 clone）；`prune_grid` 移除离线设备单元时释放；
+    新增 `replace_preview` 统一替换截图/历史预览并释放旧图；
+  - `file_manager.rs`：新增 `FileBrowser::replace_preview`，所有预览状态赋值
+    （含 Loading/Text/Error/Editor/Image/None，共 17 处）统一走它释放旧图；
+    `set_image_preview` 增加 `cx` 参数。
+- 已记录 KI-035（含 gpui-pre 源码依据条款）。
+
+**验证：** `cargo test --offline` 261/261 通过；`cargo build --offline` 通过且
+rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
+改动零新增）。内存实际占用需用户真机验证（见用户验证清单）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
