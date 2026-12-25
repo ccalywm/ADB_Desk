@@ -38,9 +38,28 @@
 //   套接字，故二者互斥（一方进行中时另一方禁用）；
 // - 支持取消操作与离页中止（取消标志 + 代际号丢弃旧结果）。
 //
+// N3 范围（改 IP UPDATE_IP + 重启设备 RESTART_DEVICE，单个 + 批量重启）：
+// - 行内「改 IP」→ 页内内联表单（新 IP / 掩码 / 网关 / DNS，预填当前配置
+//   并展示原配置供回滚）→ 校验（`UpdateIpConfig::parse`：IPv4、连续掩码、
+//   同网段、非网络/广播地址、IP≠网关；且不得与其它已发现设备当前 IP 冲突）
+//   → AlertDialog Danger 二次确认（回显目标、旧配置、新配置与全部下发参数）
+//   → 经设备发现服务单播旧 IP 下发 UPDATE_IP；
+// - 批量「改 IP（N）」：用户 2026-12-25 选定「基准 IP + 自动递增」方案——
+//   按已勾选设备顺序逐台 +1 生成新 IP（`plan_incremental_ip_batch`），确认框
+//   逐台预览原 IP → 新 IP 与掩码/网关/DNS，发送前校验唯一、网段合法且不与
+//   其它已发现设备冲突；任一不合法整批拒绝；
+// - 行内「重启」+ 批量「重启（N）」：AlertDialog Danger（批量逐台列出）→
+//   下发 RESTART_DEVICE（`PHYSICAL_ADDRESS` 强制携带目标 MAC，空 MAC 整批
+//   拒绝，绝不发送空 MAC 包——设备端空 MAC 会重启全网）；
+// - UPDATE_IP / RESTART_DEVICE 均必然重启设备；设备端无参数校验；收到
+//   对应 ACTIONCODE + CMD=MedicalClient 回执记为已确认，超时无回执记为
+//   「已发送未收到回执（设备可能已重启）」，发送与结果（含旧/新配置）全部
+//   写 operation_log；发现/打开 ADB/改 IP/重启共用 UDP 套接字与写操作锁
+//   （同一时刻只允许一个写操作或发现，串行逐台、相邻 ≥300ms、可取消）。
+//
 // 渲染纪律（KI-011/012/014/019/025/031）：渲染期只读自身字段与下游
-// devices 实体；对话框在同步事件回调打开；异步结果经 update_in 回投；
-// 布局只用 v_flex/h_flex；滚动容器 flex_1 + min_h_0。
+// devices 实体；对话框/创建 InputState 在同步事件回调完成（cx.new）；
+// 异步结果经 update_in 回投；布局只用 v_flex/h_flex；滚动容器 flex_1 + min_h_0。
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -69,13 +88,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::device::DeviceState;
 use crate::domain::udp_rescue::{
-    DEVICE_GROUPS, DiscoveredDevice, DeviceGroup, adb_connect_addr, device_matches_filter,
-    select_visible_devices,
+    DEVICE_GROUPS, DiscoveredDevice, DeviceGroup, UpdateIpConfig, adb_connect_addr,
+    build_restart_device_packet, build_update_ip_packet, device_matches_filter,
+    ip_conflicts_with_other_device, plan_incremental_ip_batch, select_visible_devices,
 };
 use crate::services::adb::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
 use crate::services::device_discovery::{
-    BATCH_DEVICE_INTERVAL, DEFAULT_COLLECT_WINDOW, DeviceDiscoveryService, OPEN_ADB_ATTEMPT_WAIT,
-    OPEN_ADB_MAX_ATTEMPTS, OPEN_ADB_RETRY_INTERVAL, OpenAdbStatus,
+    BATCH_DEVICE_INTERVAL, COMMAND_ATTEMPT_WAIT, COMMAND_MAX_ATTEMPTS, COMMAND_RETRY_INTERVAL,
+    CommandStatus, DEFAULT_COLLECT_WINDOW, DeviceDiscoveryService,
 };
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::operation_log::{self, OpLogLevel};
@@ -86,7 +106,8 @@ const ADB_CONNECT_ATTEMPTS: u32 = 3;
 /// 自动 `adb connect` 重试间隔。
 const ADB_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// 单台设备的 N2 操作（OPEN_ADB + 自动连接）进度/结果（回写到列表行）。
+/// 单台设备的写操作（N2 OPEN_ADB + 自动连接；N3 UPDATE_IP / RESTART_DEVICE）
+/// 进度/结果（回写到列表行；同一台设备只保留最近一次操作的结果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeviceOpenState {
     /// 正在下发 OPEN_ADB / 等待设备回执
@@ -95,6 +116,18 @@ enum DeviceOpenState {
     Connecting,
     /// 成功：收到回执且 adb connect 成功（携带 adb 原始成功输出）
     Connected(String),
+    /// 正在下发 UPDATE_IP / 等待设备回执
+    UpdatingIp,
+    /// 正在下发 RESTART_DEVICE / 等待设备回执
+    Restarting,
+    /// UPDATE_IP 已收到回执（携带新 IP；设备将重启，原连接地址失效）
+    IpAcked(String),
+    /// UPDATE_IP 已发送但未收到回执（携带新 IP；设备可能已重启生效）
+    IpUnacked(String),
+    /// RESTART_DEVICE 已收到回执（设备将重启）
+    RestartAcked,
+    /// RESTART_DEVICE 已发送但未收到回执（设备可能已重启）
+    RestartUnacked,
     /// 失败：回执超时、发送失败或 adb connect 失败（中文原因）
     Failed(String),
     /// 用户取消 / 离页中止
@@ -104,7 +137,10 @@ enum DeviceOpenState {
 impl DeviceOpenState {
     /// 是否仍在执行中（行内转圈）。
     fn is_active(&self) -> bool {
-        matches!(self, Self::Opening | Self::Connecting)
+        matches!(
+            self,
+            Self::Opening | Self::Connecting | Self::UpdatingIp | Self::Restarting
+        )
     }
 
     /// 行内结果文案。
@@ -113,10 +149,59 @@ impl DeviceOpenState {
             Self::Opening => "正在打开 ADB（等待设备回执）…".to_string(),
             Self::Connecting => "已收到回执，正在自动 adb connect…".to_string(),
             Self::Connected(detail) => format!("已打开 ADB 并连接：{detail}"),
+            Self::UpdatingIp => "正在修改 IP（等待设备回执）…".to_string(),
+            Self::Restarting => "正在重启设备（等待设备回执）…".to_string(),
+            Self::IpAcked(new_ip) => format!(
+                "已修改 IP 并收到回执：新地址 {new_ip}，设备将重启；请按新地址重新发现并连接"
+            ),
+            Self::IpUnacked(new_ip) => format!(
+                "已发送改 IP 指令但未收到回执（设备可能已重启；请按新地址 {new_ip} 重新发现确认）"
+            ),
+            Self::RestartAcked => "已发送重启指令并收到回执，设备将重启".to_string(),
+            Self::RestartUnacked => {
+                "已发送重启指令但未收到回执（设备可能已重启；若长时间未恢复可稍后重试）"
+                    .to_string()
+            }
             Self::Failed(reason) => format!("失败：{reason}"),
             Self::Cancelled => "已取消".to_string(),
         }
     }
+}
+
+/// 改 IP 表单模式：单台精确修改，或批量「基准 IP + 自动递增」
+/// （用户 2026-12-25 选定方案）。
+#[derive(Debug, Clone)]
+enum IpFormMode {
+    /// 单台：直接填写新 IP / 掩码 / 网关 / DNS
+    Single(DiscoveredDevice),
+    /// 批量：基准 IP 按勾选顺序逐台 +1（确认框逐台预览）
+    Batch { targets: Vec<DiscoveredDevice> },
+}
+
+/// 页内内联「改 IP」表单状态（非模态；点「下一步」后弹 AlertDialog Danger
+/// 二次确认，取消确认时保留表单便于修改）。
+struct IpForm {
+    mode: IpFormMode,
+    ip_input: Entity<InputState>,
+    mask_input: Entity<InputState>,
+    gateway_input: Entity<InputState>,
+    dns_input: Entity<InputState>,
+    /// 校验错误（中文，展示在表单内）
+    error: Option<SharedString>,
+}
+
+/// N3 单台下发动作（UPDATE_IP 带各自新配置；RESTART_DEVICE 无参数）。
+#[derive(Debug, Clone)]
+enum N3Action {
+    UpdateIp(UpdateIpConfig),
+    Restart,
+}
+
+/// N3 串行下发任务（目标设备 + 动作）。
+#[derive(Debug, Clone)]
+struct N3Task {
+    device: DiscoveredDevice,
+    action: N3Action,
 }
 
 /// 设备名称展示文本（空名称回退占位）。
@@ -193,15 +278,16 @@ pub struct DeviceDiscoveryView {
     generation: u64,
     /// 当前发现任务的取消标志（取消/离页时置位，socket 收集循环尽快退出）
     cancel_flag: Option<Arc<AtomicBool>>,
-    /// N2 操作进行中（OPEN_ADB + 自动 adb connect，串行逐台）
+    /// 写操作进行中（N2 OPEN_ADB + 自动 adb connect / N3 改 IP / N3 重启，
+    /// 共用 UDP 套接字故串行且与发现互斥）
     opening: bool,
-    /// N2 操作代际号（离页/重新发起时递增，旧任务结果自行丢弃）
+    /// 写操作代际号（离页/重新发起时递增，旧任务结果自行丢弃）
     op_generation: u64,
-    /// 当前 N2 操作的取消标志（取消操作/离页时置位，串行循环尽快退出）
+    /// 当前写操作的取消标志（取消操作/离页时置位，串行循环尽快退出）
     op_cancel: Option<Arc<AtomicBool>>,
-    /// N2 当前进度文案
+    /// 当前写操作进度文案
     op_progress: Option<SharedString>,
-    /// 逐台 N2 结果（键 = MAC 归一）
+    /// 逐台写操作最近结果（键 = MAC 归一）
     op_status: HashMap<String, DeviceOpenState>,
     /// 可选单播目标 IP（留空 = 受限广播 255.255.255.255）
     ip_input: Entity<InputState>,
@@ -209,6 +295,8 @@ pub struct DeviceDiscoveryView {
     active_group: Option<DeviceGroup>,
     /// 设备过滤输入框（按 IP / 设备名称 / 设备类型过滤当前分组列表）
     filter_input: Entity<InputState>,
+    /// N3 改 IP 页内内联表单（Some = 正在填写新配置）
+    ip_form: Option<IpForm>,
     /// 最近一次状态提示（中文）
     status: Option<SharedString>,
     /// 最近一次错误（中文，保留原始错误）
@@ -251,6 +339,7 @@ impl DeviceDiscoveryView {
             ip_input,
             active_group: None,
             filter_input: filter_input.clone(),
+            ip_form: None,
             status: None,
             error: None,
             _subs: Vec::new(),
@@ -273,7 +362,7 @@ impl DeviceDiscoveryView {
         view
     }
 
-    /// 离开页面（Root set_module 调用）：取消进行中的发现/打开 ADB 并丢弃
+    /// 离开页面（Root set_module 调用）：取消进行中的发现/写操作并丢弃
     /// 其结果（约束 3.4-9：非当前页面不采集数据）。
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = self.cancel_flag.take() {
@@ -292,8 +381,9 @@ impl DeviceDiscoveryView {
             self.opening = false;
             self.op_progress = None;
             self.op_status.clear();
-            self.status = Some("已离开页面，打开 ADB 操作已取消".into());
+            self.status = Some("已离开页面，写操作已取消".into());
         }
+        self.ip_form = None;
         cx.notify();
     }
 
@@ -303,10 +393,12 @@ impl DeviceDiscoveryView {
             operation_log::notify_warn(
                 window,
                 cx,
-                "正在打开 ADB，请等待完成或取消后再开始发现",
+                "已有下发操作进行中，请等待完成或取消后再开始发现",
             );
             return;
         }
+        // 新发现会替换设备列表：关闭旧的内联改 IP 表单，避免目标陈旧
+        self.ip_form = None;
         let raw = self.ip_input.read(cx).value().trim().to_string();
         let targets = if raw.is_empty() {
             DeviceDiscoveryService::broadcast_targets()
@@ -450,14 +542,14 @@ impl DeviceDiscoveryView {
         cx.notify();
     }
 
-    /// 检查是否允许发起 N2 操作：发现与打开 ADB 共用 UDP 套接字，须互斥
-    /// （一方进行中时另一方禁用并提示）。
-    fn open_adb_blocked(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 检查是否允许发起写操作（OPEN_ADB / UPDATE_IP / RESTART_DEVICE）：
+    /// 发现与写操作共用 UDP 套接字，须互斥（一方进行中时另一方禁用并提示）。
+    fn write_op_blocked(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.scanning {
             operation_log::notify_warn(
                 window,
                 cx,
-                "正在发现设备，请等待发现结束或取消后再打开 ADB",
+                "正在发现设备，请等待发现结束或取消后再执行下发操作",
             );
             return true;
         }
@@ -465,11 +557,21 @@ impl DeviceDiscoveryView {
             operation_log::notify_warn(
                 window,
                 cx,
-                "已有打开 ADB 操作进行中，请等待完成或取消",
+                "已有下发操作进行中，请等待完成或取消",
             );
             return true;
         }
         false
+    }
+
+    /// 当前已勾选且可操作的设备（按发现顺序，即列表顺序；批量打开 ADB /
+    /// 批量改 IP / 批量重启共用）。
+    fn checked_operable_devices(&self) -> Vec<DiscoveredDevice> {
+        self.discovered
+            .iter()
+            .filter(|d| d.is_operable() && self.checked.contains(&d.dedup_key()))
+            .cloned()
+            .collect()
     }
 
     /// 单台设备「打开 ADB」二次确认（约束 3.5-2 / D-042：AlertDialog Danger
@@ -484,7 +586,7 @@ impl DeviceDiscoveryView {
             operation_log::notify_warn(window, cx, "非 Android 设备，不支持 ADB 操作");
             return;
         }
-        if self.open_adb_blocked(window, cx) {
+        if self.write_op_blocked(window, cx) {
             return;
         }
         if device.mac.trim().is_empty() {
@@ -538,15 +640,10 @@ impl DeviceDiscoveryView {
     /// 批量「打开 ADB」二次确认（D-043：仅勾选的可操作设备；逐台回显目标与
     /// 全部参数，非 Android 自动跳过）。
     fn confirm_open_adb_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_adb_blocked(window, cx) {
+        if self.write_op_blocked(window, cx) {
             return;
         }
-        let targets: Vec<DiscoveredDevice> = self
-            .discovered
-            .iter()
-            .filter(|d| d.is_operable() && self.checked.contains(&d.dedup_key()))
-            .cloned()
-            .collect();
+        let targets = self.checked_operable_devices();
         if targets.is_empty() {
             operation_log::notify_warn(window, cx, "请先勾选要打开 ADB 的设备");
             return;
@@ -586,9 +683,9 @@ impl DeviceDiscoveryView {
         let description = format!(
             "将按顺序逐台下发（相邻设备间隔 ≥{}ms；单台最多尝试 {} 次、每次等待 {}ms、重试间隔 ≥{}ms），收到回执后自动 adb connect：\n{}下发参数：ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer，PHYSICAL_ADDRESS=<各自 MAC 原样回传>{skip_note}",
             BATCH_DEVICE_INTERVAL.as_millis(),
-            OPEN_ADB_MAX_ATTEMPTS,
-            OPEN_ADB_ATTEMPT_WAIT.as_millis(),
-            OPEN_ADB_RETRY_INTERVAL.as_millis(),
+            COMMAND_MAX_ATTEMPTS,
+            COMMAND_ATTEMPT_WAIT.as_millis(),
+            COMMAND_RETRY_INTERVAL.as_millis(),
             lines,
         );
         let this = cx.weak_entity();
@@ -732,7 +829,7 @@ impl DeviceDiscoveryView {
                     return;
                 }
                 match result {
-                    Ok(OpenAdbStatus::Receipt) => {
+                    Ok(CommandStatus::Receipt) => {
                         // 2) 收到回执：自动 adb connect <IP>:5555（短暂重试）
                         let _ = this.update(cx, |view, cx| {
                             view.op_status
@@ -825,12 +922,12 @@ impl DeviceDiscoveryView {
                             }
                         }
                     }
-                    Ok(OpenAdbStatus::Timeout) => {
+                    Ok(CommandStatus::Timeout) => {
                         fail_count += 1;
                         let reason = format!(
-                            "未收到设备回执（最多尝试 {OPEN_ADB_MAX_ATTEMPTS} 次，每次等待 {} 秒、重试间隔 ≥{} 秒；请确认设备内 ITC 医护 App 正在运行、网络可达）",
-                            OPEN_ADB_ATTEMPT_WAIT.as_secs_f32(),
-                            OPEN_ADB_RETRY_INTERVAL.as_secs_f32(),
+                            "未收到设备回执（最多尝试 {COMMAND_MAX_ATTEMPTS} 次，每次等待 {} 秒、重试间隔 ≥{} 秒；请确认设备内 ITC 医护 App 正在运行、网络可达）",
+                            COMMAND_ATTEMPT_WAIT.as_secs_f32(),
+                            COMMAND_RETRY_INTERVAL.as_secs_f32(),
                         );
                         tracing::warn!(
                             "打开 ADB 超时：{name} MAC {mac}：{reason}"
@@ -849,7 +946,7 @@ impl DeviceDiscoveryView {
                             cx.notify();
                         });
                     }
-                    Ok(OpenAdbStatus::Cancelled) => {
+                    Ok(CommandStatus::Cancelled) => {
                         cancelled_count += 1;
                         let _ = this.update(cx, |view, cx| {
                             view.op_status
@@ -918,18 +1015,869 @@ impl DeviceDiscoveryView {
         .detach();
     }
 
-    /// 取消进行中的 N2 操作（软取消：置位后单台当前等待最多 100ms 内结束，
-    /// 剩余设备在线程内标记为已取消）。
-    fn cancel_open_adb(&mut self, cx: &mut Context<Self>) {
+    /// 取消进行中的写操作（OPEN_ADB / UPDATE_IP / RESTART_DEVICE 共用；
+    /// 软取消：置位后单台当前等待最多 100ms 内结束，剩余设备在线程内标记已取消）。
+    fn cancel_write_op(&mut self, cx: &mut Context<Self>) {
         if !self.opening {
             return;
         }
         if let Some(flag) = &self.op_cancel {
             flag.store(true, Ordering::Relaxed);
         }
-        self.op_progress = Some("正在取消打开 ADB…".into());
-        tracing::info!("打开 ADB：用户请求取消");
+        self.op_progress = Some("正在取消操作…".into());
+        tracing::info!("写操作：用户请求取消");
         cx.notify();
+    }
+
+    // ================= N3：改 IP 与重启 =================
+
+    /// 打开单台「改 IP」内联表单（预填当前 IP / 掩码 / 网关 / DNS，便于微调
+    /// 或仅改网关/DNS；当前配置会随确认框与操作日志记录以便回滚）。
+    fn open_ip_form_single(
+        &mut self,
+        device: DiscoveredDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !device.is_operable() {
+            operation_log::notify_warn(window, cx, "非 Android 设备，不支持 ADB 操作");
+            return;
+        }
+        if self.write_op_blocked(window, cx) {
+            return;
+        }
+        let ip_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("新 IP（如 172.16.14.30）")
+                .default_value(device.ip.trim().to_string())
+        });
+        let mask_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("子网掩码（如 255.255.255.0）")
+                .default_value(device.mask.trim().to_string())
+        });
+        let gateway_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("网关（如 172.16.14.254）")
+                .default_value(device.gateway.trim().to_string())
+        });
+        let dns_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("DNS（如 8.8.8.8）")
+                .default_value(device.dns.trim().to_string())
+        });
+        self.ip_form = Some(IpForm {
+            mode: IpFormMode::Single(device),
+            ip_input,
+            mask_input,
+            gateway_input,
+            dns_input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 打开批量「改 IP」内联表单（用户选定「基准 IP + 自动递增」：
+    /// 按已勾选设备顺序逐台 +1；掩码/网关/DNS 沿用首台当前值，可修改）。
+    fn open_ip_form_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.write_op_blocked(window, cx) {
+            return;
+        }
+        let targets = self.checked_operable_devices();
+        if targets.is_empty() {
+            operation_log::notify_warn(window, cx, "请先勾选要改 IP 的设备（仅 Android 设备）");
+            return;
+        }
+        let first = &targets[0];
+        let ip_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("基准 IP（如 172.16.14.30，按顺序逐台 +1）")
+        });
+        let mask_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("子网掩码（如 255.255.255.0）")
+                .default_value(first.mask.trim().to_string())
+        });
+        let gateway_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("网关（如 172.16.14.254）")
+                .default_value(first.gateway.trim().to_string())
+        });
+        let dns_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("DNS（如 8.8.8.8）")
+                .default_value(first.dns.trim().to_string())
+        });
+        self.ip_form = Some(IpForm {
+            mode: IpFormMode::Batch { targets },
+            ip_input,
+            mask_input,
+            gateway_input,
+            dns_input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 收起改 IP 内联表单（不发送任何报文）。
+    fn cancel_ip_form(&mut self, cx: &mut Context<Self>) {
+        if self.ip_form.take().is_some() {
+            tracing::info!("设备发现：取消改 IP 表单（未发送报文）");
+            cx.notify();
+        }
+    }
+
+    /// 改 IP 表单「下一步」：校验 → 打开 AlertDialog Danger 二次确认
+    /// （单台回显旧/新配置与全部参数；批量逐台预览原 IP → 新 IP）。
+    /// 校验失败只更新表单内错误，不弹窗、不发送。
+    fn confirm_ip_form_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.ip_form.as_ref() else {
+            return;
+        };
+        if self.write_op_blocked(window, cx) {
+            return;
+        }
+        let mode = form.mode.clone();
+        let ip_raw = form.ip_input.read(cx).value().to_string();
+        let mask_raw = form.mask_input.read(cx).value().to_string();
+        let gateway_raw = form.gateway_input.read(cx).value().to_string();
+        let dns_raw = form.dns_input.read(cx).value().to_string();
+
+        let prepared: Result<(Vec<N3Task>, bool), String> = (|| {
+            match mode {
+                IpFormMode::Single(device) => {
+                    let config =
+                        UpdateIpConfig::parse(&ip_raw, &mask_raw, &gateway_raw, &dns_raw)?;
+                    // 组包前校验全部必需字段（MAC / DEVICE_NAME / DEVICE_TYPE 回显）
+                    build_update_ip_packet(
+                        &device.mac,
+                        &config,
+                        &device.name,
+                        &device.device_type,
+                    )?;
+                    let target_macs = vec![device.dedup_key()];
+                    if let Some(conflict) = ip_conflicts_with_other_device(
+                        &config.ip,
+                        &self.discovered,
+                        &target_macs,
+                    ) {
+                        return Err(format!(
+                            "新 IP {0} 与已发现的其他设备当前 IP 冲突：{conflict}（请更换地址）",
+                            config.ip
+                        ));
+                    }
+                    Ok((
+                        vec![N3Task {
+                            device,
+                            action: N3Action::UpdateIp(config),
+                        }],
+                        false,
+                    ))
+                }
+                IpFormMode::Batch { targets } => {
+                    let configs = plan_incremental_ip_batch(
+                        &ip_raw,
+                        &mask_raw,
+                        &gateway_raw,
+                        &dns_raw,
+                        targets.len(),
+                    )?;
+                    let target_macs: Vec<String> =
+                        targets.iter().map(|d| d.dedup_key()).collect();
+                    let mut tasks = Vec::with_capacity(targets.len());
+                    for (ix, (device, config)) in targets.into_iter().zip(configs).enumerate() {
+                        build_update_ip_packet(
+                            &device.mac,
+                            &config,
+                            &device.name,
+                            &device.device_type,
+                        )
+                        .map_err(|err| {
+                            format!("第 {} 台（{}）：{err}", ix + 1, device_display_name(&device))
+                        })?;
+                        if let Some(conflict) = ip_conflicts_with_other_device(
+                            &config.ip,
+                            &self.discovered,
+                            &target_macs,
+                        ) {
+                            return Err(format!(
+                                "第 {} 台（{}）新 IP {} 与已发现的其他设备当前 IP 冲突：{conflict}（请更换基准 IP）",
+                                ix + 1,
+                                device_display_name(&device),
+                                config.ip
+                            ));
+                        }
+                        tasks.push(N3Task {
+                            device,
+                            action: N3Action::UpdateIp(config),
+                        });
+                    }
+                    Ok((tasks, true))
+                }
+            }
+        })();
+        let (tasks, is_batch) = match prepared {
+            Ok(value) => value,
+            Err(message) => {
+                if let Some(form) = self.ip_form.as_mut() {
+                    form.error = Some(message.clone().into());
+                }
+                tracing::warn!("设备发现：改 IP 表单校验失败：{message}");
+                cx.notify();
+                return;
+            }
+        };
+        let count = tasks.len();
+        let this = cx.weak_entity();
+        let tasks_for_ok = tasks.clone();
+        let description = if is_batch {
+            let mut lines = String::new();
+            let first_new = match &tasks[0].action {
+                N3Action::UpdateIp(config) => config.clone(),
+                N3Action::Restart => unreachable!("改 IP 表单只会生成 UPDATE_IP 任务"),
+            };
+            for (ix, task) in tasks.iter().enumerate() {
+                if let N3Action::UpdateIp(config) = &task.action {
+                    lines.push_str(&format!(
+                        "{}. {}（{}） MAC {}：原 IP {} → 新 IP {}（掩码 {} / 网关 {} / DNS {}）\n",
+                        ix + 1,
+                        device_display_name(&task.device),
+                        task.device.type_label(),
+                        task.device.mac,
+                        task.device.ip,
+                        config.ip,
+                        config.mask,
+                        config.gateway,
+                        config.dns,
+                    ));
+                }
+            }
+            format!(
+                "批量改 IP（基准 IP + 自动递增，共 {count} 台）。将按下列顺序逐台下发 UPDATE_IP（相邻设备间隔 ≥{}ms；单台最多尝试 {} 次、每次等待 {}ms、重试间隔 ≥{}ms）：\n{lines}\n下发参数：ACTIONCODE=MedicalModifyNet，CMD=MedicalServer，PHYSICAL_ADDRESS_0=<各自 MAC>，IP_0=<逐台新 IP>，MASK_0={}，GATEWAY_0={}，DNS_0={}，DEVICE_NAME=<回显设备原名称>，DEVICE_TYPE=<回显设备原类型>\n旧配置（每台原 IP/掩码/网关/DNS）与全部新配置将写入操作日志以便回滚。\n设备改完 IP 后必然重启且可能来不及回执；重启后原 adb connect 地址失效，请按各自新 IP 重新发现并连接。",
+                BATCH_DEVICE_INTERVAL.as_millis(),
+                COMMAND_MAX_ATTEMPTS,
+                COMMAND_ATTEMPT_WAIT.as_millis(),
+                COMMAND_RETRY_INTERVAL.as_millis(),
+                first_new.mask,
+                first_new.gateway,
+                first_new.dns,
+            )
+        } else {
+            let task = &tasks[0];
+            let device = &task.device;
+            let config = match &task.action {
+                N3Action::UpdateIp(config) => config,
+                N3Action::Restart => unreachable!("改 IP 表单只会生成 UPDATE_IP 任务"),
+            };
+            format!(
+                "目标设备：{}（{}）\nMAC：{}\n下发目标（旧 IP）：{}:{}\n\n当前配置（已记入操作日志，可用于回滚）：\n  IP {} / 掩码 {} / 网关 {} / DNS {}\n新配置：\n  IP {} / 掩码 {} / 网关 {} / DNS {}\n\n下发参数：ACTIONCODE=MedicalModifyNet，CMD=MedicalServer，PHYSICAL_ADDRESS_0={}，IP_0={}，MASK_0={}，GATEWAY_0={}，DNS_0={}，DEVICE_NAME={}，DEVICE_TYPE={}\n重试：最多 {} 次、每次等待 {}ms、重试间隔 ≥{}ms\n提示：设备将立即重启；原 adb connect 地址失效，请按新 IP {} 重新发现并连接。",
+                device_display_name(device),
+                device.type_label(),
+                device.mac,
+                device.ip,
+                device.protocol_port,
+                device.ip,
+                device.mask,
+                device.gateway,
+                device.dns,
+                config.ip,
+                config.mask,
+                config.gateway,
+                config.dns,
+                device.mac,
+                config.ip,
+                config.mask,
+                config.gateway,
+                config.dns,
+                device.name.trim(),
+                device.device_type.trim(),
+                COMMAND_MAX_ATTEMPTS,
+                COMMAND_ATTEMPT_WAIT.as_millis(),
+                COMMAND_RETRY_INTERVAL.as_millis(),
+                config.ip,
+            )
+        };
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
+            let danger = cx.theme().danger;
+            let this = this.clone();
+            let tasks_for_ok = tasks_for_ok.clone();
+            alert
+                .title(if is_batch {
+                    format!("批量修改设备 IP 并重启设备（{count} 台）？")
+                } else {
+                    "修改设备 IP 并重启设备？".to_string()
+                })
+                .width(px(if is_batch { 720. } else { 620. }))
+                .child(
+                    Label::new(
+                        "将通过 ITC UDP 协议向设备下发 UPDATE_IP（MedicalModifyNet）修改网络配置。设备端对参数无任何校验，且改完必然重启（异常路径也重启）；IP/掩码/网关配错将导致设备失联、需现场救砖。请逐项核对下列地址与参数。",
+                    )
+                    .text_sm()
+                    .text_color(danger),
+                )
+                .description(description.clone())
+                .show_cancel(true)
+                .ok_text(if is_batch {
+                    format!("确认修改 {count} 台 IP 并重启")
+                } else {
+                    "确认修改 IP 并重启".to_string()
+                })
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let this = this.clone();
+                    let tasks = tasks_for_ok.clone();
+                    let _ = this.update(cx, |view, cx| {
+                        // 已二次确认：关闭表单并串行下发
+                        view.ip_form = None;
+                        view.execute_n3_batch(tasks, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// 单台「重启」确认（AlertDialog Danger：回显目标设备与全部参数）。
+    fn confirm_restart_single(
+        &mut self,
+        device: DiscoveredDevice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !device.is_operable() {
+            operation_log::notify_warn(window, cx, "非 Android 设备，不支持 ADB 操作");
+            return;
+        }
+        if self.write_op_blocked(window, cx) {
+            return;
+        }
+        if device.mac.trim().is_empty() || build_restart_device_packet(&device.mac).is_none() {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "目标 MAC 为空或非法，已拒绝发送（空 MAC 的 RESTART_DEVICE 会重启全网所有设备）",
+            );
+            return;
+        }
+        let this = cx.weak_entity();
+        let task_for_ok = N3Task {
+            device: device.clone(),
+            action: N3Action::Restart,
+        };
+        let mac = device.mac.trim().to_string();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
+            let danger = cx.theme().danger;
+            let this = this.clone();
+            let task_for_ok = task_for_ok.clone();
+            alert
+                .title("重启该设备？")
+                .width(px(580.))
+                .child(
+                    Label::new(
+                        "将通过 ITC UDP 协议向设备下发 RESTART_DEVICE（MedicalRequestReboot）指令，设备将立即重启（医疗终端会短暂离线）。指令强制携带目标 MAC，仅命中所列设备；协议无鉴权，请确认目标无误。",
+                    )
+                    .text_sm()
+                    .text_color(danger),
+                )
+                .description(format!(
+                    "目标设备：{}（{}）\nIP：{}\nUDP 端口：{}\nMAC：{}\n\n下发参数：ACTIONCODE=MedicalRequestReboot，CMD=MedicalServer，PHYSICAL_ADDRESS={}（单播目标 {}:{}）\n重试：最多 {} 次、每次等待 {}ms、重试间隔 ≥{}ms；设备重启可能来不及回执，此时按「已发送未收到回执」记录。",
+                    device_display_name(&device),
+                    device.type_label(),
+                    device.ip,
+                    device.protocol_port,
+                    device.mac,
+                    mac,
+                    device.ip,
+                    device.protocol_port,
+                    COMMAND_MAX_ATTEMPTS,
+                    COMMAND_ATTEMPT_WAIT.as_millis(),
+                    COMMAND_RETRY_INTERVAL.as_millis(),
+                ))
+                .show_cancel(true)
+                .ok_text("确认重启")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let this = this.clone();
+                    let task = task_for_ok.clone();
+                    let _ = this.update(cx, |view, cx| view.execute_n3_batch(vec![task], cx));
+                    true
+                })
+        });
+    }
+
+    /// 批量「重启」确认（最强二次确认：逐台列出目标设备名称/类型/IP/UDP
+    /// 端口/MAC，空 MAC 整批拒绝）。
+    fn confirm_restart_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.write_op_blocked(window, cx) {
+            return;
+        }
+        let targets = self.checked_operable_devices();
+        if targets.is_empty() {
+            operation_log::notify_warn(window, cx, "请先勾选要重启的设备");
+            return;
+        }
+        if targets
+            .iter()
+            .any(|d| d.mac.trim().is_empty() || build_restart_device_packet(&d.mac).is_none())
+        {
+            operation_log::notify_warn(
+                window,
+                cx,
+                "存在 MAC 为空或非法的目标设备，已整批拒绝发送（空 MAC 的 RESTART_DEVICE 会重启全网所有设备）",
+            );
+            return;
+        }
+        let count = targets.len();
+        let mut lines = String::new();
+        for (ix, device) in targets.iter().enumerate() {
+            lines.push_str(&format!(
+                "{}. {}（{}） IP {} UDP 端口 {} MAC {}\n",
+                ix + 1,
+                device_display_name(device),
+                device.type_label(),
+                device.ip,
+                device.protocol_port,
+                device.mac,
+            ));
+        }
+        let description = format!(
+            "将按顺序逐台下发 RESTART_DEVICE（相邻设备间隔 ≥{}ms；单台最多尝试 {} 次、每次等待 {}ms、重试间隔 ≥{}ms）：\n{lines}\n下发参数：ACTIONCODE=MedicalRequestReboot，CMD=MedicalServer，PHYSICAL_ADDRESS=<各自 MAC 原样回传，单播各自 IP:端口>\n设备会立即重启并短暂离线；重启可能来不及回执，未收到回执时按「已发送未收到回执」记录。",
+            BATCH_DEVICE_INTERVAL.as_millis(),
+            COMMAND_MAX_ATTEMPTS,
+            COMMAND_ATTEMPT_WAIT.as_millis(),
+            COMMAND_RETRY_INTERVAL.as_millis(),
+        );
+        let this = cx.weak_entity();
+        let tasks: Vec<N3Task> = targets
+            .into_iter()
+            .map(|device| N3Task {
+                device,
+                action: N3Action::Restart,
+            })
+            .collect();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
+            let danger = cx.theme().danger;
+            let this = this.clone();
+            let tasks = tasks.clone();
+            alert
+                .title(format!("批量重启设备（{count} 台）？"))
+                .width(px(660.))
+                .child(
+                    Label::new(
+                        "将向下列每一台设备下发 RESTART_DEVICE（MedicalRequestReboot）指令，所有设备会立即重启（约造成全部目标短暂离线）。请逐台核对名称、IP 与 MAC；协议无鉴权且不可撤销。",
+                    )
+                    .text_sm()
+                    .text_color(danger),
+                )
+                .description(description.clone())
+                .show_cancel(true)
+                .ok_text(format!("确认重启 {count} 台"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, cx| {
+                    let this = this.clone();
+                    let tasks = tasks.clone();
+                    let _ = this.update(cx, |view, cx| view.execute_n3_batch(tasks, cx));
+                    true
+                })
+        });
+    }
+
+    /// 执行 N3 批量写操作（UPDATE_IP 或 RESTART_DEVICE）：串行逐台下发，
+    /// 相邻间隔 ≥300ms、可取消；逐台回写列表行并写 operation_log（含旧/新
+    /// 配置）；默认重试 3 次/等待 1.5s/间隔 ≥2s；收到回执记已确认，超时无回执
+    /// 记「已发送未收到回执（设备可能已重启）」。
+    fn execute_n3_batch(&mut self, tasks: Vec<N3Task>, cx: &mut Context<Self>) {
+        if tasks.is_empty() || self.opening {
+            return;
+        }
+        // 防御 1：任一目标 MAC 为空/非法整批拒绝（空 MAC 的 RESTART_DEVICE 会重启全网）
+        if tasks
+            .iter()
+            .any(|t| t.device.mac.trim().is_empty())
+        {
+            self.error =
+                Some("存在 MAC 为空的目标设备，已拒绝发送（写操作必须显式携带目标 MAC）".into());
+            cx.notify();
+            return;
+        }
+        // 防御 2：UPDATE_IP 任务再次校验必需字段（MAC/DEVICE_NAME/DEVICE_TYPE/配置）
+        if let Some(err) = tasks.iter().enumerate().find_map(|(ix, task)| {
+            match &task.action {
+                N3Action::UpdateIp(config) => {
+                    build_update_ip_packet(
+                        &task.device.mac,
+                        config,
+                        &task.device.name,
+                        &task.device.device_type,
+                    )
+                    .err()
+                    .map(|msg| {
+                        format!(
+                            "第 {} 台（{}）{msg}",
+                            ix + 1,
+                            device_display_name(&task.device)
+                        )
+                    })
+                }
+                N3Action::Restart => build_restart_device_packet(&task.device.mac)
+                    .is_none()
+                    .then(|| {
+                        format!(
+                            "第 {} 台（{}）目标 MAC 为空或非法，已拒绝发送",
+                            ix + 1,
+                            device_display_name(&task.device)
+                        )
+                    }),
+            }
+        }) {
+            self.error = Some(format!("已拒绝发送：{err}").into());
+            cx.notify();
+            return;
+        }
+        let is_update_ip = matches!(&tasks[0].action, N3Action::UpdateIp(_));
+        let action_label = if is_update_ip {
+            "UPDATE_IP"
+        } else {
+            "RESTART_DEVICE"
+        };
+        let action_code = if is_update_ip {
+            "MedicalModifyNet"
+        } else {
+            "MedicalRequestReboot"
+        };
+        let total = tasks.len();
+
+        if let Some(flag) = self.op_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.op_generation += 1;
+        let gen = self.op_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.op_cancel = Some(cancel.clone());
+        self.opening = true;
+        self.error = None;
+        self.ip_form = None;
+        self.checked.clear();
+        for task in &tasks {
+            let key = task.device.dedup_key();
+            let initial = match &task.action {
+                N3Action::UpdateIp(_) => DeviceOpenState::UpdatingIp,
+                N3Action::Restart => DeviceOpenState::Restarting,
+            };
+            self.op_status.insert(key, initial);
+        }
+        self.op_progress = Some(
+            if is_update_ip {
+                format!("正在修改 IP（0/{total}）…")
+            } else {
+                format!("正在重启设备（0/{total}）…")
+            }
+            .into(),
+        );
+
+        // 发送前记录目标与完整配置（UPDATE_IP 含旧配置以便回滚）
+        let targets_summary: Vec<String> = tasks
+            .iter()
+            .map(|task| match &task.action {
+                N3Action::UpdateIp(config) => format!(
+                    "{}（{}） MAC {}：旧配置 IP {} / 掩码 {} / 网关 {} / DNS {} → 新配置 IP {} / 掩码 {} / 网关 {} / DNS {}（DEVICE_NAME={}，DEVICE_TYPE={}）",
+                    device_display_name(&task.device),
+                    task.device.type_label(),
+                    task.device.mac,
+                    task.device.ip,
+                    task.device.mask,
+                    task.device.gateway,
+                    task.device.dns,
+                    config.ip,
+                    config.mask,
+                    config.gateway,
+                    config.dns,
+                    task.device.name.trim(),
+                    task.device.device_type.trim(),
+                ),
+                N3Action::Restart => format!(
+                    "{}（{}） IP {} UDP 端口 {} MAC {}",
+                    device_display_name(&task.device),
+                    task.device.type_label(),
+                    task.device.ip,
+                    task.device.protocol_port,
+                    task.device.mac,
+                ),
+            })
+            .collect();
+        tracing::info!("{action_label} 开始：共 {total} 台（代际 {gen}）");
+        operation_log::record(
+            cx,
+            OpLogLevel::Info,
+            format!(
+                "设备发现：下发 {action_label}（共 {total} 台，ACTIONCODE={action_code}，CMD=MedicalServer）：{}",
+                targets_summary.join("；")
+            ),
+        );
+        cx.notify();
+
+        let service = self.service.clone();
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut acked = 0usize;
+            let mut unacked = 0usize;
+            let mut failed = 0usize;
+            let mut cancelled_count = 0usize;
+            for (ix, task) in tasks.iter().enumerate() {
+                let key = task.device.dedup_key();
+                let name = device_display_name(&task.device);
+                let type_label = task.device.type_label();
+                let mac = task.device.mac.trim().to_string();
+                // 批量相邻两台间隔 ≥300ms（首台不等；可被取消打断）
+                if ix > 0 && !cancel.load(Ordering::Relaxed) {
+                    executor.timer(BATCH_DEVICE_INTERVAL).await;
+                }
+                let current = this
+                    .update(cx, |view, _| view.op_generation == gen)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled_count += 1;
+                    let _ = this.update(cx, |view, cx| {
+                        view.op_status
+                            .insert(key.clone(), DeviceOpenState::Cancelled);
+                        cx.notify();
+                    });
+                    continue;
+                }
+                let (active_state, progress_text) = match &task.action {
+                    N3Action::UpdateIp(_) => (
+                        DeviceOpenState::UpdatingIp,
+                        format!("正在修改 IP（{}/{}）：{}…", ix + 1, total, name),
+                    ),
+                    N3Action::Restart => (
+                        DeviceOpenState::Restarting,
+                        format!("正在重启设备（{}/{}）：{}…", ix + 1, total, name),
+                    ),
+                };
+                let _ = this.update(cx, |view, cx| {
+                    view.op_progress = Some(progress_text.into());
+                    view.op_status.insert(key.clone(), active_state);
+                    cx.notify();
+                });
+
+                let result = match &task.action {
+                    N3Action::UpdateIp(config) => {
+                        service
+                            .update_ip(
+                                &executor,
+                                &task.device.ip,
+                                &task.device.mac,
+                                config.clone(),
+                                &task.device.name,
+                                &task.device.device_type,
+                                task.device.protocol_port,
+                                cancel.clone(),
+                            )
+                            .await
+                    }
+                    N3Action::Restart => {
+                        service
+                            .restart_device(
+                                &executor,
+                                &task.device.ip,
+                                &task.device.mac,
+                                task.device.protocol_port,
+                                cancel.clone(),
+                            )
+                            .await
+                    }
+                };
+                let current = this
+                    .update(cx, |view, _| view.op_generation == gen)
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+                match result {
+                    Ok(CommandStatus::Receipt) => {
+                        acked += 1;
+                        match &task.action {
+                            N3Action::UpdateIp(config) => {
+                                let new_ip = config.ip.clone();
+                                tracing::info!(
+                                    "UPDATE_IP 成功：{name} MAC {mac} {} → {new_ip}（已收到回执，设备将重启）",
+                                    task.device.ip
+                                );
+                                let _ = this.update(cx, |view, cx| {
+                                    view.op_status.insert(
+                                        key.clone(),
+                                        DeviceOpenState::IpAcked(new_ip.clone()),
+                                    );
+                                    operation_log::record(
+                                        cx,
+                                        OpLogLevel::Success,
+                                        format!(
+                                            "设备发现：UPDATE_IP 已收到回执（{name} {type_label} MAC {mac}）：旧配置 IP {} / 掩码 {} / 网关 {} / DNS {} → 新配置 IP {} / 掩码 {} / 网关 {} / DNS {}；设备将重启，请按新 IP {new_ip} 重新发现/连接",
+                                            task.device.ip,
+                                            task.device.mask,
+                                            task.device.gateway,
+                                            task.device.dns,
+                                            config.ip,
+                                            config.mask,
+                                            config.gateway,
+                                            config.dns,
+                                        ),
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                            N3Action::Restart => {
+                                tracing::info!(
+                                    "RESTART_DEVICE 成功：{name} MAC {mac}（已收到回执，设备将重启）"
+                                );
+                                let _ = this.update(cx, |view, cx| {
+                                    view.op_status
+                                        .insert(key.clone(), DeviceOpenState::RestartAcked);
+                                    operation_log::record(
+                                        cx,
+                                        OpLogLevel::Success,
+                                        format!(
+                                            "设备发现：RESTART_DEVICE 已收到回执（{name} {type_label} IP {} MAC {mac}），设备将重启",
+                                            task.device.ip
+                                        ),
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                    Ok(CommandStatus::Timeout) => {
+                        unacked += 1;
+                        match &task.action {
+                            N3Action::UpdateIp(config) => {
+                                let new_ip = config.ip.clone();
+                                tracing::warn!(
+                                    "UPDATE_IP 未收到回执：{name} MAC {mac} {} → {new_ip}（已发送，设备可能已重启）",
+                                    task.device.ip
+                                );
+                                let _ = this.update(cx, |view, cx| {
+                                    view.op_status.insert(
+                                        key.clone(),
+                                        DeviceOpenState::IpUnacked(new_ip.clone()),
+                                    );
+                                    operation_log::record(
+                                        cx,
+                                        OpLogLevel::Warning,
+                                        format!(
+                                            "设备发现：UPDATE_IP 已发送但未收到回执（{name} {type_label} MAC {mac}）：旧配置 IP {} / 掩码 {} / 网关 {} / DNS {} → 新配置 IP {} / 掩码 {} / 网关 {} / DNS {}；设备可能已改完 IP 并重启，请按新 IP {new_ip} 重新发现确认",
+                                            task.device.ip,
+                                            task.device.mask,
+                                            task.device.gateway,
+                                            task.device.dns,
+                                            config.ip,
+                                            config.mask,
+                                            config.gateway,
+                                            config.dns,
+                                        ),
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                            N3Action::Restart => {
+                                tracing::warn!(
+                                    "RESTART_DEVICE 未收到回执：{name} MAC {mac}（已发送，设备可能已重启）"
+                                );
+                                let _ = this.update(cx, |view, cx| {
+                                    view.op_status.insert(
+                                        key.clone(),
+                                        DeviceOpenState::RestartUnacked,
+                                    );
+                                    operation_log::record(
+                                        cx,
+                                        OpLogLevel::Warning,
+                                        format!(
+                                            "设备发现：RESTART_DEVICE 已发送但未收到回执（{name} {type_label} IP {} MAC {mac}）；设备可能已重启，若长时间未恢复可稍后重试",
+                                            task.device.ip
+                                        ),
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                    Ok(CommandStatus::Cancelled) => {
+                        cancelled_count += 1;
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Cancelled);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        let reason = format!("下发 {action_label} 失败：{err}");
+                        tracing::warn!("{action_label} 失败：{name} MAC {mac}：{err}");
+                        let _ = this.update(cx, |view, cx| {
+                            view.op_status
+                                .insert(key.clone(), DeviceOpenState::Failed(reason.clone()));
+                            operation_log::record(
+                                cx,
+                                OpLogLevel::Error,
+                                format!(
+                                    "设备发现：{reason}（{name} {type_label} IP {} MAC {mac}）",
+                                    task.device.ip
+                                ),
+                            );
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            // 收尾：汇总状态 + 通知（按代际号丢弃过期结果）
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.op_generation != gen {
+                    return;
+                }
+                view.opening = false;
+                view.op_cancel = None;
+                view.op_progress = None;
+                let op_name = if is_update_ip { "改 IP" } else { "重启" };
+                let summary = if cancelled_count > 0 && acked == 0 && unacked == 0 && failed == 0 {
+                    format!("{op_name}已取消（共 {total} 台）")
+                } else if cancelled_count > 0 {
+                    format!(
+                        "{op_name}已取消：已确认 {acked} 台、已发送未确认 {unacked} 台、失败 {failed} 台、取消 {cancelled_count} 台（共 {total} 台）"
+                    )
+                } else if failed == 0 && unacked == 0 {
+                    format!("{op_name}完成：已收到设备回执 {acked} 台（共 {total} 台）")
+                } else if acked == 0 && failed == 0 {
+                    format!(
+                        "{op_name}指令已发送：{unacked} 台未收到回执（设备可能已重启生效；共 {total} 台）"
+                    )
+                } else if acked == 0 {
+                    format!(
+                        "{op_name}失败：{failed} 台未发出、{unacked} 台已发送未确认（共 {total} 台）"
+                    )
+                } else {
+                    format!(
+                        "{op_name}部分完成：已确认 {acked} 台、已发送未确认 {unacked} 台、失败 {failed} 台（共 {total} 台）"
+                    )
+                };
+                view.status = Some(summary.clone().into());
+                tracing::info!("{action_label} 结束：{summary}");
+                operation_log::record(cx, OpLogLevel::Info, format!("设备发现：{summary}"));
+                if cancelled_count > 0 {
+                    operation_log::notify_warn(window, cx, summary);
+                } else if failed == 0 && unacked == 0 {
+                    operation_log::notify_success(window, cx, summary);
+                } else if acked == 0 && failed > 0 {
+                    operation_log::notify_error(window, cx, summary);
+                } else {
+                    operation_log::notify_warn(window, cx, summary);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -941,6 +1889,7 @@ impl Render for DeviceDiscoveryView {
         let foreground = cx.theme().foreground;
         let danger = cx.theme().danger;
         let success = cx.theme().success;
+        let warning = cx.theme().warning;
         let accent_bg = cx.theme().accent;
         let primary = cx.theme().primary;
 
@@ -1098,7 +2047,7 @@ impl Render for DeviceDiscoveryView {
             op_progress
                 .clone()
                 .map(|text| text.to_string())
-                .unwrap_or_else(|| "正在打开 ADB…".to_string())
+                .unwrap_or_else(|| "正在执行下发操作…".to_string())
         } else {
             match (&status, &error) {
                 (_, Some(err)) => err.to_string(),
@@ -1162,6 +2111,7 @@ impl Render for DeviceDiscoveryView {
             .w_full()
             .gap_2()
             .items_center()
+            .flex_wrap()
             .child(
                 Label::new(format!(
                     "当前列表 {} 台 ｜ 可操作 {} 台 ｜ 非 Android {} 台",
@@ -1215,6 +2165,8 @@ impl Render for DeviceDiscoveryView {
                     )
                     .when(!opening, |this| {
                         let weak_batch_open = weak.clone();
+                        let weak_batch_ip = weak.clone();
+                        let weak_batch_restart = weak.clone();
                         this.child(
                             Button::new("discovery-batch-open-adb")
                                 .danger()
@@ -1229,13 +2181,41 @@ impl Render for DeviceDiscoveryView {
                                     });
                                 }),
                         )
+                        .child(
+                            Button::new("discovery-batch-ip")
+                                .danger()
+                                .small()
+                                .icon(IconName::Pencil)
+                                .label(format!("改 IP（{checked_count}）"))
+                                .disabled(scanning)
+                                .tooltip("批量改 IP（基准 IP + 自动递增）：在表单填写基准 IP/掩码/网关/DNS，确认框逐台预览新地址后才会发送；每台设备改完必然重启")
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_batch_ip.update(cx, |view, cx| {
+                                        view.open_ip_form_batch(window, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("discovery-batch-restart")
+                                .danger()
+                                .small()
+                                .icon(IconName::RotateCw)
+                                .label(format!("重启（{checked_count}）"))
+                                .disabled(scanning)
+                                .tooltip("对已勾选的 Android 设备逐台下发 RESTART_DEVICE（最强二次确认后执行；设备将立即重启）")
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_batch_restart.update(cx, |view, cx| {
+                                        view.confirm_restart_checked(window, cx)
+                                    });
+                                }),
+                        )
                     })
                 })
             })
             .when(opening, |this| {
                 let weak_op_cancel = weak.clone();
                 this.child(
-                    Label::new("打开 ADB 进行中…")
+                    Label::new("下发操作进行中…")
                         .text_xs()
                         .text_color(primary),
                 )
@@ -1247,7 +2227,7 @@ impl Render for DeviceDiscoveryView {
                         .label("取消操作")
                         .on_click(move |_, _, cx| {
                             let _ = weak_op_cancel
-                                .update(cx, |view, cx| view.cancel_open_adb(cx));
+                                .update(cx, |view, cx| view.cancel_write_op(cx));
                         }),
                 )
             })
@@ -1260,6 +2240,116 @@ impl Render for DeviceDiscoveryView {
                     .text_color(cx.theme().warning),
                 )
             });
+
+        // ---------- N3 改 IP 内联表单（单台精确修改 / 批量基准 IP + 自动递增） ----------
+        let ip_form_panel: Option<gpui::AnyElement> = self.ip_form.as_ref().map(|form| {
+            let field = |label: String, input: &Entity<InputState>| {
+                v_flex()
+                    .gap_1()
+                    .child(Label::new(label).text_xs().text_color(muted_fg))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(input).small().cleanable(true)),
+                    )
+            };
+            let (title, hint, ip_label_text) = match &form.mode {
+                IpFormMode::Single(device) => (
+                    format!(
+                        "改 IP：{}（{}） 当前 IP {} / 掩码 {} / 网关 {} / DNS {}",
+                        device_display_name(device),
+                        device.type_label(),
+                        device.ip,
+                        device.mask,
+                        device.gateway,
+                        device.dns,
+                    ),
+                    "填写新配置后点「下一步」，会弹出二次确认逐项回显旧配置与新配置（不会立即发送）。确认后下发 UPDATE_IP，设备必然重启并可能来不及回执；原配置会写入操作日志以便回滚。".to_string(),
+                    "新 IP".to_string(),
+                ),
+                IpFormMode::Batch { targets } => (
+                    format!("批量改 IP（基准 IP + 自动递增，共 {} 台）", targets.len()),
+                    "按已勾选设备顺序逐台 +1 递增（首台 = 基准 IP）；掩码/网关/DNS 已预填首台当前值。下一步会逐台预览原 IP → 新 IP，确认后才逐台发送；每台设备改完必然重启，原配置写入操作日志。".to_string(),
+                    "基准 IP（自动 +1）".to_string(),
+                ),
+            };
+            let form_error = form.error.clone();
+            let weak_form_cancel = weak.clone();
+            let weak_form_next = weak.clone();
+            let danger_color = danger;
+            v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(warning)
+                .bg(accent_bg)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(IconName::Pencil).small().text_color(primary).flex_none())
+                        .child(Label::new(title).text_sm().font_semibold()),
+                )
+                .child(Label::new(hint).text_xs().text_color(muted_fg))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_end()
+                        .flex_wrap()
+                        .child(field(ip_label_text, &form.ip_input))
+                        .child(field("子网掩码".to_string(), &form.mask_input))
+                        .child(field("网关".to_string(), &form.gateway_input))
+                        .child(field("DNS".to_string(), &form.dns_input)),
+                )
+                .when_some(form_error, |this, err| {
+                    this.child(
+                        Label::new(format!("校验失败：{err}"))
+                            .text_xs()
+                            .text_color(danger_color),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Label::new("下一步仅校验并弹出二次确认，不会立即发送报文")
+                                .text_xs()
+                                .text_color(muted_fg),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("discovery-ip-form-cancel")
+                                .outline()
+                                .small()
+                                .icon(IconName::X)
+                                .label("取消")
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_form_cancel
+                                        .update(cx, |view, cx| view.cancel_ip_form(cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("discovery-ip-form-next")
+                                .danger()
+                                .small()
+                                .icon(IconName::Send)
+                                .label("下一步：确认下发")
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_form_next.update(cx, |view, cx| {
+                                        view.confirm_ip_form_next(window, cx)
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element()
+        });
 
         // ---------- 设备列表 ----------
         let list_area: gpui::AnyElement = if discovered.is_empty() {
@@ -1337,6 +2427,12 @@ impl Render for DeviceDiscoveryView {
                     let weak_open = weak.clone();
                     let device_for_open = device.clone();
                     let open_id = SharedString::from(format!("discovery-open-adb-{key}"));
+                    let weak_ip = weak.clone();
+                    let device_for_ip = device.clone();
+                    let ip_id = SharedString::from(format!("discovery-ip-{key}"));
+                    let weak_restart = weak.clone();
+                    let device_for_restart = device.clone();
+                    let restart_id = SharedString::from(format!("discovery-restart-{key}"));
                     let can_open = operable && !scanning && !opening;
                     let op_state = op_status.get(&key).cloned();
 
@@ -1354,6 +2450,7 @@ impl Render for DeviceDiscoveryView {
                                 .w_full()
                                 .gap_2()
                                 .items_center()
+                                .flex_wrap()
                                 .child(
                                     Checkbox::new(check_id)
                                         .small()
@@ -1439,12 +2536,64 @@ impl Render for DeviceDiscoveryView {
                                             this.tooltip("正在发现设备，请等待发现结束或取消")
                                         })
                                         .when(operable && opening, |this| {
-                                            this.tooltip("正在打开 ADB，请等待完成或取消")
+                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
                                         })
                                         .on_click(move |_, window, cx| {
                                             let device = device_for_open.clone();
                                             let _ = weak_open.update(cx, |view, cx| {
                                                 view.confirm_open_adb_single(device, window, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(ip_id)
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Pencil)
+                                        .label("改 IP")
+                                        .disabled(!can_open)
+                                        .when(!operable, |this| {
+                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
+                                        })
+                                        .when(operable && scanning, |this| {
+                                            this.tooltip("正在发现设备，请等待发现结束或取消")
+                                        })
+                                        .when(operable && opening, |this| {
+                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
+                                        })
+                                        .when(can_open, |this| {
+                                            this.tooltip("填写新 IP/掩码/网关/DNS 并二次确认后下发 UPDATE_IP；设备将立即重启")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let device = device_for_ip.clone();
+                                            let _ = weak_ip.update(cx, |view, cx| {
+                                                view.open_ip_form_single(device, window, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(restart_id)
+                                        .danger()
+                                        .small()
+                                        .icon(IconName::RotateCw)
+                                        .label("重启")
+                                        .disabled(!can_open)
+                                        .when(!operable, |this| {
+                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
+                                        })
+                                        .when(operable && scanning, |this| {
+                                            this.tooltip("正在发现设备，请等待发现结束或取消")
+                                        })
+                                        .when(operable && opening, |this| {
+                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
+                                        })
+                                        .when(can_open, |this| {
+                                            this.tooltip("二次确认后下发 RESTART_DEVICE（强制携带目标 MAC）；设备将立即重启")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let device = device_for_restart.clone();
+                                            let _ = weak_restart.update(cx, |view, cx| {
+                                                view.confirm_restart_single(device, window, cx)
                                             });
                                         }),
                                 ),
@@ -1495,8 +2644,15 @@ impl Render for DeviceDiscoveryView {
                         .when(op_state.is_some(), |this| {
                             let state = op_state.clone().expect("op_state 已判空");
                             let state_color = match &state {
-                                DeviceOpenState::Opening | DeviceOpenState::Connecting => primary,
-                                DeviceOpenState::Connected(_) => success,
+                                DeviceOpenState::Opening
+                                | DeviceOpenState::Connecting
+                                | DeviceOpenState::UpdatingIp
+                                | DeviceOpenState::Restarting => primary,
+                                DeviceOpenState::Connected(_)
+                                | DeviceOpenState::IpAcked(_)
+                                | DeviceOpenState::RestartAcked => success,
+                                DeviceOpenState::IpUnacked(_)
+                                | DeviceOpenState::RestartUnacked => warning,
                                 DeviceOpenState::Failed(_) => danger,
                                 DeviceOpenState::Cancelled => muted_fg,
                             };
@@ -1541,6 +2697,7 @@ impl Render for DeviceDiscoveryView {
             .child(status_row)
             .when(!discovered.is_empty(), |this| this.child(filter_bar))
             .when(!discovered.is_empty(), |this| this.child(batch_bar))
+            .when_some(ip_form_panel, |this, panel| this.child(panel))
             .child(list_area)
     }
 }

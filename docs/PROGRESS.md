@@ -3121,6 +3121,55 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   通过且 rustc 零警告；`cargo clippy --offline --all-targets` 23 bin /
   38 test 与基线一致零新增。界面验证由用户执行。
 
+## 第十三阶段 N3 实现：改 IP（UPDATE_IP）与重启设备（RESTART_DEVICE）（2026-12-25，D-052）
+
+用户确认 D-051「好了，可以进入 N3 了」；按规划先确认 UPDATE_IP 批量方案，
+用户选定 **「基准 IP + 自动递增」**（确认框逐台预览新 IP，发送前校验唯一/
+网段合法）。
+
+- **domain（`domain/udp_rescue.rs`）**：
+  - `UpdateIpConfig::parse`：严格四段 IPv4、连续非零掩码、同网段、排除网络/
+    广播地址、IP≠网关；`plan_incremental_ip_batch`（基准 IP 逐台 +1，任一台
+    非法整批拒绝并指明第几台）；`ip_conflicts_with_other_device`（不得与其它
+    已发现设备当前 IP 冲突）；
+  - `build_update_ip_packet`：`MedicalModifyNet` + `PHYSICAL_ADDRESS_0`（带
+    `_0`）+ `IP_0/MASK_0/GATEWAY_0/DNS_0` + 回显 `DEVICE_NAME/DEVICE_TYPE`，
+    缺失/空/控制字符返回中文错误拒绝构造；
+  - `build_restart_device_packet`：`MedicalRequestReboot` +
+    `PHYSICAL_ADDRESS`；**空/空白/含控制字符 MAC 返回 None 拒绝构造**
+    （D-043：空 MAC 会重启全网，单测锁定）；
+  - 回执判定泛化 `is_command_receipt`（CMD=MedicalClient + ACTIONCODE），
+    新增 `is_update_ip_receipt` / `is_restart_device_receipt`。
+- **service（`services/device_discovery.rs`）**：
+  - `OpenAdbStatus` → `CommandStatus`；重试常量更名 `COMMAND_MAX_ATTEMPTS`
+    / `COMMAND_ATTEMPT_WAIT` / `COMMAND_RETRY_INTERVAL`（三种写命令共用）；
+  - `run_open_adb` → `run_udp_command`（统一发送/重试/回执/取消）；新增
+    `update_ip(_blocking)` 与 `restart_device(_blocking)`；非法参数在触碰
+    socket 前拒绝（新增 `DiscoveryError::InvalidPayload`）；`Timeout` 在 N3
+    语义为「已发送未收到回执（设备可能已重启）」。
+- **UI（`ui/pages/device_discovery.rs`）**：
+  - 行内「改 IP」「重启」+ 批量条「改 IP（N）」「重启（N）」；非 Android
+    禁用，与发现/打开 ADB 互斥；
+  - 改 IP 页内内联表单（单台预填当前配置；批量填基准 IP + 预填首台掩码/
+    网关/DNS）→ 校验（失败就地显示中文原因）→ AlertDialog Danger 二次确认
+    （单台回显旧/新配置与全部参数含回滚用旧配置；批量逐台预览原 IP → 新 IP）
+    → 串行下发；确认后提示原 adb 连接失效、按新 IP 重新发现；
+  - 重启：行内/批量 AlertDialog Danger（批量逐台列出名称/类型/IP/UDP 端口/
+    MAC 与台数）；空 MAC 整批拒绝；
+  - `execute_n3_batch`：串行逐台、相邻 ≥300ms、可取消、代际号防陈旧；
+    发送前记录完整旧/新配置到 operation_log，逐台结果（已确认/已发送未确认/
+    失败/取消）回写列表行并写 operation_log；`DeviceOpenState` 扩展 N3 状态。
+- **测试**：新增 10 个单测（domain 5：配置校验、批量递增计划、冲突检查、
+  改 IP 报文与拒绝、重启报文与空 MAC 及回执；service 3：改 IP 回执与字段
+  回显、改 IP 非法参数拒绝、重启空 MAC 拒绝与回执）+ 既有测试适配，总
+  **284/284**；同时把既有 OPEN_ADB 重试间隔测试容差由 20ms 放宽至 100ms
+  （线程调度抖动曾导致 224ms 偶发误报）。
+- **验证**：`cargo test --offline` 284/284 通过；`cargo build --offline`
+  通过且 rustc 零警告；`cargo clippy --offline --all-targets` 23 bin /
+  38 test 与基线一致零新增。**N3 涉及设备真实重启与网络配置变更，真机
+  效果与界面交互由用户在场验证**；UPDATE_IP/RESTART_DEVICE 的回执报文
+  按协议对称假设实现（N1 脚本未实测过这两条命令的回执）。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -3153,29 +3202,30 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**第十三阶段「设备发现与 UDP 救援」（模块 M）：N1、N2、D-049 多端口修正
-及 D-050 分组/过滤/非 Android 排底均已通过用户真机验证**（2026-12-25 用户
-反馈「没啥问题了」）。用户随后要求调整分组 Tab 顺序与命名（全部/普通病区/
-ICU 病区/手术室病区/养老病区/其他，D-051），已完成编码，**当前等待用户
-验证调整后的 Tab 顺序**。验证通过并获用户确认后再进入 N3（改 IP + 重启；
-**UPDATE_IP 批量方案实现前须先与用户确认**：基准 IP+递增逐台预览 vs 禁用
-批量）。已知环境提示：此前 macOS 机器 UDP 16666 被僵尸套接字占用；
-Windows 机器需确认防火墙允许 UDP 16666 与 26666 入站。
+**第十三阶段「设备发现与 UDP 救援」（模块 M）：N1、N2、D-049 多端口修正、
+D-050 分组/过滤/非 Android 排底与 D-051 Tab 顺序命名调整均已通过用户真机
+验证**（2026-12-25 用户反馈「好了，可以进入 N3 了」）。N3（改 IP UPDATE_IP
++ 重启设备 RESTART_DEVICE）已完成编码（UPDATE_IP 批量方案经用户确认采用
+「基准 IP + 自动递增」，D-052），**当前等待用户在场真机验证 N3**（改 IP /
+重启会真实重启医疗终端；UPDATE_IP/RESTART_DEVICE 回执按协议对称假设实现，
+需实测确认）。验证通过后仅剩 N4 下发平台信息（默认不做，待用户明确要求）。
+已知环境提示：此前 macOS 机器 UDP 16666 被僵尸套接字占用；Windows 机器需
+确认防火墙允许 UDP 16666 与 26666 入站。
 
 - 返工 R6 阶段 1~4 已全部完成（阶段 4 由用户验收通过后启动第十三阶段）。
 - 第十三阶段里程碑（D-042）：N1 设备发现（**已通过用户真机验证**）→ N2
   打开 ADB + 自动连接（**已通过用户真机验证**）→ D-049 多端口修正（养老
   系统 26666，**已通过用户真机验证**）→ D-050 分组/过滤/非 Android 排底
-  （**已通过用户真机验证**）→ D-051 Tab 顺序与命名调整（**编码完成待用户
-  验证**）→ N3 改 IP + 重启（均必然重启设备；**UPDATE_IP 批量方案实现前
-  须与用户确认**：基准 IP+递增逐台预览 vs 禁用批量）→ N4 下发平台信息
+  （**已通过用户真机验证**）→ D-051 Tab 顺序与命名调整（**已通过用户
+  验证**）→ N3 改 IP + 重启（**编码完成待用户在场真机验证**，D-052；
+  UPDATE_IP 批量采用用户选定的「基准 IP + 自动递增」）→ N4 下发平台信息
   默认不做（待用户明确要求）。
 - 返工 R7 四次修正（滚动条包裹层、内存泄漏修复等）均已完成，滚动条用户已
   确认正常；内存泄漏用户持续观察，有其他问题另行反馈。
 - 仍待观察的协议项：`openADBStartTimer` 是否限时自动关闭 adb（N2 收到回执
   后立即自动 `adb connect`；若实测存在限时自动关 adb 需再评估 UX）。
-- 用户验证清单与结果已回填 N1/N2 及 D-049 多端口修正通过结论；D-050 分组/
-  过滤/排序改版验证结果待用户反馈。
+- 用户验证清单与结果已回填 N1/N2、D-049、D-050 及 D-051 通过结论；N3 改
+  IP / 重启真机验证结果待用户反馈（需用户在场，涉及设备真实重启）。
 
 - 历史进度：R5 九点已验收通过；返工 R6 四个阶段全部完成（阶段 1 验收通过，
   阶段 2~4 已完成并验收，用户随后指示启动第十三阶段）。
@@ -3184,11 +3234,14 @@ Windows 机器需确认防火墙允许 UDP 16666 与 26666 入站。
   N4 平台信息默认不做）、合规与风险提示见 DEVELOPMENT_PLAN.md 第十三阶段；
   模块归属 D-042、非 Android 灰显与批量操作安全规则 D-043、N1 实现决策
   D-046、类型展示与 Android 判定修订 D-047、N2 实现决策 D-048、养老系统
-  26666 多端口修正 D-049、分组 Tab/过滤/非 Android 排底 D-050。**N1 协议
-  验证完整实测记录见本文件上方「第十三阶段 N1 协议验证记录」章节**
-  （FIND_DEVICE/OPEN_ADB 双通过、三个新发现、仍未测出项）。
-- N3 改 IP/重启会真实重启医疗终端，须在用户在场时实测；D-049 养老系统
-  26666 端口对称实现（发现响应/OPEN_ADB 回执均走 26666）已通过用户真机验证。
+  26666 多端口修正 D-049、分组 Tab/过滤/非 Android 排底 D-050、Tab 顺序
+  命名调整 D-051、N3 改 IP/重启实现 D-052。**N1 协议验证完整实测记录见本
+  文件上方「第十三阶段 N1 协议验证记录」章节**（FIND_DEVICE/OPEN_ADB 双
+  通过、三个新发现、仍未测出项）。
+- N3 改 IP/重启会真实重启医疗终端，须在用户在场时实测；N3 两条命令的回执
+  按协议对称假设实现（N1 脚本未实测过 UPDATE_IP/RESTART_DEVICE 回执），
+  若真机不回执则 UI 按「已发送未收到回执（设备可能已重启）」记录，需据实测
+  反馈调整文案或策略。D-049 养老系统 26666 端口对称实现已通过用户真机验证。
 - Linux 运行时行为（R6 阶段 1 遗留）与 macOS 跨平台验证（第八/九/十阶段
   遗留）待用户具备条件后执行。
 

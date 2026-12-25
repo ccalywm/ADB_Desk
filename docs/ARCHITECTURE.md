@@ -82,7 +82,7 @@ ADB_Desk/
             │   │   ├── locator.rs   # AdbLocator：多候选路径收集 + 版本解析（KI-002）
             │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server/executor
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
-            │   ├── device_discovery.rs # DeviceDiscoveryService：设备发现与 UDP 救援（第十三阶段 N1/N2，D-049）——std::net::UdpSocket 绑定 16666 与 26666（普通系统/养老系统，按端口复用）/受限广播或单播 FIND_DEVICE/收集窗口内双端口解析去重并记录 protocol_port/按设备端口单播 OPEN_ADB 等回执（重试 3 次间隔≥2s）/软取消；无状态 Clone，ADB 连接由 UI 经 AdbService 执行
+            │   ├── device_discovery.rs # DeviceDiscoveryService：设备发现与 UDP 救援（第十三阶段 N1/N2/N3，D-049/D-052）——std::net::UdpSocket 绑定 16666 与 26666（普通系统/养老系统，按端口复用）/受限广播或单播 FIND_DEVICE/收集窗口内双端口解析去重并记录 protocol_port/按设备端口单播 OPEN_ADB、UPDATE_IP、RESTART_DEVICE 等回执（run_udp_command 统一重试 3 次间隔≥2s/取消；空 MAC 与非法参数在触碰 socket 前拒绝）/软取消；无状态 Clone，ADB 连接由 UI 经 AdbService 执行
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
             │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）+ local_quick_roots（程序目录，两处共用）
@@ -762,11 +762,11 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
         → 记录 protocol_port（收到响应的桌面监听端口）
   → 结果经 update_in 回投页面：代际号不符则丢弃；更新列表/状态/勾选集合（仅保留可操作设备）
   → operation_log 记录扫描开始与结果（只读发现不弹危险确认）
-  → 渲染期应用分组/过滤/排序（纯函数，D-050）：
-      classify_group（全部/普通病区/手术病区/ICU 病区/养老系统/其他，养老按 26666 端口区分）
+  → 渲染期应用分组/过滤/排序（纯函数，D-050/D-051）：
+      classify_group（全部/普通病区/ICU 病区/手术室病区/养老病区/其他，养老按 26666 端口区分）
       → device_matches_filter（IP/名称/类型，忽略大小写）
       → select_visible_devices（非 Android 排底部，组内保持发现顺序）
-      → TabBar 分组 + 过滤输入框（InputEvent::Change 重渲染，不重新发起发现）
+      → TabBar 分组（顺序由 DEVICE_GROUPS 决定）+ 过滤输入框（InputEvent::Change 重渲染，不重新发起发现）
 
 用户点击行内「打开 ADB」或批量条「打开 ADB（N）」
   → AlertDialog Danger 二次确认（回显目标名称/类型/IP/UDP 端口/MAC 与全部参数；非 Android 灰显跳过）
@@ -776,6 +776,28 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
         单次 1.5s、重试间隔 ≥2s、最多 3 次
       → 收到回执后经 AdbService 自动 adb connect <IP>:5555（短暂重试）
       → 逐台结果回写列表行并写 operation_log
+
+用户点击行内「改 IP」/ 批量条「改 IP（N）」（N3，D-052）
+  → 页内内联表单（单台预填当前 IP/掩码/网关/DNS；批量填基准 IP，按勾选顺序
+    逐台 +1，掩码/网关/DNS 预填首台当前值）
+  → UpdateIpConfig::parse（严格四段 IPv4/连续掩码/同网段/排除网络广播地址/
+    IP≠网关）+ build_update_ip_packet 必需字段校验 + ip_conflicts_with_other_device
+    + plan_incremental_ip_batch（批量，任一台非法整批拒绝），失败仅在表单内提示
+  → AlertDialog Danger 二次确认：单台回显旧/新配置与全部参数（旧配置可回滚）；
+    批量逐台预览原 IP → 新 IP 与配置；确认后关闭表单并串行下发：
+      DeviceDiscoveryService.update_ip：单播 UPDATE_IP（MedicalModifyNet，
+        PHYSICAL_ADDRESS_0=<MAC>，IP_0/MASK_0/GATEWAY_0/DNS_0，
+        回显 DEVICE_NAME/DEVICE_TYPE）到旧 IP:protocol_port
+      → 等 MedicalModifyNet + MedicalClient 回执（单次 1.5s、间隔 ≥2s、最多 3 次）
+      → 收到回执记「已修改并收到回执」；超时记「已发送未收到回执（设备可能已重启）」
+      → 旧/新配置与结果全部写 operation_log；提示按新 IP 重新发现/连接
+
+用户点击行内「重启」/ 批量条「重启（N）」（N3，D-052）
+  → AlertDialog Danger 二次确认（行内回显单台；批量逐台列出名称/类型/IP/UDP 端口/MAC）
+  → build_restart_device_packet 强制携带目标 MAC（空 MAC 整批拒绝，单测锁定）
+  → 串行下发 RESTART_DEVICE（MedicalRequestReboot）到各自 IP:protocol_port
+  → 等 MedicalRequestReboot + MedicalClient 回执；超时记「已发送未收到回执（设备可能已重启）」
+  → 结果与发送目标写 operation_log
 ```
 
 - 非 Android 灰显（D-043）：`classify_chip(CHIP_INFORMATION)`——已知非 Android 前缀

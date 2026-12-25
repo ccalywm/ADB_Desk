@@ -15,6 +15,13 @@
 //   CMD=MedicalClient）；重试 3 次，单次等待 1.5 秒，重试间隔 ≥2 秒（设备端
 //   畸形包 NPE 重启监听线程约有 2 秒空窗，撞空窗会误判失败）；返回回执/
 //   超时/取消状态，后续 `adb connect` 由 UI 层经 AdbService 执行；
+// - N3：UPDATE_IP（MedicalModifyNet，改 IP 且设备必然重启，必需字段
+//   PHYSICAL_ADDRESS_0 + IP_0/MASK_0/GATEWAY_0/DNS_0 + DEVICE_NAME +
+//   DEVICE_TYPE，空 MAC/空名称/空类型/非法配置拒绝构造）与 RESTART_DEVICE
+//   （MedicalRequestReboot，PHYSICAL_ADDRESS 必填，空 MAC 会重启全网绝对
+//   禁止）；二者与 OPEN_ADB 共用同一发送/重试/回执/取消实现（`run_udp_command`），
+//   回执按 ACTIONCODE + CMD: MedicalClient 判定；UDP 无确认语义且设备可能
+//   来不及回执就重启 → Timeout 语义为「已发送未收到回执（设备可能已重启）」；
 // - 支持取消（软取消：取消标志置位后停止收集/等待，最多约 200ms 内结束）。
 //
 // 约束：
@@ -41,23 +48,25 @@ use std::time::{Duration, Instant};
 use gpui::BackgroundExecutor;
 
 use crate::domain::udp_rescue::{
-    build_find_device_packet, build_open_adb_packet, is_open_adb_receipt, parse_device_response,
-    upsert_device, DiscoveredDevice, UDP_PORTS,
+    build_find_device_packet, build_open_adb_packet, build_restart_device_packet,
+    build_update_ip_packet, is_open_adb_receipt, is_restart_device_receipt, is_update_ip_receipt,
+    parse_device_response, upsert_device, DiscoveredDevice, UpdateIpConfig, UDP_PORTS,
 };
 
 /// 默认发现收集窗口：广播发出后等待设备响应的时间。
 /// N1 真机响应为毫秒级；2.5 秒覆盖多设备应答与偶发丢包，又不会让用户久等。
 pub const DEFAULT_COLLECT_WINDOW: Duration = Duration::from_millis(2500);
 
-/// N2：OPEN_ADB 单次发送后等待回执的时长（文档建议 1~2 秒）。
-pub const OPEN_ADB_ATTEMPT_WAIT: Duration = Duration::from_millis(1500);
+/// 写命令（OPEN_ADB / UPDATE_IP / RESTART_DEVICE 共用）单次发送后等待回执
+/// 的时长（文档建议 1~2 秒）。
+pub const COMMAND_ATTEMPT_WAIT: Duration = Duration::from_millis(1500);
 
-/// N2：OPEN_ADB 重试间隔下限（文档硬性要求 ≥2 秒：设备端畸形包会 NPE
-/// 重启监听线程，约有 2 秒空窗，撞空窗会误判失败）。
-pub const OPEN_ADB_RETRY_INTERVAL: Duration = Duration::from_millis(2000);
+/// 写命令重试间隔下限（文档硬性要求 ≥2 秒：设备端畸形包会 NPE 重启监听
+/// 线程，约有 2 秒空窗，撞空窗会误判失败）。
+pub const COMMAND_RETRY_INTERVAL: Duration = Duration::from_millis(2000);
 
-/// N2：OPEN_ADB 最大尝试次数（首试 + 2 次重试，共 3 次）。
-pub const OPEN_ADB_MAX_ATTEMPTS: u32 = 3;
+/// 写命令最大尝试次数（首试 + 2 次重试，共 3 次）。
+pub const COMMAND_MAX_ATTEMPTS: u32 = 3;
 
 /// 批量串行下发相邻两台设备之间的最小间隔（文档建议 ≥300ms，避免瞬时灌包）。
 pub const BATCH_DEVICE_INTERVAL: Duration = Duration::from_millis(300);
@@ -88,14 +97,20 @@ pub enum DiscoveryError {
     /// 目标设备 IP 无效（无法解析为 IPv4）
     #[error("目标设备 IP 无效：{0}（应为 IPv4，如 172.16.14.9）")]
     InvalidIp(String),
+    /// UDP 写报文参数校验失败（中文原因，含必需字段缺失/非法；在触碰
+    /// socket 前拒绝，绝不发送不完整或空 MAC 报文）
+    #[error("{0}")]
+    InvalidPayload(String),
 }
 
-/// 单台设备 OPEN_ADB 下发的执行结果（不含 adb connect，连接由 UI 调 AdbService）。
+/// 单台设备 UDP 写命令（OPEN_ADB / UPDATE_IP / RESTART_DEVICE）下发的
+/// 执行结果（不含后续 `adb connect`，连接由 UI 调 AdbService）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenAdbStatus {
-    /// 收到设备回执：ACTIONCODE=MedicalRequestOpenAdb 且 CMD=MedicalClient
+pub enum CommandStatus {
+    /// 收到设备回执：ACTIONCODE 为命令对应值且 CMD=MedicalClient
     Receipt,
-    /// 达到最大尝试次数仍未收到回执（超时无响应）
+    /// 达到最大尝试次数仍未收到回执（超时无响应；N3 改 IP/重启场景下
+    /// 设备可能已重启生效而来不及回执 → 业务语义为「已发送未确认」）
     Timeout,
     /// 用户取消 / 离开页面中止
     Cancelled,
@@ -345,7 +360,7 @@ impl DeviceDiscoveryService {
         mac: &str,
         protocol_port: u16,
         cancel: Arc<AtomicBool>,
-    ) -> Result<OpenAdbStatus, DiscoveryError> {
+    ) -> Result<CommandStatus, DiscoveryError> {
         let service = self.clone();
         let ip = device_ip.to_string();
         let mac = mac.to_string();
@@ -365,41 +380,170 @@ impl DeviceDiscoveryService {
         mac: &str,
         protocol_port: u16,
         cancel: &AtomicBool,
-    ) -> Result<OpenAdbStatus, DiscoveryError> {
+    ) -> Result<CommandStatus, DiscoveryError> {
         // 先校验并组包：空 MAC 在触碰 socket 前即拒绝
         let Some(packet) = build_open_adb_packet(mac) else {
             return Err(DiscoveryError::EmptyMac);
         };
-        let ip = device_ip
-            .trim()
-            .parse::<Ipv4Addr>()
-            .map_err(|_| DiscoveryError::InvalidIp(device_ip.to_string()))?;
+        let ip = Self::parse_target_ip(device_ip)?;
         let target = Self::unicast_target(ip, protocol_port);
         let socket = self.shared_socket(protocol_port)?;
-        Self::run_open_adb(
+        Self::run_udp_command(
             &socket,
             target,
             &packet,
-            OPEN_ADB_MAX_ATTEMPTS,
-            OPEN_ADB_ATTEMPT_WAIT,
-            OPEN_ADB_RETRY_INTERVAL,
+            "OPEN_ADB",
+            is_open_adb_receipt,
+            COMMAND_MAX_ATTEMPTS,
+            COMMAND_ATTEMPT_WAIT,
+            COMMAND_RETRY_INTERVAL,
             cancel,
         )
     }
 
-    /// 在已绑定 socket 上执行一次 OPEN_ADB 下发（拆出便于单测注入本地回环
-    /// socket）：逐次发送 → 单次最多等待 `attempt_wait` 的回执 → 未收到则
+    /// 异步执行一次 UPDATE_IP 下发 + 等待回执（N3：改 IP，发往设备旧 IP）。
+    /// 阻塞操作放后台执行器，不阻塞 UI 主线程。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_ip(
+        &self,
+        executor: &BackgroundExecutor,
+        device_ip: &str,
+        mac: &str,
+        config: UpdateIpConfig,
+        device_name: &str,
+        device_type: &str,
+        protocol_port: u16,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<CommandStatus, DiscoveryError> {
+        let service = self.clone();
+        let ip = device_ip.to_string();
+        let mac = mac.to_string();
+        let device_name = device_name.to_string();
+        let device_type = device_type.to_string();
+        executor
+            .spawn(async move {
+                service.update_ip_blocking(
+                    &ip,
+                    &mac,
+                    &config,
+                    &device_name,
+                    &device_type,
+                    protocol_port,
+                    &cancel,
+                )
+            })
+            .await
+    }
+
+    /// 同步阻塞执行一次 UPDATE_IP 下发 + 等待回执。设备端对 UPDATE_IP 无
+    /// 任何校验且改完必然重启，故：
+    /// - 组包前再次校验 MAC/DEVICE_NAME/DEVICE_TYPE/网络配置（`build_update_ip_packet`），
+    ///   任何一项非法在触碰 socket 前拒绝；
+    /// - 单播发往设备**旧 IP** 的 `protocol_port`（设备端比对 `PHYSICAL_ADDRESS_0`）；
+    /// - 收到 `MedicalModifyNet` + `CMD: MedicalClient` 回执即 Receipt；若设备
+    ///   改完立刻重启来不及回执则返回 Timeout（业务层视为「已发送未确认」）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ip_blocking(
+        &self,
+        device_ip: &str,
+        mac: &str,
+        config: &UpdateIpConfig,
+        device_name: &str,
+        device_type: &str,
+        protocol_port: u16,
+        cancel: &AtomicBool,
+    ) -> Result<CommandStatus, DiscoveryError> {
+        let packet = build_update_ip_packet(mac, config, device_name, device_type)
+            .map_err(DiscoveryError::InvalidPayload)?;
+        let ip = Self::parse_target_ip(device_ip)?;
+        let target = Self::unicast_target(ip, protocol_port);
+        let socket = self.shared_socket(protocol_port)?;
+        Self::run_udp_command(
+            &socket,
+            target,
+            &packet,
+            "UPDATE_IP",
+            is_update_ip_receipt,
+            COMMAND_MAX_ATTEMPTS,
+            COMMAND_ATTEMPT_WAIT,
+            COMMAND_RETRY_INTERVAL,
+            cancel,
+        )
+    }
+
+    /// 异步执行一次 RESTART_DEVICE 下发 + 等待回执（N3：重启设备）。
+    pub async fn restart_device(
+        &self,
+        executor: &BackgroundExecutor,
+        device_ip: &str,
+        mac: &str,
+        protocol_port: u16,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<CommandStatus, DiscoveryError> {
+        let service = self.clone();
+        let ip = device_ip.to_string();
+        let mac = mac.to_string();
+        executor
+            .spawn(async move {
+                service.restart_device_blocking(&ip, &mac, protocol_port, &cancel)
+            })
+            .await
+    }
+
+    /// 同步阻塞执行一次 RESTART_DEVICE 下发 + 等待回执。
+    /// 硬性安全规则（D-043）：MAC 为空/仅空白/含空白或控制字符直接拒绝
+    /// （不触碰 socket）——设备端允许空 MAC 通过校验并会重启全网所有设备。
+    /// 设备收到后立即重启，可能来不及回执 → Timeout 业务语义为「已发送未确认」。
+    pub fn restart_device_blocking(
+        &self,
+        device_ip: &str,
+        mac: &str,
+        protocol_port: u16,
+        cancel: &AtomicBool,
+    ) -> Result<CommandStatus, DiscoveryError> {
+        let Some(packet) = build_restart_device_packet(mac) else {
+            return Err(DiscoveryError::EmptyMac);
+        };
+        let ip = Self::parse_target_ip(device_ip)?;
+        let target = Self::unicast_target(ip, protocol_port);
+        let socket = self.shared_socket(protocol_port)?;
+        Self::run_udp_command(
+            &socket,
+            target,
+            &packet,
+            "RESTART_DEVICE",
+            is_restart_device_receipt,
+            COMMAND_MAX_ATTEMPTS,
+            COMMAND_ATTEMPT_WAIT,
+            COMMAND_RETRY_INTERVAL,
+            cancel,
+        )
+    }
+
+    fn parse_target_ip(device_ip: &str) -> Result<Ipv4Addr, DiscoveryError> {
+        device_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| DiscoveryError::InvalidIp(device_ip.to_string()))
+    }
+
+    /// 在已绑定 socket 上执行一次写命令下发（OPEN_ADB / UPDATE_IP /
+    /// RESTART_DEVICE 共用；拆出便于单测注入本地回环 socket）：
+    /// 逐次发送 → 单次最多等待 `attempt_wait` 的指定命令回执 → 未收到则
     /// 保证距上次发送至少 `retry_interval` 再重试，最多 `max_attempts` 次；
-    /// 收到回执立即返回 Receipt。
-    fn run_open_adb(
+    /// 收到回执立即返回 Receipt。`command_label` 仅用于日志。
+    #[allow(clippy::too_many_arguments)]
+    fn run_udp_command(
         socket: &UdpSocket,
         target: SocketAddr,
         packet: &[u8],
+        command_label: &str,
+        is_receipt: fn(&str) -> bool,
         max_attempts: u32,
         attempt_wait: Duration,
         retry_interval: Duration,
         cancel: &AtomicBool,
-    ) -> Result<OpenAdbStatus, DiscoveryError> {
+    ) -> Result<CommandStatus, DiscoveryError> {
         socket
             .set_read_timeout(Some(READ_TIMEOUT))
             .map_err(|err| DiscoveryError::Receive {
@@ -411,8 +555,8 @@ impl DeviceDiscoveryService {
         let mut buf = [0u8; RECV_BUF_LEN];
         for attempt in 1..=max_attempts {
             if cancel.load(Ordering::Relaxed) {
-                tracing::info!("打开 ADB：已取消（第 {attempt}/{max_attempts} 次尝试前）");
-                return Ok(OpenAdbStatus::Cancelled);
+                tracing::info!("{command_label}：已取消（第 {attempt}/{max_attempts} 次尝试前）");
+                return Ok(CommandStatus::Cancelled);
             }
             socket
                 .send_to(packet, target)
@@ -421,15 +565,16 @@ impl DeviceDiscoveryService {
                 })?;
             let attempt_start = Instant::now();
             tracing::info!(
-                "打开 ADB：已向 {target} 发送 OPEN_ADB（第 {attempt}/{max_attempts} 次）"
+                "{command_label}：已向 {target} 发送（第 {attempt}/{max_attempts} 次，{} 字节）",
+                packet.len()
             );
 
             // 单次等待回执：期间持续检查取消标志
             let wait_deadline = attempt_start + attempt_wait;
             loop {
                 if cancel.load(Ordering::Relaxed) {
-                    tracing::info!("打开 ADB：等待回执期间被取消");
-                    return Ok(OpenAdbStatus::Cancelled);
+                    tracing::info!("{command_label}：等待回执期间被取消");
+                    return Ok(CommandStatus::Cancelled);
                 }
                 if Instant::now() >= wait_deadline {
                     break;
@@ -437,15 +582,15 @@ impl DeviceDiscoveryService {
                 match socket.recv_from(&mut buf) {
                     Ok((len, src)) => {
                         let text = String::from_utf8_lossy(&buf[..len]);
-                        if is_open_adb_receipt(&text) {
+                        if is_receipt(&text) {
                             tracing::info!(
-                                "打开 ADB：收到 {src} 回执（第 {attempt} 次尝试）"
+                                "{command_label}：收到 {src} 回执（第 {attempt} 次尝试）"
                             );
-                            return Ok(OpenAdbStatus::Receipt);
+                            return Ok(CommandStatus::Receipt);
                         }
-                        // 发现响应、命令回环或畸形包：均不是本轮回执，忽略
+                        // 发现响应、其它命令回执/回环或畸形包：均不是本轮回执，忽略
                         tracing::debug!(
-                            "打开 ADB：忽略非回执报文（来源 {src}，{len} 字节）"
+                            "{command_label}：忽略非本命令回执报文（来源 {src}，{len} 字节）"
                         );
                     }
                     Err(err)
@@ -466,13 +611,13 @@ impl DeviceDiscoveryService {
             if attempt < max_attempts {
                 let next_send_at = attempt_start + retry_interval.max(attempt_wait);
                 if Self::wait_until_cancellable(next_send_at, cancel) {
-                    tracing::info!("打开 ADB：重试等待期间被取消");
-                    return Ok(OpenAdbStatus::Cancelled);
+                    tracing::info!("{command_label}：重试等待期间被取消");
+                    return Ok(CommandStatus::Cancelled);
                 }
             }
         }
-        tracing::warn!("打开 ADB：{target} 尝试 {max_attempts} 次仍未收到回执（超时）");
-        Ok(OpenAdbStatus::Timeout)
+        tracing::warn!("{command_label}：{target} 尝试 {max_attempts} 次仍未收到回执（超时）");
+        Ok(CommandStatus::Timeout)
     }
 
     /// 可取消的阻塞等待（最多以 READ_TIMEOUT 步长休眠至 `deadline`）。
@@ -495,7 +640,8 @@ impl DeviceDiscoveryService {
 mod tests {
     use super::*;
     use crate::domain::udp_rescue::{
-        build_open_adb_packet, PlatformKind, UDP_PORT as PROTO_PORT, UDP_PORT_ELDERLY,
+        build_open_adb_packet, build_restart_device_packet, build_update_ip_packet, PlatformKind,
+        UpdateIpConfig, UDP_PORT as PROTO_PORT, UDP_PORT_ELDERLY,
     };
     use std::thread;
 
@@ -842,17 +988,19 @@ END\r\n";
         let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
         let packet = build_open_adb_packet("42-4C-45-fc-23-63").unwrap();
         let cancel = AtomicBool::new(false);
-        let status = DeviceDiscoveryService::run_open_adb(
+        let status = DeviceDiscoveryService::run_udp_command(
             &desktop,
             device_addr,
             &packet,
+            "OPEN_ADB",
+            is_open_adb_receipt,
             3,
             Duration::from_millis(500),
             Duration::from_millis(800),
             &cancel,
         )
         .unwrap();
-        assert_eq!(status, OpenAdbStatus::Receipt);
+        assert_eq!(status, CommandStatus::Receipt);
         responder.join().unwrap();
     }
 
@@ -883,21 +1031,24 @@ END\r\n";
         let packet = build_open_adb_packet("42-4C-45-fc-23-63").unwrap();
         let cancel = AtomicBool::new(false);
         let retry_interval = Duration::from_millis(250);
-        let status = DeviceDiscoveryService::run_open_adb(
+        let status = DeviceDiscoveryService::run_udp_command(
             &desktop,
             device_addr,
             &packet,
+            "OPEN_ADB",
+            is_open_adb_receipt,
             3,
             Duration::from_millis(100),
             retry_interval,
             &cancel,
         )
         .unwrap();
-        assert_eq!(status, OpenAdbStatus::Receipt);
+        assert_eq!(status, CommandStatus::Receipt);
         let gap = responder.join().unwrap();
-        // 接收端计时有微小抖动，留 20ms 容差
+        // 接收端记录首包时间存在线程调度抖动，留 100ms 容差（若未等待，
+        // gap 接近 0，仍会失败）
         assert!(
-            gap + Duration::from_millis(20) >= retry_interval,
+            gap + Duration::from_millis(100) >= retry_interval,
             "重试间隔应不小于 {retry_interval:?}，实际 {gap:?}"
         );
     }
@@ -927,17 +1078,19 @@ END\r\n";
         let packet = build_open_adb_packet("42-4C-45-fc-23-63").unwrap();
         let cancel = AtomicBool::new(false);
         let started = Instant::now();
-        let status = DeviceDiscoveryService::run_open_adb(
+        let status = DeviceDiscoveryService::run_udp_command(
             &desktop,
             device_addr,
             &packet,
+            "OPEN_ADB",
+            is_open_adb_receipt,
             3,
             Duration::from_millis(80),
             Duration::from_millis(200),
             &cancel,
         )
         .unwrap();
-        assert_eq!(status, OpenAdbStatus::Timeout);
+        assert_eq!(status, CommandStatus::Timeout);
         let count = responder.join().unwrap();
         assert_eq!(count, 3, "应恰好尝试 3 次（首试 + 2 次重试）");
         // 两次重试间隔（2 × 200ms）应已实际等待
@@ -979,20 +1132,227 @@ END\r\n";
         let packet = build_open_adb_packet("42-4C-45-fc-23-63").unwrap();
         let cancel = AtomicBool::new(true);
         let started = Instant::now();
-        let status = DeviceDiscoveryService::run_open_adb(
+        let status = DeviceDiscoveryService::run_udp_command(
             &desktop,
             sink_addr,
             &packet,
+            "OPEN_ADB",
+            is_open_adb_receipt,
             3,
             Duration::from_secs(5),
             Duration::from_secs(10),
             &cancel,
         )
         .unwrap();
-        assert_eq!(status, OpenAdbStatus::Cancelled);
+        assert_eq!(status, CommandStatus::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(1));
         // 取消态不应发出任何报文
         let mut buf = [0u8; 64];
         assert!(sink.recv_from(&mut buf).is_err());
+    }
+
+    /// 按协议对称假设的 UPDATE_IP 回执（未真机验证）。
+    const UPDATE_IP_RECEIPT: &[u8] = b"ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalModifyNet\r\n\
+CMD: MedicalClient\r\n\
+END\r\n";
+
+    /// 按协议对称假设的 RESTART_DEVICE 回执（未真机验证）。
+    const RESTART_RECEIPT: &[u8] = b"ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestReboot\r\n\
+CMD: MedicalClient\r\n\
+END\r\n";
+
+    #[test]
+    fn 改ip_收到回执即成功且报文回显设备字段() {
+        let fake_device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake_device
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let device_addr = fake_device.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (len, src) = fake_device
+                .recv_from(&mut buf)
+                .expect("应收到 UPDATE_IP 包");
+            let request = String::from_utf8_lossy(&buf[..len]).to_string();
+            assert!(
+                request.starts_with("ITC/1.1 200 OK\r\nACTIONCODE: MedicalModifyNet\r\n")
+            );
+            assert!(request.contains("CMD: MedicalServer\r\n"));
+            // 设备端比对字段是 PHYSICAL_ADDRESS_0（不是 PHYSICAL_ADDRESS）
+            assert!(request.contains("PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n"));
+            assert!(request.contains("IP_0: 172.16.14.30\r\n"));
+            assert!(request.contains("MASK_0: 255.255.255.0\r\n"));
+            assert!(request.contains("GATEWAY_0: 172.16.14.254\r\n"));
+            assert!(request.contains("DNS_0: 8.8.8.8\r\n"));
+            // DEVICE_NAME / DEVICE_TYPE 必须回显设备响应原值
+            assert!(request.contains("DEVICE_NAME: dev\r\n"));
+            assert!(request.contains("DEVICE_TYPE: slave\r\n"));
+            // 先回一条其它命令回执（OPEN_ADB），应被忽略
+            fake_device.send_to(OPEN_ADB_RECEIPT, src).unwrap();
+            fake_device.send_to(UPDATE_IP_RECEIPT, src).unwrap();
+        });
+
+        let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+        )
+        .unwrap();
+        let packet = build_update_ip_packet("42-4C-45-fc-23-63", &cfg, "dev", "slave").unwrap();
+        let cancel = AtomicBool::new(false);
+        let status = DeviceDiscoveryService::run_udp_command(
+            &desktop,
+            device_addr,
+            &packet,
+            "UPDATE_IP",
+            is_update_ip_receipt,
+            3,
+            Duration::from_millis(500),
+            Duration::from_millis(800),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(status, CommandStatus::Receipt);
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn 改ip_空mac空字段与非法配置拒绝发送() {
+        let service = DeviceDiscoveryService::new();
+        let cancel = AtomicBool::new(false);
+        let cfg = UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+        )
+        .unwrap();
+        // 空 MAC / 空白 MAC 在触碰 socket 前拒绝
+        for mac in ["", "   "] {
+            let err = service
+                .update_ip_blocking("127.0.0.1", mac, &cfg, "dev", "slave", PROTO_PORT, &cancel)
+                .unwrap_err();
+            assert!(matches!(err, DiscoveryError::InvalidPayload(_)), "{err}");
+            assert!(err.to_string().contains("MAC"));
+        }
+        // DEVICE_NAME / DEVICE_TYPE 为空必须拒绝（设备端必需回显字段）
+        let err = service
+            .update_ip_blocking(
+                "127.0.0.1",
+                "42-4C-45-fc-23-63",
+                &cfg,
+                "",
+                "slave",
+                PROTO_PORT,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::InvalidPayload(_)));
+        assert!(err.to_string().contains("DEVICE_NAME"));
+        let err = service
+            .update_ip_blocking(
+                "127.0.0.1",
+                "42-4C-45-fc-23-63",
+                &cfg,
+                "dev",
+                "",
+                PROTO_PORT,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::InvalidPayload(_)));
+        assert!(err.to_string().contains("DEVICE_TYPE"));
+        // 非法配置（不同网段）也在此层拒绝
+        let bad = UpdateIpConfig {
+            ip: "172.16.14.30".into(),
+            mask: "255.255.255.0".into(),
+            gateway: "10.0.0.1".into(),
+            dns: "8.8.8.8".into(),
+        };
+        let err = service
+            .update_ip_blocking(
+                "127.0.0.1",
+                "42-4C-45-fc-23-63",
+                &bad,
+                "dev",
+                "slave",
+                PROTO_PORT,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::InvalidPayload(_)));
+        assert!(err.to_string().contains("不在同一网段"));
+        // 非法目标 IP
+        let err = service
+            .update_ip_blocking(
+                "not-an-ip",
+                "42-4C-45-fc-23-63",
+                &cfg,
+                "dev",
+                "slave",
+                PROTO_PORT,
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::InvalidIp(_)));
+    }
+
+    #[test]
+    fn 重启_收到回执即成功且空mac拒绝发送() {
+        let service = DeviceDiscoveryService::new();
+        let cancel = AtomicBool::new(false);
+        // 空 MAC 硬性拒绝（空 MAC 会重启全网所有设备，D-043）
+        for mac in ["", "   ", "42-4C-45\r\nCMD: MedicalServer"] {
+            let err = service
+                .restart_device_blocking("127.0.0.1", mac, PROTO_PORT, &cancel)
+                .unwrap_err();
+            assert!(matches!(err, DiscoveryError::EmptyMac), "{err}");
+        }
+        // 非法 IP
+        let err = service
+            .restart_device_blocking("not-an-ip", "42-4C-45-fc-23-63", PROTO_PORT, &cancel)
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::InvalidIp(_)));
+
+        // 回环：校验 RESTART_DEVICE 报文并回执
+        let fake_device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake_device
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let device_addr = fake_device.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (len, src) = fake_device
+                .recv_from(&mut buf)
+                .expect("应收到 RESTART_DEVICE 包");
+            let request = String::from_utf8_lossy(&buf[..len]).to_string();
+            assert!(
+                request.starts_with("ITC/1.1 200 OK\r\nACTIONCODE: MedicalRequestReboot\r\n")
+            );
+            assert!(request.contains("CMD: MedicalServer\r\n"));
+            // 重启指令必须携带目标 MAC，绝不为空
+            assert!(request.contains("PHYSICAL_ADDRESS: 42-4C-45-fc-23-63\r\n"));
+            fake_device.send_to(RESTART_RECEIPT, src).unwrap();
+        });
+        let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let packet = build_restart_device_packet("42-4C-45-fc-23-63").unwrap();
+        let status = DeviceDiscoveryService::run_udp_command(
+            &desktop,
+            device_addr,
+            &packet,
+            "RESTART_DEVICE",
+            is_restart_device_receipt,
+            3,
+            Duration::from_millis(500),
+            Duration::from_millis(800),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(status, CommandStatus::Receipt);
+        responder.join().unwrap();
     }
 }

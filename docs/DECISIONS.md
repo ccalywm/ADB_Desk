@@ -1528,3 +1528,70 @@
 - **影响：** `domain/udp_rescue.rs`（`DeviceGroup::label`、`DEVICE_GROUPS`、
   单测断言）、`ui/pages/device_discovery.rs`（Tab 生成顺序）。
   单测 276/276。
+
+## D-052 第十三阶段 N3：改 IP（UPDATE_IP）与重启设备（RESTART_DEVICE）
+
+- **日期：** 2026-12-25（用户确认 D-051「好了，可以进入 N3 了」；按规划要求
+  先与用户确认 `UPDATE_IP` 批量方案，用户通过 AskUserQuestion 选定
+  **「基准 IP + 自动递增」**）
+- **协议实现（domain/udp_rescue.rs）**：
+  - `UpdateIpConfig::parse(ip, mask, gateway, dns)`：严格四段 IPv4（std 解析
+    会接受 `172.16.14` 之类简写，改 IP 场景必须拒绝）、连续非零掩码、IP 与
+    网关同网段、排除网络地址/广播地址、IP≠网关；归一化后下发；
+  - `plan_incremental_ip_batch(base, mask, gateway, dns, count)`：批量改 IP
+    「基准 IP + 自动递增」计划（第 i 台 = base + i），逐台按上述规则校验，
+    任一台非法整批 Err（指明第几台），递增天然保证各台新 IP 唯一；
+  - `ip_conflicts_with_other_device(new_ip, devices, target_macs)`：新 IP 不得
+    与「本次修改目标之外的已发现设备」当前 IP 冲突；
+  - `build_update_ip_packet(mac, config, device_name, device_type)`：
+    `ACTIONCODE: MedicalModifyNet` + `CMD: MedicalServer` +
+    **`PHYSICAL_ADDRESS_0`**（注意带 `_0`，与 OPEN_ADB/RESTART 的
+    `PHYSICAL_ADDRESS` 不是同一字段）+ `IP_0`/`MASK_0`/`GATEWAY_0`/`DNS_0`
+    + 回显 `DEVICE_NAME`/`DEVICE_TYPE`；MAC/类型/名称/配置任一为空或含
+    控制字符返回中文 Err 拒绝构造（不改写设备原始名称/类型；名称允许内部
+    空格、拒绝换行等控制字符）；
+  - `build_restart_device_packet(mac)`：`ACTIONCODE: MedicalRequestReboot` +
+    `CMD: MedicalServer` + `PHYSICAL_ADDRESS: <MAC>`；**空/仅空白/含空白或
+    控制字符的 MAC 一律返回 None 拒绝构造**（D-043 硬性规则：设备端允许空
+    MAC 通过校验，空 MAC 会重启全网所有设备）；
+  - 回执判定泛化为 `is_command_receipt(text, action_code)`（`CMD: MedicalClient`
+    + ACTIONCODE 匹配），保留 `is_open_adb_receipt`，新增
+    `is_update_ip_receipt` / `is_restart_device_receipt`（按协议对称假设，
+    未经真机验证）。
+- **服务实现（services/device_discovery.rs）**：
+  - `OpenAdbStatus` 更名 `CommandStatus`（Receipt / Timeout / Cancelled），
+    重试常量更名 `COMMAND_MAX_ATTEMPTS=3` / `COMMAND_ATTEMPT_WAIT=1500ms` /
+    `COMMAND_RETRY_INTERVAL=2000ms`（OPEN_ADB / UPDATE_IP / RESTART_DEVICE
+    共用）；
+  - `run_open_adb` 泛化为 `run_udp_command(socket, target, packet, label,
+    receipt_fn, ...)`：同一发送/重试/回执/取消逻辑；新增
+    `update_ip` / `update_ip_blocking` 与 `restart_device` /
+    `restart_device_blocking`：先组包校验（触碰 socket 前拒绝非法参数；
+    空 MAC 重启返回 `EmptyMac`，UPDATE_IP 参数问题返回新增
+    `DiscoveryError::InvalidPayload`），单播发往旧 IP 的 `protocol_port`，
+    回执按对应 ACTIONCODE + MedicalClient 判定；
+  - UDP 无确认语义且 N3 命令改完/重启必然断开：`Timeout` 在业务层记录为
+    「已发送未收到回执（设备可能已重启生效）」，不视为必然失败。
+- **UI 实现（ui/pages/device_discovery.rs）**：
+  - 行内新增「改 IP」「重启」按钮，批量条新增「改 IP（N）」「重启（N）」
+    （均非 Android 灰显/禁用，发现与写操作互斥 `write_op_blocked`，同一
+    时刻只允许一个发现或写操作；`open_adb_blocked` 更名 `write_op_blocked`，
+    `cancel_open_adb` 更名 `cancel_write_op`）；
+  - 改 IP 表单为页内内联面板（事件回调 `cx.new` 创建 InputState，KI-010）：
+    单台预填当前 IP/掩码/网关/DNS；批量预填首台掩码/网关/DNS，基准 IP 留空
+    待填；展示当前配置作为回滚记录；「下一步」校验失败只在表单内显示中文
+    错误，合法后弹 AlertDialog Danger 二次确认（单台回显旧/新配置与全部
+    参数；批量逐台预览原 IP → 新 IP 与新配置）；
+  - 重启：行内与批量均弹 AlertDialog Danger（批量逐台列出名称/类型/IP/
+    UDP 端口/MAC 与台数），空 MAC 整批拒绝；
+  - 执行 `execute_n3_batch`：串行逐台（相邻 ≥300ms、可取消、代际号丢弃旧
+    结果），发送前记录目标与完整旧/新配置到 operation_log，逐台结果回写
+    列表行（已确认 / 已发送未确认 / 失败 / 取消）并写 operation_log；
+    `DeviceOpenState` 扩展 UpdatingIp/Restarting/IpAcked/IpUnacked/
+    RestartAcked/RestartUnacked。
+- **影响：** `domain/udp_rescue.rs`、`services/device_discovery.rs`、
+  `ui/pages/device_discovery.rs`、ARCHITECTURE/PROGRESS/DEVELOPMENT_PLAN；
+  单测 284/284（domain +7：配置校验/批量递增/冲突检查/改 IP 报文/重启报文与
+  空 MAC/回执判定；service +3：改 IP 回执与字段回显、改 IP 非法参数拒绝、
+  重启空 MAC 拒绝与回执；既有 OPEN_ADB 重试间隔测试容差由 20ms 放宽至
+  100ms 以消除线程调度抖动导致的偶发失败）。

@@ -20,6 +20,8 @@
 // 4. `PLATFORMIP` 源码拼写不一致（判断 contains("PLATFORMIP")、截值用
 //    "PLATFIRMIP: ".length()，两串等长故无害）——后续 N4 若实现不得"修正"。
 
+use std::net::Ipv4Addr;
+
 /// 普通系统设备端 UDP 监听端口（`init(16666)`）；桌面绑定同一端口收发。
 pub const UDP_PORT: u16 = 16666;
 
@@ -42,13 +44,11 @@ pub mod action {
     /// 打开 ADB（OPEN_ADB，N2 实现；回执后调 openADBStartTimer）
     pub const OPEN_ADB: &str = "MedicalRequestOpenAdb";
     /// 修改 IP（UPDATE_IP，N3 实现；必然重启设备）
-    #[allow(dead_code)]
     pub const UPDATE_IP: &str = "MedicalModifyNet";
     /// 下发平台信息（SEND_INFORMATION，N4 默认不做；必然重启设备）
     #[allow(dead_code)]
     pub const SEND_INFORMATION: &str = "MedicalRequestPlatformInfo";
     /// 重启设备（RESTART_DEVICE，N3 实现；必然重启设备）
-    #[allow(dead_code)]
     pub const RESTART_DEVICE: &str = "MedicalRequestReboot";
 }
 
@@ -194,14 +194,297 @@ pub fn build_open_adb_packet(mac: &str) -> Option<Vec<u8>> {
     )
 }
 
-/// 判断报文是否为 OPEN_ADB 设备回执（真机实证 76 字节）：
-/// `ACTIONCODE: MedicalRequestOpenAdb` + `CMD: MedicalClient` + `END`。
-/// 方向过滤同发现响应：桌面自己下发的命令（`CMD: MedicalServer`）回环不算回执。
-pub fn is_open_adb_receipt(text: &str) -> bool {
+/// 判断报文是否为指定 ACTIONCODE 的设备回执：`CMD: MedicalClient` 且
+/// `ACTIONCODE` 与命令一致（五个命令命令与响应共用同一 ACTIONCODE，方向
+/// 只看 CMD）。方向过滤同发现响应：桌面自己下发的 `CMD: MedicalServer`
+/// 回环不算回执。
+pub fn is_command_receipt(text: &str, action_code: &str) -> bool {
     let Some(message) = parse_itc_message(text) else {
         return false;
     };
-    message.action_code() == Some(action::OPEN_ADB) && message.cmd() == Some(cmd::CLIENT)
+    message.action_code() == Some(action_code) && message.cmd() == Some(cmd::CLIENT)
+}
+
+/// 判断报文是否为 OPEN_ADB 设备回执（真机实证 76 字节）：
+/// `ACTIONCODE: MedicalRequestOpenAdb` + `CMD: MedicalClient` + `END`。
+pub fn is_open_adb_receipt(text: &str) -> bool {
+    is_command_receipt(text, action::OPEN_ADB)
+}
+
+/// 判断报文是否为 UPDATE_IP 设备回执（未真机验证，按协议对称实现：
+/// `ACTIONCODE: MedicalModifyNet` + `CMD: MedicalClient`）。
+pub fn is_update_ip_receipt(text: &str) -> bool {
+    is_command_receipt(text, action::UPDATE_IP)
+}
+
+/// 判断报文是否为 RESTART_DEVICE 设备回执（未真机验证，按协议对称实现：
+/// `ACTIONCODE: MedicalRequestReboot` + `CMD: MedicalClient`）。
+pub fn is_restart_device_receipt(text: &str) -> bool {
+    is_command_receipt(text, action::RESTART_DEVICE)
+}
+
+/// UPDATE_IP 的新网络配置（经 `UpdateIpConfig::parse` 校验并归一化为
+/// 点分十进制字符串后下发）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateIpConfig {
+    /// 新 IP（`IP_0`）
+    pub ip: String,
+    /// 子网掩码（`MASK_0`）
+    pub mask: String,
+    /// 网关（`GATEWAY_0`）
+    pub gateway: String,
+    /// DNS（`DNS_0`）
+    pub dns: String,
+}
+
+fn parse_ipv4_field(label: &str, raw: &str) -> Result<Ipv4Addr, String> {
+    let text = raw.trim();
+    // 中文标签直接接「无效」，英文/数字结尾的标签（DNS、IP）补一个空格
+    let sep = if label
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        " "
+    } else {
+        ""
+    };
+    let invalid = || {
+        format!("{label}{sep}无效：{text}（应为 IPv4 点分十进制四段，如 172.16.14.30）")
+    };
+    // 严格要求四段点分十进制：std 解析会接受 "172.16.14" 之类的简写，
+    // 改 IP 场景下必须拒绝含糊输入
+    if text.split('.').count() != 4 {
+        return Err(invalid());
+    }
+    text.parse::<Ipv4Addr>().map_err(|_| invalid())
+}
+
+/// 解析并校验子网掩码：必须是连续的 1 后接 0，且不能为 0.0.0.0。
+fn parse_netmask(raw: &str) -> Result<Ipv4Addr, String> {
+    let mask = parse_ipv4_field("子网掩码", raw)?;
+    let bits = u32::from(mask);
+    if bits == 0 {
+        return Err(format!("子网掩码无效：{}（不能为 0.0.0.0）", raw.trim()));
+    }
+    let inv = !bits;
+    if (inv & inv.wrapping_add(1)) != 0 {
+        return Err(format!(
+            "子网掩码无效：{}（应为连续掩码，如 255.255.255.0 或 255.255.248.0）",
+            raw.trim()
+        ));
+    }
+    Ok(mask)
+}
+
+impl UpdateIpConfig {
+    /// 校验并归一化改 IP 的 4 个字段（设备端对 UPDATE_IP **无任何参数
+    /// 校验**，此处是本工具的最后一道防线，D-043）：
+    /// - 四项均须为合法 IPv4；
+    /// - 掩码须为连续掩码且非 0.0.0.0；
+    /// - 新 IP 与网关须在同一网段（`IP & MASK == GATEWAY & MASK`）；
+    /// - 新 IP / 网关不能是网络地址或广播地址；新 IP 不能等于网关。
+    pub fn parse(ip: &str, mask: &str, gateway: &str, dns: &str) -> Result<Self, String> {
+        let ip_addr = parse_ipv4_field("新 IP", ip)?;
+        let mask_addr = parse_netmask(mask)?;
+        let gateway_addr = parse_ipv4_field("网关", gateway)?;
+        let dns_addr = parse_ipv4_field("DNS", dns)?;
+        let mask_bits = u32::from(mask_addr);
+        let host_bits = !mask_bits;
+        let ip_bits = u32::from(ip_addr);
+        let gateway_bits = u32::from(gateway_addr);
+        if (ip_bits & mask_bits) != (gateway_bits & mask_bits) {
+            return Err(format!(
+                "新 IP {ip_addr} 与网关 {gateway_addr} 不在同一网段（掩码 {mask_addr}）"
+            ));
+        }
+        if ip_addr == gateway_addr {
+            return Err(format!("新 IP 不能与网关相同：{ip_addr}"));
+        }
+        let is_net_or_broadcast = |addr: Ipv4Addr| {
+            if host_bits == 0 {
+                // /32：无网络地址/广播地址概念（实际还会被"IP≠网关"拦截）
+                return false;
+            }
+            let host = u32::from(addr) & host_bits;
+            host == 0 || host == host_bits
+        };
+        if is_net_or_broadcast(ip_addr) {
+            return Err(format!(
+                "新 IP {ip_addr} 不能是网络地址或广播地址（掩码 {mask_addr}）"
+            ));
+        }
+        if is_net_or_broadcast(gateway_addr) {
+            return Err(format!(
+                "网关 {gateway_addr} 不能是网络地址或广播地址（掩码 {mask_addr}）"
+            ));
+        }
+        Ok(Self {
+            ip: ip_addr.to_string(),
+            mask: mask_addr.to_string(),
+            gateway: gateway_addr.to_string(),
+            dns: dns_addr.to_string(),
+        })
+    }
+}
+
+/// 批量改 IP 计划：「基准 IP + 自动递增」（用户 2026-12-25 选定方案）。
+/// 按目标顺序为第 i 台（0 起）生成 `base + i`，逐台按 `UpdateIpConfig::parse`
+/// 校验；任一台非法（地址溢出/网络地址/广播地址/与网关同址/不同网段）即
+/// 整批返回中文错误，不发送任何报文。递增天然保证各台新 IP 互不重复。
+pub fn plan_incremental_ip_batch(
+    base_ip: &str,
+    mask: &str,
+    gateway: &str,
+    dns: &str,
+    count: usize,
+) -> Result<Vec<UpdateIpConfig>, String> {
+    if count == 0 {
+        return Err("没有需要改 IP 的目标设备".to_string());
+    }
+    let base = parse_ipv4_field("基准 IP", base_ip)?;
+    let mut configs = Vec::with_capacity(count);
+    for index in 0..count {
+        let offset = u32::try_from(index).map_err(|_| "目标设备数量过多".to_string())?;
+        let next = u32::from(base)
+            .checked_add(offset)
+            .map(Ipv4Addr::from)
+            .ok_or_else(|| format!("按基准 IP {base} 递增第 {} 台时地址溢出", index + 1))?;
+        let config = UpdateIpConfig::parse(&next.to_string(), mask, gateway, dns)
+            .map_err(|err| format!("第 {} 台（新 IP {next}）：{err}", index + 1))?;
+        configs.push(config);
+    }
+    Ok(configs)
+}
+
+/// 改 IP 地址冲突检查：`new_ip` 若与「不在本次修改目标内（`target_macs`
+/// 之外）的已发现设备」当前 IP 相同，返回冲突设备描述（名称（MAC））。
+/// 单台与批量改 IP 均须在发确认框前调用，防止改成同网段已有设备地址。
+pub fn ip_conflicts_with_other_device(
+    new_ip: &str,
+    devices: &[DiscoveredDevice],
+    target_macs: &[String],
+) -> Option<String> {
+    let candidate = new_ip.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    devices
+        .iter()
+        .filter(|device| !target_macs.iter().any(|mac| mac == &device.dedup_key()))
+        .find(|device| device.ip.trim() == candidate)
+        .map(|device| {
+            let name = if device.name.trim().is_empty() {
+                "（未命名设备）"
+            } else {
+                device.name.trim()
+            };
+            format!("{name}（MAC {}）", device.mac)
+        })
+}
+
+/// 单行字段清洗：拒绝空/空白与控制字符（MAC、DEVICE_TYPE、IPv4 字段用）。
+fn sanitize_token(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// 单行显示字段清洗：允许内部空格（设备名可能含空格），拒绝空与控制字符。
+fn sanitize_single_line(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// 构造 UPDATE_IP 报文（ACTIONCODE: MedicalModifyNet，N3）：
+/// ```
+/// ITC/1.1 200 OK\r\n
+/// ACTIONCODE: MedicalModifyNet\r\n
+/// CMD: MedicalServer\r\n
+/// PHYSICAL_ADDRESS_0: <MAC>\r\n
+/// IP_0: <新 IP>\r\n
+/// MASK_0: <新掩码>\r\n
+/// GATEWAY_0: <新网关>\r\n
+/// DNS_0: <新 DNS>\r\n
+/// DEVICE_NAME: <回显设备响应中的 DEVICE_NAME>\r\n
+/// DEVICE_TYPE: <回显设备响应中的 DEVICE_TYPE>\r\n
+/// ```
+/// 关键陷阱（不得改动）：
+/// - 设备端比对的是 `PHYSICAL_ADDRESS_0:`（带 `_0`），与 OPEN_ADB /
+///   RESTART_DEVICE 的 `PHYSICAL_ADDRESS:` **不是同一字段**，发错即 NPE；
+/// - `DEVICE_NAME` / `DEVICE_TYPE` 必须**回显设备自己 FIND_DEVICE 响应里
+///   的原值**（设备用 DEVICE_TYPE 反查 activity，匹配不上会把 appType 写成
+///   null）；
+/// - 设备端对 UPDATE_IP 无任何参数校验且改完必然重启（`finally { reboot() }`，
+///   异常路径也重启）——错误配置会让设备彻底失联，故本函数再次校验网络配置；
+/// - MAC / DEVICE_NAME / DEVICE_TYPE 任一为空或含控制字符 → 返回
+///   `Err(中文原因)` 拒绝构造（绝不发送不完整写报文）。
+pub fn build_update_ip_packet(
+    mac: &str,
+    config: &UpdateIpConfig,
+    device_name: &str,
+    device_type: &str,
+) -> Result<Vec<u8>, String> {
+    let mac = sanitize_token(mac).ok_or_else(|| {
+        "目标 MAC 为空或非法，已拒绝发送（写操作必须显式携带目标设备 MAC，绝不发送空 MAC 报文）"
+            .to_string()
+    })?;
+    let device_type = sanitize_token(device_type).ok_or_else(|| {
+        "设备类型 DEVICE_TYPE 为空或非法，无法回显（UPDATE_IP 必需字段）".to_string()
+    })?;
+    let device_name = sanitize_single_line(device_name).ok_or_else(|| {
+        "设备名称 DEVICE_NAME 为空或非法，无法回显（UPDATE_IP 必需字段）".to_string()
+    })?;
+    let ip = sanitize_token(&config.ip).ok_or_else(|| "新 IP 字段为空或非法".to_string())?;
+    let mask = sanitize_token(&config.mask).ok_or_else(|| "掩码字段为空或非法".to_string())?;
+    let gateway = sanitize_token(&config.gateway).ok_or_else(|| "网关字段为空或非法".to_string())?;
+    let dns = sanitize_token(&config.dns).ok_or_else(|| "DNS 字段为空或非法".to_string())?;
+    // 防绕过 UpdateIpConfig::parse 手工构造非法配置
+    UpdateIpConfig::parse(ip, mask, gateway, dns)?;
+    Ok(build_message(
+        action::UPDATE_IP,
+        &[
+            ("CMD", cmd::SERVER),
+            ("PHYSICAL_ADDRESS_0", mac),
+            ("IP_0", ip),
+            ("MASK_0", mask),
+            ("GATEWAY_0", gateway),
+            ("DNS_0", dns),
+            ("DEVICE_NAME", device_name),
+            ("DEVICE_TYPE", device_type),
+        ],
+    )
+    .into_bytes())
+}
+
+/// 构造 RESTART_DEVICE 报文（ACTIONCODE: MedicalRequestReboot，N3）：
+/// ```
+/// ITC/1.1 200 OK\r\n
+/// ACTIONCODE: MedicalRequestReboot\r\n
+/// CMD: MedicalServer\r\n
+/// PHYSICAL_ADDRESS: <MAC>\r\n
+/// ```
+/// 硬性安全规则（D-043，单测锁定）：设备端源码允许 `PHYSICAL_ADDRESS`
+/// 为 null/空字符串即通过校验——**空 MAC 等于对全网所有设备生效，一条
+/// 指令会重启整个病区**。ADB_Desk 任何路径都不得发送空 MAC 的
+/// RESTART_DEVICE 包：MAC 为空/仅空白/含空白或控制字符 → 返回 None
+/// 拒绝构造。
+pub fn build_restart_device_packet(mac: &str) -> Option<Vec<u8>> {
+    let mac = sanitize_token(mac)?;
+    Some(
+        build_message(
+            action::RESTART_DEVICE,
+            &[("CMD", cmd::SERVER), ("PHYSICAL_ADDRESS", mac)],
+        )
+        .into_bytes(),
+    )
 }
 
 /// 芯片类型兜底判定结果（仅用于未登记 `DEVICE_TYPE` 时判断是否明确非 Android）。
@@ -1134,5 +1417,286 @@ END\r\n";
         assert_eq!(general_filtered[0].name, "Controller_0000");
         // 跨分组不会被过滤词带入（手术设备不在普通分组内）
         assert!(select_visible_devices(&devices, Some(DeviceGroup::General), "ss_state").is_empty());
+    }
+
+    #[test]
+    fn 改ip配置校验_掩码同网段与保留地址() {
+        // 正常 /24
+        let cfg = UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg,
+            UpdateIpConfig {
+                ip: "172.16.14.30".into(),
+                mask: "255.255.255.0".into(),
+                gateway: "172.16.14.254".into(),
+                dns: "8.8.8.8".into(),
+            }
+        );
+        // 前后空白被归一化
+        let cfg = UpdateIpConfig::parse(
+            " 172.16.14.30 ",
+            " 255.255.255.0 ",
+            "172.16.14.254",
+            "8.8.8.8",
+        )
+        .unwrap();
+        assert_eq!(cfg.ip, "172.16.14.30");
+        // 非法 IPv4
+        assert!(UpdateIpConfig::parse("172.16.14", "255.255.255.0", "172.16.14.254", "8.8.8.8")
+            .unwrap_err()
+            .contains("新 IP 无效"));
+        assert!(
+            UpdateIpConfig::parse("172.16.14.30", "255.255.255.0", "bad", "8.8.8.8")
+                .unwrap_err()
+                .contains("网关无效")
+        );
+        assert!(
+            UpdateIpConfig::parse("172.16.14.30", "255.255.255.0", "172.16.14.254", "")
+                .unwrap_err()
+                .contains("DNS 无效")
+        );
+        // 非法掩码：非连续 / 0.0.0.0
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.0.255",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("子网掩码无效"));
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.30",
+            "0.0.0.0",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("子网掩码无效"));
+        // 不同网段
+        assert!(UpdateIpConfig::parse(
+            "172.16.15.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("不在同一网段"));
+        // 网络地址 / 广播地址
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.0",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("网络地址或广播地址"));
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.255",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("网络地址或广播地址"));
+        // 与网关相同
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.254",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("不能与网关相同"));
+        // 网关本身是广播地址
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.255",
+            "8.8.8.8"
+        )
+        .unwrap_err()
+        .contains("网关 172.16.14.255"));
+        // /21 掩码（ESP32 实测 255.255.248.0）
+        assert!(UpdateIpConfig::parse(
+            "172.16.15.30",
+            "255.255.248.0",
+            "172.16.15.254",
+            "8.8.8.8"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn 改ip批量计划_基准ip递增逐台校验() {
+        let configs = plan_incremental_ip_batch(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+            3,
+        )
+        .unwrap();
+        let ips: Vec<&str> = configs.iter().map(|c| c.ip.as_str()).collect();
+        assert_eq!(ips, vec!["172.16.14.30", "172.16.14.31", "172.16.14.32"]);
+        // 新 IP 互不重复
+        let mut unique = ips.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 3);
+        // 递增途中撞到网关 → 整批报错并指明第几台
+        let err = plan_incremental_ip_batch(
+            "172.16.14.253",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+            3,
+        )
+        .unwrap_err();
+        assert!(err.contains("第 2 台"), "err={err}");
+        assert!(err.contains("不能与网关相同"), "err={err}");
+        // 基准本身是广播地址 → 第 1 台即报错
+        let err = plan_incremental_ip_batch(
+            "172.16.14.255",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+            2,
+        )
+        .unwrap_err();
+        assert!(err.contains("第 1 台"), "err={err}");
+        assert!(err.contains("网络地址或广播地址"), "err={err}");
+        // 非法基准 IP / 0 台
+        assert!(plan_incremental_ip_batch("bad", "255.255.255.0", "172.16.14.254", "8.8.8.8", 1)
+            .unwrap_err()
+            .contains("基准 IP 无效"));
+        assert!(!plan_incremental_ip_batch(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+            0
+        )
+        .unwrap_err()
+        .is_empty());
+    }
+
+    #[test]
+    fn 改ip冲突检查_不改为其他已发现设备当前ip() {
+        let a = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT).unwrap();
+        let mut b = a.clone();
+        b.mac = "AA-BB-CC-DD-EE-02".to_string();
+        b.ip = "172.16.14.10".to_string();
+        b.name = "设备B".to_string();
+        let devices = vec![a.clone(), b.clone()];
+        // 只改 a，目标地址是 b 当前 IP → 冲突，描述含设备名
+        let conflict =
+            ip_conflicts_with_other_device("172.16.14.10", &devices, &[a.dedup_key()]);
+        assert!(conflict.unwrap().contains("设备B"));
+        // 改成全新地址不冲突
+        assert!(ip_conflicts_with_other_device("172.16.14.30", &devices, &[a.dedup_key()])
+            .is_none());
+        // 两台都在本次修改目标内 → 不视为与其它设备冲突
+        assert!(ip_conflicts_with_other_device(
+            "172.16.14.10",
+            &devices,
+            &[a.dedup_key(), b.dedup_key()]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn 改ip报文格式与必需字段回显() {
+        let cfg = UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.14.254",
+            "8.8.8.8",
+        )
+        .unwrap();
+        let packet = build_update_ip_packet("42-4C-45-fc-23-63", &cfg, "dev", "slave")
+            .expect("合法字段应可构造");
+        let text = String::from_utf8(packet).unwrap();
+        assert!(text.starts_with("ITC/1.1 200 OK\r\nACTIONCODE: MedicalModifyNet\r\n"));
+        assert!(text.contains("CMD: MedicalServer\r\n"));
+        // 关键：设备端比对的字段是 PHYSICAL_ADDRESS_0（不是 PHYSICAL_ADDRESS）
+        assert!(text.contains("PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n"));
+        assert!(!text.contains("\r\nPHYSICAL_ADDRESS: "));
+        assert!(text.contains("IP_0: 172.16.14.30\r\n"));
+        assert!(text.contains("MASK_0: 255.255.255.0\r\n"));
+        assert!(text.contains("GATEWAY_0: 172.16.14.254\r\n"));
+        assert!(text.contains("DNS_0: 8.8.8.8\r\n"));
+        // 必须回显设备响应里的 DEVICE_NAME / DEVICE_TYPE
+        assert!(text.contains("DEVICE_NAME: dev\r\n"));
+        assert!(text.contains("DEVICE_TYPE: slave\r\n"));
+        // 第 2 行（index 1）必须是 ACTIONCODE
+        assert!(text.split("\r\n").nth(1).unwrap().starts_with("ACTIONCODE: "));
+        // 空 MAC / 空名称 / 空类型 / 含换行 → 拒绝构造
+        assert!(build_update_ip_packet("", &cfg, "dev", "slave")
+            .unwrap_err()
+            .contains("MAC"));
+        assert!(build_update_ip_packet("   ", &cfg, "dev", "slave")
+            .unwrap_err()
+            .contains("MAC"));
+        assert!(build_update_ip_packet("42-4C-45-fc-23-63", &cfg, "", "slave")
+            .unwrap_err()
+            .contains("DEVICE_NAME"));
+        assert!(build_update_ip_packet("42-4C-45-fc-23-63", &cfg, "dev", "")
+            .unwrap_err()
+            .contains("DEVICE_TYPE"));
+        assert!(build_update_ip_packet(
+            "42-4C-45-fc-23-63",
+            &cfg,
+            "dev\r\nACTIONCODE: X",
+            "slave"
+        )
+        .unwrap_err()
+        .contains("DEVICE_NAME"));
+        // 手工构造非法配置也应被二次校验拒绝
+        let bad = UpdateIpConfig {
+            ip: "999.1.1.1".into(),
+            mask: "255.255.255.0".into(),
+            gateway: "172.16.14.254".into(),
+            dns: "8.8.8.8".into(),
+        };
+        assert!(build_update_ip_packet("42-4C-45-fc-23-63", &bad, "dev", "slave").is_err());
+    }
+
+    #[test]
+    fn 重启报文格式与空mac绝拒绝() {
+        let packet = build_restart_device_packet("42-4C-45-fc-23-63").expect("有效 MAC 应可构造");
+        let text = String::from_utf8(packet).unwrap();
+        assert_eq!(
+            text,
+            "ITC/1.1 200 OK\r\n\
+ACTIONCODE: MedicalRequestReboot\r\n\
+CMD: MedicalServer\r\n\
+PHYSICAL_ADDRESS: 42-4C-45-fc-23-63\r\n"
+        );
+        // 硬性安全规则（D-043）：空 MAC 等于重启全网所有设备，任何形态必须拒绝构造
+        assert!(build_restart_device_packet("").is_none());
+        assert!(build_restart_device_packet("   ").is_none());
+        assert!(build_restart_device_packet("\r\n").is_none());
+        assert!(build_restart_device_packet("42-4C-45\r\nCMD: MedicalServer").is_none());
+        assert!(build_restart_device_packet("42 4C 45").is_none());
+        // 回执判定：命令与响应共用 ACTIONCODE，方向只看 CMD
+        let restart_receipt =
+            "ITC/1.1 200 OK\r\nACTIONCODE: MedicalRequestReboot\r\nCMD: MedicalClient\r\nEND\r\n";
+        assert!(is_restart_device_receipt(restart_receipt));
+        assert!(!is_restart_device_receipt(&text));
+        let update_request =
+            "ITC/1.1 200 OK\r\nACTIONCODE: MedicalModifyNet\r\nCMD: MedicalServer\r\nEND\r\n";
+        assert!(!is_update_ip_receipt(update_request));
+        let update_receipt =
+            "ITC/1.1 200 OK\r\nACTIONCODE: MedicalModifyNet\r\nCMD: MedicalClient\r\nEND\r\n";
+        assert!(is_update_ip_receipt(update_receipt));
+        // 不同命令的回执互不误判
+        assert!(!is_open_adb_receipt(update_receipt));
+        assert!(!is_update_ip_receipt(restart_receipt));
     }
 }
