@@ -3191,6 +3191,25 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   通过且 rustc 零警告；`cargo clippy --offline --all-targets` 23 bin /
   38 test 与基线一致零新增。界面/真机验证由用户执行。
 
+## N3 挂起与体验问题三项修复（2026-12-25，D-054）
+
+用户指示 N3 先挂起，提出 3 个问题并已完成编码：
+
+1. **scrcpy 刷新截图闪烁 → 已实现无感替换**：根因是 `img(Arc<Image>)` 走
+   `Window::use_asset` 异步解码（完成前返回 None → 空白帧）+ 旧资源立即释放。
+   改为后台执行器 `Image::to_image_data()` 预解码为 `RenderImage` 后主线程
+   原子替换、同步绘制（`img(Arc<RenderImage>)`）；旧纹理 `cx.drop_image`
+   回收；解码失败保留旧图。覆盖宫格刷新、截图预览、历史重新预览。
+2. **投屏模块多设备无法区分**：`Device::address_label()`：无线 5555 显示 IP、
+   非 5555 显示 `IP:端口`、USB/模拟器显示序列号；宫格卡片显示「名称 + 地址」
+   两行；会话行显示「设备名 · 地址」。
+3. **设置页黄色 ADB 提示不换行**：版本冲突警告、手动路径被拒、scrcpy 手动
+   被拒均改为设备发现页同款 `v_flex(w_full)` 标题行 + 说明行结构，说明行自动
+   换行（`whitespace_normal()`）。
+- **验证**：`cargo test --offline` 285/285 通过（新增 `address_label` 单测）；
+  `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --offline
+  --all-targets` 23 bin / 38 test 与基线一致零新增。界面与真机效果由用户验证。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -3227,9 +3246,11 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 D-050 分组/过滤/非 Android 排底与 D-051 Tab 顺序命名调整均已通过用户真机
 验证**（2026-12-25 用户反馈「好了，可以进入 N3 了」）。N3（改 IP UPDATE_IP
 + 重启设备 RESTART_DEVICE）已完成编码（UPDATE_IP 批量方案经用户确认采用
-「基准 IP + 自动递增」，D-052），**当前等待用户在场真机验证 N3**（改 IP /
-重启会真实重启医疗终端；UPDATE_IP/RESTART_DEVICE 回执按协议对称假设实现，
-需实测确认）。验证通过后仅剩 N4 下发平台信息（默认不做，待用户明确要求）。
+「基准 IP + 自动递增」，D-052，并已修复跨段网关误拦截 D-053），**按用户
+2026-12-25 指示 N3 暂时挂起**，待用户在场真机验证后恢复（改 IP / 重启会真实
+重启医疗终端；UPDATE_IP/RESTART_DEVICE 回执按协议对称假设实现，需实测确认）。
+挂起期间已完成投屏刷新无闪烁、投屏设备名+地址展示、设置页 ADB 提示换行三项
+修复（D-054）。N3 验证通过后仅剩 N4 下发平台信息（默认不做，待用户明确要求）。
 已知环境提示：此前 macOS 机器 UDP 16666 被僵尸套接字占用；Windows 机器需
 确认防火墙允许 UDP 16666 与 26666 入站。
 

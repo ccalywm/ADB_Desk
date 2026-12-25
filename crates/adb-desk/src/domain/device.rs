@@ -163,6 +163,26 @@ impl Device {
             &self.serial
         }
     }
+
+    /// 设备地址展示（用于 scrcpy 宫格/会话等多设备区分场景，用户
+    /// 2026-12-25）：无线连接 serial 形如 `IP:端口`——默认 ADB 端口 5555
+    /// 仅显示 IP；非 5555 端口显示 `IP:端口`（注明端口）。USB/模拟器无法
+    /// 从 serial 得知 IP，显示序列号（与 `display_name` 组合可区分同名设备）。
+    pub fn address_label(&self) -> String {
+        match self.connection {
+            ConnectionType::Wireless => match self.serial.rsplit_once(':') {
+                Some((ip, port)) if ip.parse::<std::net::Ipv4Addr>().is_ok() => {
+                    if port == "5555" {
+                        ip.to_string()
+                    } else {
+                        format!("{ip}:{port}")
+                    }
+                }
+                _ => self.serial.clone(),
+            },
+            _ => self.serial.clone(),
+        }
+    }
 }
 
 /// 解析 `adb devices -l` 的输出（跳过首行 "List of devices attached"）。
@@ -392,5 +412,20 @@ mod tests {
         assert_eq!(device.android_version.as_deref(), Some("14"));
         assert_eq!(device.sdk_version, Some(34));
         assert_eq!(device.model.as_deref(), Some("Test Model"));
+    }
+
+    #[test]
+    fn 地址展示_无线默认端口省略非默认端口注明() {
+        // 无线默认 ADB 端口 5555：只显示 IP
+        let default_port = Device::new("172.16.14.9:5555".into(), DeviceState::Online);
+        assert_eq!(default_port.address_label(), "172.16.14.9");
+        // 无线非 5555 端口：注明端口
+        let custom_port = Device::new("172.16.14.9:37789".into(), DeviceState::Online);
+        assert_eq!(custom_port.address_label(), "172.16.14.9:37789");
+        // USB / 模拟器：无法从 serial 得知 IP，显示序列号
+        let usb = Device::new("GEY6R20521019554".into(), DeviceState::Online);
+        assert_eq!(usb.address_label(), "GEY6R20521019554");
+        let emulator = Device::new("emulator-5554".into(), DeviceState::Online);
+        assert_eq!(emulator.address_label(), "emulator-5554");
     }
 }

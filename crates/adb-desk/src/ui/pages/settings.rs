@@ -151,7 +151,8 @@ fn render_adb_section(
     border: gpui::Hsla,
     muted_fg: gpui::Hsla,
 ) -> impl IntoElement {
-    let warning_bg = hsla(0.09, 0.85, 0.5, 0.15);
+    let warning_bg = hsla(0.09, 0.85, 0.5, 0.12);
+    let warning_color = cx.theme().warning;
     let danger = cx.theme().danger;
 
     // 手动路径输入框（返工 R6 修复「点应用无效」）：
@@ -264,46 +265,85 @@ fn render_adb_section(
                     .into_any_element(),
             })
             // 版本冲突警告（KI-002：只提示不处理，约束 3.1-10）
+            // 布局对齐设备发现页顶部提示栏：v_flex(w_full) 分标题行 + 说明行，
+            // 说明行由父容器约束宽度自动换行，避免 h_flex 内 Label 不换行溢出
             .when_some(adb_info.conflict.clone(), |this, (v1, v2)| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
+                    v_flex()
+                        .w_full()
+                        .gap_1()
                         .px_3()
                         .py_2()
                         .rounded_md()
                         .bg(warning_bg)
-                        .child(Icon::new(IconName::TriangleAlert).small().flex_shrink_0())
                         .child(
-                            Label::new(format!(
-                                "检测到多个 ADB 版本不一致（{v1} 与 {v2}）。混用可能导致 ADB Server 被反复重启，影响 Android Studio 等其他工具。建议统一为同一版本（本工具不会自动替换或终止你的 ADB Server）。"
-                            ))
-                            .text_xs(),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(warning_color)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    Label::new(format!(
+                                        "检测到多个 ADB 版本不一致（{v1} 与 {v2}）"
+                                    ))
+                                    .text_xs()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                                ),
+                        )
+                        .child(
+                            Label::new(
+                                "混用可能导致 ADB Server 被反复重启，影响 Android Studio 等其他工具。建议统一为同一版本（本工具不会自动替换或终止你的 ADB Server）。",
+                            )
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .w_full()
+                            .whitespace_normal(),
                         ),
                 )
             })
             // 手动指定路径被拒（返工 R6：原来静默回退，用户点「应用」无反馈）
             .when_some(adb_info.manual_rejected.clone(), |this, rejected| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
+                    v_flex()
+                        .w_full()
+                        .gap_1()
                         .px_3()
                         .py_2()
                         .rounded_md()
                         .bg(hsla(0.0, 0.75, 0.5, 0.14))
                         .child(
-                            Icon::new(IconName::CircleAlert)
-                                .small()
-                                .text_color(danger)
-                                .flex_shrink_0(),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .text_color(danger)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    Label::new("手动指定的 ADB 路径不可用，已回退自动检测")
+                                        .text_xs()
+                                        .text_color(danger)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                ),
                         )
                         .child(
-                            Label::new(format!(
-                                "手动指定的 ADB 路径不可用，已回退自动检测：{rejected}"
-                            ))
-                            .text_xs()
-                            .text_color(danger),
+                            Label::new(rejected)
+                                .text_xs()
+                                .text_color(danger)
+                                .w_full()
+                                .whitespace_normal(),
                         ),
                 )
             })
@@ -530,28 +570,42 @@ fn render_scrcpy_section(
                 .text_xs()
                 .text_color(muted_fg),
             )
-            // 手动指定路径被拒（返工 R6，同 ADB 区块）
+            // 手动指定路径被拒（返工 R6，同 ADB 区块；布局同样改为可换行提示栏）
             .when_some(scrcpy_info.manual_rejected.clone(), |this, rejected| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
+                    v_flex()
+                        .w_full()
+                        .gap_1()
                         .px_3()
                         .py_2()
                         .rounded_md()
                         .bg(hsla(0.0, 0.75, 0.5, 0.14))
                         .child(
-                            Icon::new(IconName::CircleAlert)
-                                .small()
-                                .text_color(danger)
-                                .flex_shrink_0(),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .small()
+                                        .text_color(danger)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    Label::new("手动指定的 scrcpy 路径不可用，已回退自动检测")
+                                        .text_xs()
+                                        .text_color(danger)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                ),
                         )
                         .child(
-                            Label::new(format!(
-                                "手动指定的 scrcpy 路径不可用，已回退自动检测：{rejected}"
-                            ))
-                            .text_xs()
-                            .text_color(danger),
+                            Label::new(rejected)
+                                .text_xs()
+                                .text_color(danger)
+                                .w_full()
+                                .whitespace_normal(),
                         ),
                 )
             })

@@ -1623,3 +1623,35 @@
   跨段递增用例）、`services/device_discovery.rs`（非法配置拒绝用例改为
   「与网关相同」）、`ui/pages/device_discovery.rs`（确认框网段提示 + 日志）。
   单测 284/284。
+
+## D-054 scrcpy 刷新无闪烁（预解码 RenderImage）、设备名+地址展示、设置提示栏换行
+
+- **日期：** 2026-12-25（用户指示 N3 先挂起，反馈 3 个体验问题）
+- **问题 1（投屏宫格/截图刷新闪烁）：** `img(Arc<Image>)` 在 gpui-pre 走
+  `Window::use_asset` 异步解码（`AssetLogger<ImageDecoder>` 未完成前返回
+  `None`），替换图片后的首帧乃至解码完成前若干帧图片区域回落空白；同时旧
+  资源被立即释放，于是每次刷新都闪一下。**可以做到无感替换**：
+  - 新增 `decode_png_render(bytes, svg_renderer)`，在后台执行器调用
+    `Image::to_image_data()` 预解码为 `RenderImage`（不阻塞 UI 线程）；
+  - 宫格 `GridCell.image` 与 `PreviewState::Image` 改为保存
+    `Arc<RenderImage>`，渲染传 `img(Arc<RenderImage>)`（`ImageSource::Render`
+    在 paint 阶段同步绘制）；新图解码成功后才主线程原子替换，同帧衔接；
+  - 旧纹理改用 `cx.drop_image(old, None)` 回收（不再走 App 资源缓存，
+    `file_manager` 仍用 `release_image_asset`）；解码失败保留旧图不闪空白；
+  - 三处路径统一：宫格刷新、截图服务预览、历史截图重新预览。
+- **问题 2（投屏模块只显示设备名称）：**
+  - 新增 `Device::address_label()`（`domain/device.rs`）：无线 serial
+    `IP:端口` → 默认 ADB 端口 5555 仅显示 IP，非 5555 端口显示 `IP:端口`
+    （注明端口）；USB/模拟器无法从 serial 得知 IP，显示序列号；
+  - 宫格卡片头部改为两行：首行 勾选 + 设备名 + 状态点/当前，第二行弱化
+    显示地址；投屏会话行改为「设备名 · 地址」（已离线回退 serial）。
+- **问题 3（设置页黄色 ADB 提示不换行溢出）：**
+  - 版本冲突警告与「手动指定路径被拒」提示栏由 `h_flex` 单行改为与设备
+    发现页顶部提示栏一致的 `v_flex(w_full)` 结构：标题行（图标 + 标题，
+    `flex_1().min_w_0().whitespace_normal()`）+ 说明行（独立 `Label`
+    `w_full().whitespace_normal()`，受父宽度约束自动换行）；scrcpy 手动
+    拒绝提示同步处理。
+- **测试/验证：** `domain/device.rs` 新增 `地址展示_无线默认端口省略非默认端口注明`
+  单测，总 285/285；`cargo build --offline` 通过且 rustc 零警告；
+  `cargo clippy --offline --all-targets` 23/38 与基线一致。界面效果与刷新
+  无闪烁由用户验证。

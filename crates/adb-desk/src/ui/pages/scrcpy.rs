@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use gpui::{
     Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, WeakEntity, Window, div, img, px,
+    ParentElement as _, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, WeakEntity, Window, div, img, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -86,11 +86,31 @@ struct SavedEntry {
     is_video: bool,
 }
 
+/// 将 PNG 字节解码为 `RenderImage`（在后台执行器运行）。
+///
+/// 闪烁根因（用户 2026-12-25）：此前把 `Image::from_bytes` 直接交给
+/// `img(Arc<Image>)`，gpui-pre 走 `Window::use_asset` 异步解码——替换后的
+/// 第一帧（乃至解码完成前的若干帧）`use_asset` 返回 None，图片区域回落为
+/// 空白背景，刷新就闪一下。改为先在后台执行器解码为 `RenderImage`，成功
+/// 后主线程一次性替换 `Arc<RenderImage>`，`img(Arc<RenderImage>)` 在
+/// paint 阶段同步命中 `ImageSource::Render`，旧图到新图同帧衔接，实现无感
+/// 替换。解码失败保留旧图（不切空白）。
+fn decode_png_render(
+    bytes: Vec<u8>,
+    svg_renderer: gpui::SvgRenderer,
+) -> Result<Arc<RenderImage>, String> {
+    let image = Image::from_bytes(ImageFormat::Png, bytes);
+    image
+        .to_image_data(svg_renderer)
+        .map_err(|err| format!("PNG 解码失败：{err}"))
+}
+
 /// 截图预览状态（自 capture.rs 迁移）。
 enum PreviewState {
     None,
     Image {
-        image: Arc<Image>,
+        /// 预解码后的位图（`img(Arc<RenderImage>)` 同步绘制，替换无闪烁）
+        render: Arc<RenderImage>,
         suggested_name: String,
         png: Arc<Vec<u8>>,
     },
@@ -99,8 +119,8 @@ enum PreviewState {
 /// 宫格单元（每在线设备一格；缩略图仅内存展示，不落盘）。
 #[derive(Default)]
 struct GridCell {
-    /// 已解码缩略图（None = 尚未成功刷新）
-    image: Option<Arc<Image>>,
+    /// 已预解码缩略图（None = 尚未成功刷新）
+    image: Option<Arc<RenderImage>>,
     /// 最近成功刷新时刻（本地时间戳展示）
     updated: Option<String>,
     /// 最近失败原因（中文 + 原始信息；成功时清空）
@@ -341,7 +361,8 @@ impl ScrcpyView {
     // ---- 宫格 ----
 
     /// 清理离线/移除设备的宫格单元与勾选（设备列表事件回调，非渲染期）。
-    /// 移除单元时同步释放其缩略图在 gpui 资源缓存中的解码结果（KI-035）。
+    /// 移除单元时同步释放其缩略图在窗口 sprite atlas 中的纹理（KI-035；
+    /// 现为预解码 RenderImage，不经 App 资源缓存，直接 drop_image 回收）。
     fn prune_grid(&mut self, online: &HashSet<String>, cx: &mut Context<Self>) {
         let removed: Vec<String> = self
             .grid_cells
@@ -352,7 +373,7 @@ impl ScrcpyView {
         for serial in removed {
             if let Some(cell) = self.grid_cells.remove(&serial) {
                 if let Some(image) = cell.image {
-                    crate::ui::release_image_asset(&image, cx);
+                    cx.drop_image(image, None);
                 }
             }
         }
@@ -417,6 +438,7 @@ impl ScrcpyView {
         self.grid_loading = true;
         let generation = self.grid_generation;
         let adb = self.adb.clone();
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
             for serial in serials {
                 let result = adb
@@ -426,35 +448,47 @@ impl ScrcpyView {
                         GRID_SCREENCAP_TIMEOUT,
                     )
                     .await;
+                // 先在后台执行器把 PNG 解码为 RenderImage（不阻塞 UI 线程），
+                // 成功后再主线程原子替换 → 旧图到新图同帧衔接、无空白帧闪烁
+                let decoded: Result<Result<Arc<RenderImage>, String>, String> = match result {
+                    Ok(out) if out.code == Some(0) && is_png(&out.stdout) => {
+                        let png = out.stdout;
+                        let renderer = svg_renderer.clone();
+                        Ok(cx
+                            .background_executor()
+                            .spawn(async move { decode_png_render(png, renderer) })
+                            .await)
+                    }
+                    Ok(out) => Err(format!(
+                        "screencap 失败（退出码 {:?}）：{}",
+                        out.code,
+                        tail_chars(out.stderr.trim(), 200)
+                    )),
+                    Err(err) => Err(format!("screencap 失败：{err}")),
+                };
                 let alive = this
                     .update(cx, |view, cx| {
                         if view.grid_generation != generation {
                             return false; // 暂停/离页：中途退出
                         }
                         let cell = view.grid_cells.entry(serial.clone()).or_default();
-                        match result {
-                            Ok(out) if out.code == Some(0) && is_png(&out.stdout) => {
-                                // 替换缩略图前释放旧图的 gpui 资源缓存（KI-035：
-                                // use_asset 缓存不会自动回收，否则每轮刷新都会
-                                // 永久新增一份全分辨率位图，内存持续上涨）
-                                let new_image =
-                                    Arc::new(Image::from_bytes(ImageFormat::Png, out.stdout));
-                                if let Some(old) = cell.image.replace(new_image) {
-                                    crate::ui::release_image_asset(&old, cx);
+                        match decoded {
+                            Ok(Ok(render_image)) => {
+                                // 直接替换预解码位图；旧纹理交由 drop_image 回收
+                                // （KI-035，防每轮刷新新增驻留位图）
+                                if let Some(old) = cell.image.replace(render_image) {
+                                    cx.drop_image(old, None);
                                 }
                                 cell.updated =
                                     Some(crate::services::operation_log::local_timestamp());
                                 cell.error = None;
                             }
-                            Ok(out) => {
-                                cell.error = Some(format!(
-                                    "screencap 失败（退出码 {:?}）：{}",
-                                    out.code,
-                                    tail_chars(out.stderr.trim(), 200)
-                                ));
+                            Ok(Err(decode_err)) => {
+                                // 解码失败保留旧图，只更新错误信息（避免闪空白）
+                                cell.error = Some(decode_err);
                             }
                             Err(err) => {
-                                cell.error = Some(format!("screencap 失败：{err}"));
+                                cell.error = Some(err);
                             }
                         }
                         cx.notify();
@@ -671,16 +705,18 @@ impl ScrcpyView {
 
     // ---- 截图（自 capture.rs 迁移）----
 
-    /// 替换预览状态：先释放旧预览图在 gpui 资源缓存中的解码结果（KI-035），
-    /// 避免连续截图/切历史预览时内存持续增长。
+    /// 替换预览状态：先释放旧预览位图在窗口 sprite atlas 中的纹理（KI-035），
+    /// 避免连续截图/切历史预览时内存持续增长。新预览已预解码完成，同帧切换
+    /// 不会出现空白闪烁。
     fn replace_preview(&mut self, preview: PreviewState, cx: &mut Context<Self>) {
-        if let PreviewState::Image { image, .. } = &self.preview {
-            crate::ui::release_image_asset(image, cx);
+        if let PreviewState::Image { render, .. } = &self.preview {
+            cx.drop_image(render.clone(), None);
         }
         self.preview = preview;
     }
 
-    /// 从服务读取最新 PNG 字节并解码为预览图像。
+    /// 从服务读取最新 PNG 字节，在后台执行器解码为 `RenderImage` 后替换预览
+    /// （预解码避免 `img(Image)` 异步解码空窗导致的截图预览闪烁）。
     fn load_preview_from_service(&mut self, cx: &mut Context<Self>) {
         let (png, serial) = {
             let svc = self.capture.read(cx);
@@ -690,17 +726,35 @@ impl ScrcpyView {
             )
         };
         let Some(png) = png else { return };
-        let image = Image::from_bytes(ImageFormat::Png, png.clone());
         let name = screenshot_file_name(serial.as_deref().unwrap_or("device"), unix_now_secs());
-        self.replace_preview(
-            PreviewState::Image {
-                image: Arc::new(image),
-                suggested_name: name,
-                png: Arc::new(png),
-            },
-            cx,
-        );
-        cx.notify();
+        let svg_renderer = cx.svg_renderer();
+        cx.spawn(async move |this, cx| {
+            let png_for_decode = png.clone();
+            let renderer = svg_renderer.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_png_render(png_for_decode, renderer) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match decoded {
+                    Ok(render) => {
+                        view.replace_preview(
+                            PreviewState::Image {
+                                render,
+                                suggested_name: name,
+                                png: Arc::new(png),
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("截图预览解码失败：{err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 保存当前预览截图（统一导出模式，返工 R5：已设默认导出目录直接
@@ -804,26 +858,32 @@ impl ScrcpyView {
         }
     }
 
-    /// 历史截图重新预览（从磁盘读取解码）。
+    /// 历史截图重新预览（后台读取并预解码为 `RenderImage`，避免切历史闪空白）。
     fn repreview(&mut self, path: &Path, cx: &mut Context<Self>) {
         let path = path.to_path_buf();
-        let path_for_read = path.clone();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            let bytes = cx
+            let path_for_read = path.clone();
+            let renderer = svg_renderer.clone();
+            let decoded = cx
                 .background_executor()
-                .spawn(async move { std::fs::read(&path_for_read) })
+                .spawn(async move {
+                    let bytes = std::fs::read(&path_for_read)
+                        .map_err(|err| format!("读取历史截图失败：{err}"))?;
+                    let render = decode_png_render(bytes.clone(), renderer)?;
+                    Ok::<(Vec<u8>, Arc<RenderImage>), String>((bytes, render))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                match bytes {
-                    Ok(bytes) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
-                        let image = Image::from_bytes(ImageFormat::Png, bytes.clone());
+                match decoded {
+                    Ok((bytes, render)) => {
                         view.replace_preview(
                             PreviewState::Image {
-                                image: Arc::new(image),
+                                render,
                                 suggested_name: name,
                                 png: Arc::new(bytes),
                             },
@@ -831,7 +891,7 @@ impl ScrcpyView {
                         );
                     }
                     Err(err) => {
-                        tracing::warn!("读取历史截图失败：{err}");
+                        tracing::warn!("{err}");
                     }
                 }
                 cx.notify();
@@ -933,13 +993,21 @@ impl Render for ScrcpyView {
                 svc.status_is_error(),
             )
         };
-        // 在线设备快照（宫格数据源；display_name = 别名 > 型号 > 序列号）
-        let online_devices: Vec<(String, String)> = {
+        // 在线设备快照（宫格数据源）：序列号 + 显示名（别名 > 型号 > 序列号）
+        // + 地址（无线默认 5555 端口只显示 IP、非 5555 显示 IP:端口、USB 显示
+        // 序列号；用户 2026-12-25：多台同名设备需可区分）
+        let online_devices: Vec<(String, String, String)> = {
             let svc = self.devices.read(cx);
             svc.devices()
                 .iter()
                 .filter(|d| d.state == DeviceState::Online)
-                .map(|d| (d.serial.clone(), d.display_name().to_string()))
+                .map(|d| {
+                    (
+                        d.serial.clone(),
+                        d.display_name().to_string(),
+                        d.address_label(),
+                    )
+                })
                 .collect()
         };
         let scrcpy_ready = scrcpy_path.is_some();
@@ -1120,7 +1188,7 @@ impl Render for ScrcpyView {
         let grid_cards = online_devices
             .iter()
             .enumerate()
-            .map(|(ix, (serial, display))| {
+            .map(|(ix, (serial, display, address))| {
                 let weak_check = weak.clone();
                 let weak_mirror = weak.clone();
                 let weak_stop = weak.clone();
@@ -1165,52 +1233,69 @@ impl Render for ScrcpyView {
                             root.select_device(serial_for_select.clone(), cx)
                         });
                     })
-                    // 顶行：勾选 + 名称 + 投屏状态点
+                    // 顶行：勾选 + 名称 + 投屏状态点；第二行：地址（IP 或 IP:端口/
+                    // 序列号），多台同名设备可区分（对齐设备管理页展示口径）
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .h(px(30.))
                             .px_2()
-                            .gap_1()
-                            .items_center()
+                            .pt_1()
+                            .pb_1()
+                            .gap_0p5()
                             .child(
-                                Checkbox::new(SharedString::from(format!("grid-check-{ix}")))
-                                    .small()
-                                    .checked(checked)
-                                    .on_change(move |value, _, cx| {
-                                        let _ = weak_check.update(cx, |view, cx| {
-                                            view.toggle_grid_select(
-                                                serial_for_check.clone(),
-                                                *value,
-                                                cx,
-                                            )
-                                        });
+                                h_flex()
+                                    .w_full()
+                                    .h(px(22.))
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Checkbox::new(SharedString::from(format!(
+                                            "grid-check-{ix}"
+                                        )))
+                                        .small()
+                                        .checked(checked)
+                                        .on_change(move |value, _, cx| {
+                                            let _ = weak_check.update(cx, |view, cx| {
+                                                view.toggle_grid_select(
+                                                    serial_for_check.clone(),
+                                                    *value,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        Label::new(display.clone())
+                                            .text_xs()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
+                                    .when(mirroring, |this| {
+                                        this.child(
+                                            div()
+                                                .size(px(8.))
+                                                .rounded_full()
+                                                .flex_none()
+                                                .bg(success),
+                                        )
+                                    })
+                                    .when(is_current, |this| {
+                                        this.child(
+                                            Label::new("当前")
+                                                .text_xs()
+                                                .text_color(accent)
+                                                .flex_none(),
+                                        )
                                     }),
                             )
                             .child(
-                                Label::new(display.clone())
+                                Label::new(address.clone())
                                     .text_xs()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .text_color(muted_fg)
+                                    .w_full()
                                     .truncate(),
-                            )
-                            .when(mirroring, |this| {
-                                this.child(
-                                    div()
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .flex_none()
-                                        .bg(success),
-                                )
-                            })
-                            .when(is_current, |this| {
-                                this.child(
-                                    Label::new("当前")
-                                        .text_xs()
-                                        .text_color(accent)
-                                        .flex_none(),
-                                )
-                            }),
+                            ),
                     )
                     // 缩略图区
                     .child(
@@ -1448,13 +1533,13 @@ impl Render for ScrcpyView {
                     .p_2()
                     .overflow_hidden()
                     .child(match &self.preview {
-                        PreviewState::Image { image, .. } => div()
+                        PreviewState::Image { render, .. } => div()
                             .size_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
-                                img(image.clone())
+                                img(render.clone())
                                     .max_w_full()
                                     .max_h_full()
                                     .object_fit(ObjectFit::Contain),
@@ -1869,6 +1954,12 @@ impl Render for ScrcpyView {
             .map(|(ix, (serial, summary, elapsed))| {
                 let weak_stop = weak.clone();
                 let serial_for_stop = serial.clone();
+                // 会话行展示「设备名 · 地址」（在线设备快照中查找；已离线回退序列号）
+                let session_device_label = online_devices
+                    .iter()
+                    .find(|(s, _, _)| s == serial)
+                    .map(|(_, display, address)| format!("{display} · {address}"))
+                    .unwrap_or_else(|| serial.clone());
                 h_flex()
                     .id(SharedString::from(format!("scrcpy-session-{ix}")))
                     .w_full()
@@ -1884,9 +1975,9 @@ impl Render for ScrcpyView {
                             .bg(success),
                     )
                     .child(
-                        Label::new(serial.clone())
+                        Label::new(session_device_label)
                             .text_xs()
-                            .w(px(180.))
+                            .w(px(240.))
                             .flex_none()
                             .truncate(),
                     )
