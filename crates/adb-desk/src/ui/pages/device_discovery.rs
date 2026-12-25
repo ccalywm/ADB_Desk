@@ -40,8 +40,10 @@
 //
 // N3 范围（改 IP UPDATE_IP + 重启设备 RESTART_DEVICE，单个 + 批量重启）：
 // - 行内「改 IP」→ 页内内联表单（新 IP / 掩码 / 网关 / DNS，预填当前配置
-//   并展示原配置供回滚）→ 校验（`UpdateIpConfig::parse`：IPv4、连续掩码、
-//   同网段、非网络/广播地址、IP≠网关；且不得与其它已发现设备当前 IP 冲突）
+//   并展示原配置供回滚）→ 校验（`UpdateIpConfig::parse`：严格四段 IPv4、
+//   连续掩码、非网络/广播地址、IP≠网关；且不得与其它已发现设备当前 IP
+//   冲突；新 IP 与网关不同网段不阻断，仅在确认框醒目提示——现网存在
+//   172.16.14.x/24 + 网关 172.16.15.254 的历史配置，D-053）
 //   → AlertDialog Danger 二次确认（回显目标、旧配置、新配置与全部下发参数）
 //   → 经设备发现服务单播旧 IP 下发 UPDATE_IP；
 // - 批量「改 IP（N）」：用户 2026-12-25 选定「基准 IP + 自动递增」方案——
@@ -1227,6 +1229,15 @@ impl DeviceDiscoveryView {
             }
         };
         let count = tasks.len();
+        // D-053：新 IP 与网关不同网段不阻断，但确认框醒目提示（现网存在
+        // 172.16.14.x/24 + 网关 172.16.15.254 的真实配置）
+        let subnet_warning: Option<String> = tasks.iter().find_map(|task| match &task.action {
+            N3Action::UpdateIp(config) => config.subnet_warning(),
+            N3Action::Restart => None,
+        });
+        if let Some(warning) = &subnet_warning {
+            tracing::warn!("设备发现：改 IP 确认前网段提示：{warning}");
+        }
         let this = cx.weak_entity();
         let tasks_for_ok = tasks.clone();
         let description = if is_batch {
@@ -1298,8 +1309,10 @@ impl DeviceDiscoveryView {
         };
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, cx| {
             let danger = cx.theme().danger;
+            let warning_color = cx.theme().warning;
             let this = this.clone();
             let tasks_for_ok = tasks_for_ok.clone();
+            let subnet_warning = subnet_warning.clone();
             alert
                 .title(if is_batch {
                     format!("批量修改设备 IP 并重启设备（{count} 台）？")
@@ -1314,6 +1327,13 @@ impl DeviceDiscoveryView {
                     .text_sm()
                     .text_color(danger),
                 )
+                .when_some(subnet_warning, |this, warning| {
+                    this.child(
+                        Label::new(format!("网段提示（不影响下发，请自行确认网关可达）：{warning}"))
+                            .text_sm()
+                            .text_color(warning_color),
+                    )
+                })
                 .description(description.clone())
                 .show_cancel(true)
                 .ok_text(if is_batch {
@@ -1606,12 +1626,20 @@ impl DeviceDiscoveryView {
                 ),
             })
             .collect();
+        let subnet_note = tasks
+            .iter()
+            .find_map(|task| match &task.action {
+                N3Action::UpdateIp(config) => config.subnet_warning(),
+                N3Action::Restart => None,
+            })
+            .map(|warning| format!("；网段提示：{warning}"))
+            .unwrap_or_default();
         tracing::info!("{action_label} 开始：共 {total} 台（代际 {gen}）");
         operation_log::record(
             cx,
             OpLogLevel::Info,
             format!(
-                "设备发现：下发 {action_label}（共 {total} 台，ACTIONCODE={action_code}，CMD=MedicalServer）：{}",
+                "设备发现：下发 {action_label}（共 {total} 台，ACTIONCODE={action_code}，CMD=MedicalServer）：{}{subnet_note}",
                 targets_summary.join("；")
             ),
         );

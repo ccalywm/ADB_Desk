@@ -780,8 +780,9 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
 用户点击行内「改 IP」/ 批量条「改 IP（N）」（N3，D-052）
   → 页内内联表单（单台预填当前 IP/掩码/网关/DNS；批量填基准 IP，按勾选顺序
     逐台 +1，掩码/网关/DNS 预填首台当前值）
-  → UpdateIpConfig::parse（严格四段 IPv4/连续掩码/同网段/排除网络广播地址/
-    IP≠网关）+ build_update_ip_packet 必需字段校验 + ip_conflicts_with_other_device
+  → UpdateIpConfig::parse（严格四段 IPv4/连续掩码/排除网络广播地址/
+    IP≠网关；新 IP 与网关不同网段按 D-053 仅 subnet_warning 提示不阻断）
+    + build_update_ip_packet 必需字段校验 + ip_conflicts_with_other_device
     + plan_incremental_ip_batch（批量，任一台非法整批拒绝），失败仅在表单内提示
   → AlertDialog Danger 二次确认：单台回显旧/新配置与全部参数（旧配置可回滚）；
     批量逐台预览原 IP → 新 IP 与配置；确认后关闭表单并串行下发：

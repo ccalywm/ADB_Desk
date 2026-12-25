@@ -280,10 +280,16 @@ fn parse_netmask(raw: &str) -> Result<Ipv4Addr, String> {
 impl UpdateIpConfig {
     /// 校验并归一化改 IP 的 4 个字段（设备端对 UPDATE_IP **无任何参数
     /// 校验**，此处是本工具的最后一道防线，D-043）：
-    /// - 四项均须为合法 IPv4；
+    /// - 四项均须为合法 IPv4 四段点分十进制；
     /// - 掩码须为连续掩码且非 0.0.0.0；
-    /// - 新 IP 与网关须在同一网段（`IP & MASK == GATEWAY & MASK`）；
-    /// - 新 IP / 网关不能是网络地址或广播地址；新 IP 不能等于网关。
+    /// - 新 IP 不能是网络地址或广播地址，且不能等于网关；
+    /// - 网关与 IP 同网段时，网关也不能是网络地址或广播地址。
+    ///
+    /// **新 IP 与网关不同网段不再阻断**（D-053）：真机实测存在
+    /// `IP_0=172.16.14.9 / MASK_0=255.255.255.0 / GATEWAY_0=172.16.15.254`
+    /// 的现网部署配置（用户 2026-12-25 反馈），严格同网段校验会误拦正常的
+    /// 改 IP（如 172.16.14.9 → 172.16.14.10），此类情况改为
+    /// `subnet_warning()` 在确认框提示但不阻断。
     pub fn parse(ip: &str, mask: &str, gateway: &str, dns: &str) -> Result<Self, String> {
         let ip_addr = parse_ipv4_field("新 IP", ip)?;
         let mask_addr = parse_netmask(mask)?;
@@ -293,11 +299,7 @@ impl UpdateIpConfig {
         let host_bits = !mask_bits;
         let ip_bits = u32::from(ip_addr);
         let gateway_bits = u32::from(gateway_addr);
-        if (ip_bits & mask_bits) != (gateway_bits & mask_bits) {
-            return Err(format!(
-                "新 IP {ip_addr} 与网关 {gateway_addr} 不在同一网段（掩码 {mask_addr}）"
-            ));
-        }
+        let same_subnet = (ip_bits & mask_bits) == (gateway_bits & mask_bits);
         if ip_addr == gateway_addr {
             return Err(format!("新 IP 不能与网关相同：{ip_addr}"));
         }
@@ -314,7 +316,9 @@ impl UpdateIpConfig {
                 "新 IP {ip_addr} 不能是网络地址或广播地址（掩码 {mask_addr}）"
             ));
         }
-        if is_net_or_broadcast(gateway_addr) {
+        // 网关不在同网段时无法用该掩码判定其网络/广播地址（现网存在跨段
+        // 网关配置），仅在同网段时检查
+        if same_subnet && is_net_or_broadcast(gateway_addr) {
             return Err(format!(
                 "网关 {gateway_addr} 不能是网络地址或广播地址（掩码 {mask_addr}）"
             ));
@@ -326,12 +330,31 @@ impl UpdateIpConfig {
             dns: dns_addr.to_string(),
         })
     }
+
+    /// 新 IP 与网关不在同一网段时的提示文案（**仅提示不阻断**，D-053）：
+    /// 现网真机存在 `172.16.14.9 / 255.255.255.0 / 网关 172.16.15.254` 的
+    /// 历史配置，改 IP 时保留与网关的原有关系是正常需求。确认框据此展示
+    /// 醒目提示，由用户核对网关实际可达性后自行决定是否继续。
+    pub fn subnet_warning(&self) -> Option<String> {
+        let ip = self.ip.parse::<Ipv4Addr>().ok()?;
+        let mask = self.mask.parse::<Ipv4Addr>().ok()?;
+        let gateway = self.gateway.parse::<Ipv4Addr>().ok()?;
+        let mask_bits = u32::from(mask);
+        if (u32::from(ip) & mask_bits) != (u32::from(gateway) & mask_bits) {
+            Some(format!(
+                "新 IP {ip} 与网关 {gateway} 不在同一网段（掩码 {mask}）；请确认网关在该网段实际可达（若为现网既有配置可继续）"
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 /// 批量改 IP 计划：「基准 IP + 自动递增」（用户 2026-12-25 选定方案）。
 /// 按目标顺序为第 i 台（0 起）生成 `base + i`，逐台按 `UpdateIpConfig::parse`
-/// 校验；任一台非法（地址溢出/网络地址/广播地址/与网关同址/不同网段）即
-/// 整批返回中文错误，不发送任何报文。递增天然保证各台新 IP 互不重复。
+/// 校验；任一台非法（地址溢出/网络地址/广播地址/与网关同址等）即整批返回
+/// 中文错误，不发送任何报文；与网关不同网段仅产生提示不阻断（D-053）。
+/// 递增天然保证各台新 IP 互不重复。
 pub fn plan_incremental_ip_batch(
     base_ip: &str,
     mask: &str,
@@ -1420,7 +1443,7 @@ END\r\n";
     }
 
     #[test]
-    fn 改ip配置校验_掩码同网段与保留地址() {
+    fn 改ip配置校验_保留地址校验与跨网段仅提示() {
         // 正常 /24
         let cfg = UpdateIpConfig::parse(
             "172.16.14.30",
@@ -1438,6 +1461,7 @@ END\r\n";
                 dns: "8.8.8.8".into(),
             }
         );
+        assert!(cfg.subnet_warning().is_none());
         // 前后空白被归一化
         let cfg = UpdateIpConfig::parse(
             " 172.16.14.30 ",
@@ -1447,7 +1471,7 @@ END\r\n";
         )
         .unwrap();
         assert_eq!(cfg.ip, "172.16.14.30");
-        // 非法 IPv4
+        // 非法 IPv4（含 std 会接受的简写 "172.16.14"）
         assert!(UpdateIpConfig::parse("172.16.14", "255.255.255.0", "172.16.14.254", "8.8.8.8")
             .unwrap_err()
             .contains("新 IP 无效"));
@@ -1478,15 +1502,26 @@ END\r\n";
         )
         .unwrap_err()
         .contains("子网掩码无效"));
-        // 不同网段
-        assert!(UpdateIpConfig::parse(
+        // 新 IP 与网关不同网段：不再阻断（D-053），但给出网段提示
+        let cross = UpdateIpConfig::parse(
             "172.16.15.30",
             "255.255.255.0",
             "172.16.14.254",
-            "8.8.8.8"
+            "8.8.8.8",
         )
-        .unwrap_err()
-        .contains("不在同一网段"));
+        .expect("不同网段不应阻断（仅提示）");
+        assert!(cross.subnet_warning().unwrap().contains("不在同一网段"));
+        // 现网真实回归（用户 2026-12-25）：当前 IP 172.16.14.9 / 掩码
+        // 255.255.255.0 / 网关 172.16.15.254 → 改为 172.16.14.10 必须通过
+        let live = UpdateIpConfig::parse(
+            "172.16.14.10",
+            "255.255.255.0",
+            "172.16.15.254",
+            "8.8.8.8",
+        )
+        .expect("现网跨段网关配置下改同段 IP 应允许");
+        assert_eq!(live.ip, "172.16.14.10");
+        assert!(live.subnet_warning().is_some());
         // 网络地址 / 广播地址
         assert!(UpdateIpConfig::parse(
             "172.16.14.0",
@@ -1513,7 +1548,7 @@ END\r\n";
         )
         .unwrap_err()
         .contains("不能与网关相同"));
-        // 网关本身是广播地址
+        // 同网段时网关本身是广播地址仍拒绝；跨网段网关不做该判定
         assert!(UpdateIpConfig::parse(
             "172.16.14.30",
             "255.255.255.0",
@@ -1522,6 +1557,13 @@ END\r\n";
         )
         .unwrap_err()
         .contains("网关 172.16.14.255"));
+        assert!(UpdateIpConfig::parse(
+            "172.16.14.30",
+            "255.255.255.0",
+            "172.16.15.255",
+            "8.8.8.8"
+        )
+        .is_ok());
         // /21 掩码（ESP32 实测 255.255.248.0）
         assert!(UpdateIpConfig::parse(
             "172.16.15.30",
@@ -1584,6 +1626,18 @@ END\r\n";
         )
         .unwrap_err()
         .is_empty());
+        // 现网跨段网关（D-053）：172.16.14.x /24 + 网关 172.16.15.254 批量递增应通过
+        let batch = plan_incremental_ip_batch(
+            "172.16.14.10",
+            "255.255.255.0",
+            "172.16.15.254",
+            "8.8.8.8",
+            3,
+        )
+        .expect("跨段网关不应阻断批量递增");
+        let batch_ips: Vec<&str> = batch.iter().map(|c| c.ip.as_str()).collect();
+        assert_eq!(batch_ips, vec!["172.16.14.10", "172.16.14.11", "172.16.14.12"]);
+        assert!(batch[0].subnet_warning().is_some());
     }
 
     #[test]

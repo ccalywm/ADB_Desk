@@ -3128,10 +3128,12 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
 网段合法）。
 
 - **domain（`domain/udp_rescue.rs`）**：
-  - `UpdateIpConfig::parse`：严格四段 IPv4、连续非零掩码、同网段、排除网络/
-    广播地址、IP≠网关；`plan_incremental_ip_batch`（基准 IP 逐台 +1，任一台
-    非法整批拒绝并指明第几台）；`ip_conflicts_with_other_device`（不得与其它
-    已发现设备当前 IP 冲突）；
+  - `UpdateIpConfig::parse`：严格四段 IPv4、连续非零掩码、排除网络/广播
+    地址、IP≠网关（**同网段校验已按 D-053 放宽为提示不阻断**：真机现网
+    存在 172.16.14.9 / 255.255.255.0 / 网关 172.16.15.254 的配置）；
+    `plan_incremental_ip_batch`（基准 IP 逐台 +1，任一台非法整批拒绝并指明
+    第几台）；`ip_conflicts_with_other_device`（不得与其它已发现设备当前 IP
+    冲突）；`subnet_warning`（跨段网关提示，确认框与操作日志明示）；
   - `build_update_ip_packet`：`MedicalModifyNet` + `PHYSICAL_ADDRESS_0`（带
     `_0`）+ `IP_0/MASK_0/GATEWAY_0/DNS_0` + 回显 `DEVICE_NAME/DEVICE_TYPE`，
     缺失/空/控制字符返回中文错误拒绝构造；
@@ -3169,6 +3171,25 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   38 test 与基线一致零新增。**N3 涉及设备真实重启与网络配置变更，真机
   效果与界面交互由用户在场验证**；UPDATE_IP/RESTART_DEVICE 的回执报文
   按协议对称假设实现（N1 脚本未实测过这两条命令的回执）。
+
+## N3 真机反馈修复：跨段网关改 IP 不再误报（2026-12-25，D-053）
+
+用户反馈当前 IP 172.16.14.9、网关一直为 172.16.15.254，改为
+172.16.14.10 时报错「与网关 172.16.15.254 不在同一网段（掩码
+255.255.255.0）」。确认真机 `MASK_0=255.255.255.0` 与网关 172.16.15.254
+是现网既有配置，原同网段硬校验误拦正常改 IP。
+
+- `UpdateIpConfig::parse`：不同网段不再返回 Err（保留四段 IPv4、连续掩码、
+  网络/广播地址、IP≠网关、同网段时网关非网络/广播地址等校验）；
+- 新增 `UpdateIpConfig::subnet_warning()`，确认框以提示色展示
+  「网段提示（不影响下发，请自行确认网关可达）…」并写入操作日志开始记录；
+  批量「基准 IP + 自动递增」同样不阻断；
+- 单测更新并新增现网回归用例（172.16.14.9→172.16.14.10 / 255.255.255.0 /
+  网关 172.16.15.254 必须通过且给出提示；批量同场景递增通过）；service
+  非法配置拒绝用例改为「与网关相同」；
+- **验证**：`cargo test --offline` 284/284 通过；`cargo build --offline`
+  通过且 rustc 零警告；`cargo clippy --offline --all-targets` 23 bin /
+  38 test 与基线一致零新增。界面/真机验证由用户执行。
 
 ## 已知问题
 

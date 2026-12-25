@@ -1266,11 +1266,11 @@ END\r\n";
             .unwrap_err();
         assert!(matches!(err, DiscoveryError::InvalidPayload(_)));
         assert!(err.to_string().contains("DEVICE_TYPE"));
-        // 非法配置（不同网段）也在此层拒绝
+        // 非法配置（新 IP 与网关相同；手工构造绕过 parse）也在此层拒绝
         let bad = UpdateIpConfig {
             ip: "172.16.14.30".into(),
             mask: "255.255.255.0".into(),
-            gateway: "10.0.0.1".into(),
+            gateway: "172.16.14.30".into(),
             dns: "8.8.8.8".into(),
         };
         let err = service
@@ -1285,7 +1285,7 @@ END\r\n";
             )
             .unwrap_err();
         assert!(matches!(err, DiscoveryError::InvalidPayload(_)));
-        assert!(err.to_string().contains("不在同一网段"));
+        assert!(err.to_string().contains("不能与网关相同"));
         // 非法目标 IP
         let err = service
             .update_ip_blocking(
