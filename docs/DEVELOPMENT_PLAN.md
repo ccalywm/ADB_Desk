@@ -775,9 +775,10 @@ openADBStartTimer()` 确实能打开 adb，是 App 的合规功能，**无需再
   `services/device_discovery.rs`、`ui/pages/device_discovery.rs`，含非
   Android 设备展示与灰显、批量选择条；2026-12-25 新增养老系统 26666 端口
   搜索与设备协议端口记录，D-049 已通过用户真机验证；新增分组 Tab（全部/
-  普通病区/手术病区/ICU 病区/养老系统/其他）、过滤输入框（IP/设备名称/
-  设备类型）与非 Android 排底，D-050，待用户真机验证；见 PROGRESS.md
-  「第十三阶段 N1 实现」「N1/N2 验证通过与多端口修正」「N1 增强」）。
+  普通病区/ICU 病区/手术室病区/养老病区/其他，D-051 顺序命名调整）、过滤
+  输入框（IP/设备名称/设备类型）与非 Android 排底，D-050 已通过用户验证，
+  D-051 待验证；见 PROGRESS.md「第十三阶段 N1 实现」「N1/N2 验证通过与多
+  端口修正」「N1 增强」）。
 - **N2 打开 ADB（OPEN_ADB）+ 自动连接（单个 + 批量）**：带 MAC 下发 →
   收到 `MedicalRequestOpenAdb`/`CMD: MedicalClient` 回执即视为成功
   （脚本验证已确认此回执可得）→ 自动 `adb connect <IP_0>:5555`。

@@ -19,8 +19,8 @@
 // - 批量选择：复选框多选 + 全选/清空 + 已选台数 + 已跳过非 Android 台数提示
 //   （复用应用管理页批量卸载的交互模式）；
 // - 分组 Tab（用户 2026-12-25 确认按病区/系统）：全部（默认）/ 普通病区 /
-//   手术病区 / ICU 病区 / 养老系统 / 其他；nurse/duty 归普通病区，养老 host
-//   按 26666 端口区分；
+//   ICU 病区 / 手术室病区 / 养老病区 / 其他（末尾兜底）；nurse/duty 归普通
+//   病区，养老 host 按 26666 端口区分；
 // - 过滤输入框：按 IP / 设备名称 / 设备类型（中文名与原始 device_type）
 //   过滤当前分组列表，忽略大小写；Tab 数量随过滤词联动；
 // - 非 Android 设备排到底部（组内保持发现顺序稳定）；全选/取消全选仅作用于
@@ -69,7 +69,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::device::DeviceState;
 use crate::domain::udp_rescue::{
-    DiscoveredDevice, DeviceGroup, adb_connect_addr, device_matches_filter, select_visible_devices,
+    DEVICE_GROUPS, DiscoveredDevice, DeviceGroup, adb_connect_addr, device_matches_filter,
+    select_visible_devices,
 };
 use crate::services::adb::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
 use crate::services::device_discovery::{
@@ -965,15 +966,13 @@ impl Render for DeviceDiscoveryView {
         let active_group = self.active_group;
         let query = self.filter_input.read(cx).value().to_string();
 
-        // 分组 Tab：第一个固定为「全部」并默认选中；其余按病区/系统分组
-        let group_tabs: Vec<(Option<DeviceGroup>, &'static str)> = vec![
-            (None, "全部"),
-            (Some(DeviceGroup::General), DeviceGroup::General.label()),
-            (Some(DeviceGroup::Surgery), DeviceGroup::Surgery.label()),
-            (Some(DeviceGroup::Icu), DeviceGroup::Icu.label()),
-            (Some(DeviceGroup::Elderly), DeviceGroup::Elderly.label()),
-            (Some(DeviceGroup::Other), DeviceGroup::Other.label()),
-        ];
+        // 分组 Tab：第一个固定为「全部」并默认选中；其余顺序与名称以
+        // domain 的 DEVICE_GROUPS 为准（普通病区 / ICU 病区 / 手术室病区 /
+        // 养老病区 / 其他）
+        let mut group_tabs: Vec<(Option<DeviceGroup>, &'static str)> = vec![(None, "全部")];
+        for group in DEVICE_GROUPS {
+            group_tabs.push((Some(group), group.label()));
+        }
         let selected_tab = group_tabs
             .iter()
             .position(|(group, _)| *group == active_group)

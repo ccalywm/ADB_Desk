@@ -354,24 +354,35 @@ pub fn classify_platform(device_type: &str, chip_information: &str) -> PlatformK
 pub enum DeviceGroup {
     /// 普通病区（含用户确认归入的 nurse、duty 以及 16666 端口的 host）
     General,
-    /// 手术病区（ss_*）
+    /// 手术室病区（ss_*）
     Surgery,
     /// ICU 病区（icu_*；nurse/duty 已确认归普通病区）
     Icu,
-    /// 养老系统（UDP 26666 设备 + screen/bedhead）
+    /// 养老病区（UDP 26666 设备 + screen/bedhead）
     Elderly,
     /// 其他（未收录/空设备类型）
     Other,
 }
+
+/// 分组 Tab 展示顺序（用户 2026-12-25 确认：全部 → 普通病区 → ICU 病区
+/// → 手术室病区 → 养老病区；「全部」Tab 由 UI 置于首位，此处不含）。
+/// 「其他」保留在末尾兜底未收录类型设备。
+pub const DEVICE_GROUPS: [DeviceGroup; 5] = [
+    DeviceGroup::General,
+    DeviceGroup::Icu,
+    DeviceGroup::Surgery,
+    DeviceGroup::Elderly,
+    DeviceGroup::Other,
+];
 
 impl DeviceGroup {
     /// Tab 展示名称。
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "普通病区",
-            Self::Surgery => "手术病区",
+            Self::Surgery => "手术室病区",
             Self::Icu => "ICU 病区",
-            Self::Elderly => "养老系统",
+            Self::Elderly => "养老病区",
             Self::Other => "其他",
         }
     }
@@ -1022,12 +1033,22 @@ END\r\n";
             DeviceGroup::Other
         );
         assert_eq!(classify_group("", UDP_PORT), DeviceGroup::Other);
-        // Tab 名称
+        // Tab 名称与顺序（全部 → 普通病区 → ICU 病区 → 手术室病区 → 养老病区 → 其他）
         assert_eq!(DeviceGroup::General.label(), "普通病区");
-        assert_eq!(DeviceGroup::Surgery.label(), "手术病区");
+        assert_eq!(DeviceGroup::Surgery.label(), "手术室病区");
         assert_eq!(DeviceGroup::Icu.label(), "ICU 病区");
-        assert_eq!(DeviceGroup::Elderly.label(), "养老系统");
+        assert_eq!(DeviceGroup::Elderly.label(), "养老病区");
         assert_eq!(DeviceGroup::Other.label(), "其他");
+        assert_eq!(
+            DEVICE_GROUPS,
+            [
+                DeviceGroup::General,
+                DeviceGroup::Icu,
+                DeviceGroup::Surgery,
+                DeviceGroup::Elderly,
+                DeviceGroup::Other,
+            ]
+        );
     }
 
     #[test]
