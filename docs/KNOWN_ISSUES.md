@@ -746,16 +746,23 @@
      400MB+。同理：投屏页连续截图预览/历史预览切换、文件管理图片预览每次
      替换都会新增一份缓存（只是触发频率低）。
 - **影响范围：** 所有用 `Image::from_bytes` 动态生成、且会被替换/丢弃的
-  `img(Arc<Image>)`（`scrcpy.rs` 宫格 + 截图预览、`file_manager.rs` 图片预览）。
-- **当前状态：** 已修复。新增 `ui::release_image_asset(&Arc<Image>, &mut App)`
-  （`ImageSource::Image(image).remove_asset(cx)`），在替换/清理旧图前调用：
-  - `scrcpy.rs`：`refresh_grid` 替换 `cell.image` 前；`prune_grid` 移除离线设备
-    单元时；`replace_preview`（截图预览/历史预览替换）时；顺带把
-    `out.stdout.clone()` 改为移动，少一次整张 PNG 拷贝；
-  - `file_manager.rs`：新增 `FileBrowser::replace_preview`，所有预览状态赋值
-    （17 处，含 Loading/Text/Error/Editor/Image/None）统一经它替换并释放旧图。
+  `img(Arc<Image>)`（原 `scrcpy.rs` 宫格 + 截图预览、`file_manager.rs` 图片预览）。
+- **当前状态：** 已修复。
+  - 初版修复（R7 四次修正）：新增 `ui::release_image_asset(&Arc<Image>, &mut App)`
+    （`ImageSource::Image(image).remove_asset(cx)`），在替换/清理旧图前调用：
+    `scrcpy.rs`（refresh_grid / prune_grid / replace_preview）与
+    `file_manager.rs`（`FileBrowser::replace_preview` 统一释放旧图）。
+  - **2026-12-25 追加修正（D-054，同时解决刷新闪烁）**：`scrcpy.rs` 不再把
+    `Image::from_bytes` 交给 `img(Arc<Image>)` 走 `App.loading_assets` 异步解码
+    （异步完成前 `img` 返回 None 造成刷新闪空白）；改为后台执行器
+    `Image::to_image_data()` 预解码为 `RenderImage`，主线程原子替换后直接
+    `img(Arc<RenderImage>)` 同步绘制（不经 App 资源缓存），旧纹理用
+    `cx.drop_image(old, None)` 回收（宫格刷新/清理离线单元、截图预览/历史预览替换）。
+    `file_manager.rs` 仍走 `ImageSource::Image` + `release_image_asset`。
 - **解决方案（纪律）：** gpui-pre 中 `img(Arc<Image>)` 依赖 App 级资源缓存，
   **不会**随 `Arc<Image>` 释放自动回收。凡动态生成/会替换的 `Image`，替换时必须
   调用 `ImageSource::Image(old).remove_asset(cx)`（或统一用
-  `crate::ui::release_image_asset`）；渲染期禁改状态、释放操作放事件/异步回调。
+  `crate::ui::release_image_asset`）；若同时要求无闪烁刷新，改用后台预解码
+  `RenderImage` + `img(Arc<RenderImage>)`，替换旧图时调用 `App::drop_image`
+  回收窗口 sprite atlas 纹理；渲染期禁改状态、释放操作放事件/异步回调。
   定期刷新图片的界面须在替换前释放旧图，并在移出列表/关闭预览时释放。
