@@ -6,9 +6,13 @@
 // N1 范围（发现设备 FIND_DEVICE）：
 // - 用户显式点击「开始发现」→ UDP 16666 受限广播（或填写已知 IP 单播）→
 //   收集窗口内解析响应、按 MAC 去重、过滤自身回环（CMD: MedicalClient）；
-// - 发现列表如实展示网段内所有应答设备（含 ESP32 等非 Android 设备）：
+// - 发现列表如实展示网段内所有应答设备（含音频交换机/控制器等非 Android 设备）：
 //   非 Android 行整体灰显、复选框禁用并带 tooltip「非 Android 设备，不支持
 //   ADB 操作」（D-043：展示但不可操作）；
+// - 类型展示按 DEVICE_TYPE 映射为「中文名（device_type）」（如
+//   「手术状态屏（ss_state）」），未收录类型展示「未知类型（原值）」；
+//   平台判定以 DEVICE_TYPE 为准（用户 2026-12-25 确认：除明确非 Android
+//   的类型外均为 Android，pda 也是 Android）；
 // - 批量选择：复选框多选 + 全选/清空 + 已选台数 + 已跳过非 Android 台数提示
 //   （复用应用管理页批量卸载的交互模式；批量下发操作属 N2/N3）；
 // - 能力边界与风险常驻提示（合规约束）。
@@ -39,7 +43,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::device::DeviceState;
-use crate::domain::udp_rescue::{ChipKind, DiscoveredDevice};
+use crate::domain::udp_rescue::DiscoveredDevice;
 use crate::services::device_discovery::{
     DeviceDiscoveryService, DEFAULT_COLLECT_WINDOW,
 };
@@ -362,7 +366,7 @@ impl Render for DeviceDiscoveryView {
             )
             .child(
                 Label::new(
-                    "协议无鉴权、无校验位（同网段任何人都可下发同样指令，属 App 既有设计）；广播仅同子网可达，跨网段请填写已知 IP 单播发现；Windows 首次使用可能需在防火墙放行 UDP 16666 入站。非 Android 设备（如 ESP32 交换机）会如实展示但不可操作。",
+                    "协议无鉴权、无校验位（同网段任何人都可下发同样指令，属 App 既有设计）；广播仅同子网可达，跨网段请填写已知 IP 单播发现；Windows 首次使用可能需在防火墙放行 UDP 16666 入站。非 Android 设备（音频交换机、控制器、走廊屏等）会如实展示但不可操作。",
                 )
                 .text_xs()
                 .text_color(muted_fg),
@@ -478,7 +482,7 @@ impl Render for DeviceDiscoveryView {
                 )
                 .child(
                     Label::new(
-                        "点击「开始发现」通过 UDP 16666 搜索应答 ITC 协议的设备（Android 医护终端与 ESP32 等非 Android 设备都会如实展示）。",
+                        "点击「开始发现」通过 UDP 16666 搜索应答 ITC 协议的设备（Android 医护终端含 PDA 与非 Android 设备都会如实展示，并按设备类型标注名称）。",
                     )
                     .text_sm()
                     .text_color(muted_fg),
@@ -489,7 +493,6 @@ impl Render for DeviceDiscoveryView {
                 .iter()
                 .map(|device| {
                     let operable = device.is_operable();
-                    let kind = device.chip_kind();
                     let key = device.dedup_key();
                     let is_checked = self.checked.contains(&key);
                     let online = online_ips.contains(&device.ip);
@@ -551,25 +554,20 @@ impl Render for DeviceDiscoveryView {
                                 )
                                 .child(
                                     Label::new(format!(
-                                        "芯片：{}（{}）",
-                                        if device.chip_information.trim().is_empty() {
-                                            "未知"
-                                        } else {
-                                            device.chip_information.as_str()
-                                        },
-                                        kind.label()
+                                        "类型：{}",
+                                        device.type_label()
                                     ))
                                     .text_xs()
-                                    .text_color(muted_fg)
+                                    .text_color(if operable { foreground } else { muted_fg })
                                     .flex_none(),
                                 )
                                 .child(
                                     Label::new(format!(
-                                        "类型：{}",
-                                        if device.device_type.trim().is_empty() {
+                                        "芯片：{}",
+                                        if device.chip_information.trim().is_empty() {
                                             "未知"
                                         } else {
-                                            device.device_type.as_str()
+                                            device.chip_information.as_str()
                                         }
                                     ))
                                     .text_xs()
@@ -589,14 +587,6 @@ impl Render for DeviceDiscoveryView {
                                         Label::new("非 Android 设备，不支持 ADB 操作")
                                             .text_xs()
                                             .text_color(danger)
-                                            .flex_none(),
-                                    )
-                                })
-                                .when(kind == ChipKind::Unknown, |this| {
-                                    this.child(
-                                        Label::new("类型未知，默认按可操作处理")
-                                            .text_xs()
-                                            .text_color(muted_fg)
                                             .flex_none(),
                                     )
                                 }),

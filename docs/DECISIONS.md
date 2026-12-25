@@ -1303,3 +1303,52 @@
   `services/device_discovery.rs` 增加带 MAC 的写操作（重试间隔 ≥2s）与
   `ui/pages/device_discovery.rs` 批量动作条；N3 的 UPDATE_IP 批量方案仍须
   先与用户确认。
+
+## D-047 设备发现按 DEVICE_TYPE 展示中文名并判定是否 Android（修订 D-043 判定方式）
+
+- **日期：** 2026-12-25（第十三阶段恢复，用户提供全量设备类型清单与规则）
+- **问题：** N1 原判定依据是 `CHIP_INFORMATION` 前缀启发式，UI 只显示裸
+  `DEVICE_TYPE`（如 `slave`），现场不易辨认；用户明确要求按设备类型展示，
+  并给出类型清单与 Android 归属规则。
+- **决定：**
+  1. **类型展示**：`DEVICE_TYPE` → 中文名映射表 `DEVICE_TYPE_NAMES`（用户
+     提供清单：`ss_state` 手术状态屏、`ss_bbs` 手术公告屏、`ss_assist`
+     手术协同分机、`ss_guest` 手术室分机、`ss_host` 手术医护主机、
+     `doorway` 病房门口机、`nurse` 智慧护理屏、`host` 医护主机、
+     `apk_sickbed` 安卓版病床分机、`bbs` 看板屏、`icu_guard` 智能门禁、
+     `guard` 门禁、`pda` 移动护理PDA、`mcu_doorway` 嵌入式病房门口机、
+     `apk_passageway` 安卓版走廊屏、`duty` 值班室分机、`slave` 医生主机、
+     `switch` 音频交换机、`bedside` 床旁分机、`passageway` 走廊屏、
+     `mcu_sickbed` 嵌入式病床分机、`mcu_btn_sickbed` IP病床分机、
+     `sickbed` 病床分机、`switch_new` 控制器、`poe_speaker` POE扬声器；
+     前 6 项取自 AppType 枚举中清单未列出的型号）。匹配忽略大小写，展示
+     格式统一为「中文名（device_type）」，如「手术状态屏（ss_state）」；
+     未收录类型展示「未知类型（原值）」，空值展示「未知类型」，**不丢弃
+     设备、不做枚举白名单校验**（保持 D-046 第 6 条）。
+  2. **Android 判定改为类型优先**：明确非 Android 类型集合
+     `NON_ANDROID_TYPES` = `switch`、`switch_new`、`passageway`、
+     `mcu_sickbed`、`mcu_doorway`、`mcu_btn_sickbed`、`sickbed`、
+     `poe_speaker`、`guard`（前 8 项来自用户清单标注，`guard` 来自
+     AppType.Guard 非安卓注释）→ 灰显不可操作；**其余已收录类型一律
+     Android，包括 `pda`、`bedside`、`icu_guard` 等**（用户明确：除明确
+     标明非安卓的都是安卓设备）。未收录类型回退 `CHIP_INFORMATION` 前缀
+     启发式（ESP32/ESP8266/STM32 等单片机 → 非 Android），仍未知默认
+     Android 可操作（延续 D-043 默认放行原则）。**禁止** TCP 探测 5555。
+  3. **UI**：行内「类型：」用 `device_type_label` 展示；「芯片：」只显示
+     原始 `CHIP_INFORMATION`（不再标注由芯片推导的平台标签，平台判定与
+     类型展示保持一致）；去掉原「类型未知，默认按可操作处理」标签（未收录
+     类型已在类型文案中显示「未知类型（xxx）」）；文案中非 Android 示例
+     由「ESP32 交换机」改为「音频交换机、控制器、走廊屏等」。
+  4. **API 调整**：移除 `ChipKind::Android` 判定与 `ANDROID_PREFIXES`，
+     `classify_chip` 仅保留非 Android 前缀兜底；新增 `PlatformKind`、
+     `classify_platform(device_type, chip_information)`、
+     `DiscoveredDevice::platform()` / `type_label()`；`is_operable()` 改为
+     `platform() == PlatformKind::Android`。
+- **原因：** 用户掌握设备类型与 Android 归属的权威清单；以类型判定比芯片
+  前缀更直接、准确，避免把 pda 等 Android 设备误判；同时满足界面按类型
+  中文名展示的需求。
+- **影响：** `domain/udp_rescue.rs`（映射表、平台判定、单测）、
+  `ui/pages/device_discovery.rs`（行内展示与文案）、
+  `services/device_discovery.rs`（测试断言）、`docs/DEVELOPMENT_PLAN.md`
+  （判定方式/验收标准/风险 ⑦）。真机 N1 验收清单同步要求核对类型展示与
+  pda/非 Android 勾选行为。

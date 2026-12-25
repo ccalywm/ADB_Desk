@@ -2937,6 +2937,43 @@ rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一�
 rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
 改动零新增）。内存实际占用需用户真机验证（见用户验证清单）。
 
+## 第十三阶段 N1 修正：设备类型展示与平台判定改按 DEVICE_TYPE（2026-12-25，用户恢复阶段并给清单）
+
+用户指示第十三阶段恢复（Windows 开发机），并要求发现列表按设备类型展示：
+「ss_state 是手术状态屏，展示成 手术状态屏（ss_state）」；并明确规则：
+「除了明确标明非安卓的都是安卓设备，包括 pda 也是安卓」（决策见 D-047，
+已同步修订 DEVELOPMENT_PLAN.md 判定方式/验收标准/风险⑦）。
+
+- **类型映射**（`domain/udp_rescue.rs` `DEVICE_TYPE_NAMES`，25 项）：用户
+  清单 19 项 + AppType 枚举补齐 6 项（`ss_state` 手术状态屏、`ss_bbs` 手术
+  公告屏、`ss_assist` 手术协同分机、`ss_guest` 手术室分机、`ss_host` 手术
+  医护主机、`guard` 门禁）；`doorway` 等重叠项以用户清单中文名为准
+  （如 JSON 的 `slave`=医生主机 优先于枚举注释 医护副机）。新增
+  `device_type_name` / `device_type_label`：已知 →「中文名（device_type）」，
+  未收录 →「未知类型（原值）」，空 →「未知类型」；忽略大小写匹配、展示保留
+  原值、不丢弃设备。
+- **平台判定**：新增 `PlatformKind { Android, NonAndroid }`、
+  `classify_platform(device_type, chip_information)`；明确非 Android 类型
+  集合 `NON_ANDROID_TYPES` = `switch`/`switch_new`/`passageway`/
+  `mcu_sickbed`/`mcu_doorway`/`mcu_btn_sickbed`/`sickbed`/`poe_speaker`/
+  `guard`；其余已收录类型一律 Android（含 `pda`、`bedside`、`icu_guard`）；
+  未收录类型回退 `CHIP_INFORMATION` 前缀启发式（ESP32 等 → 非 Android），
+  仍未知默认 Android 可操作。移除原 `ChipKind::Android` 判定与
+  `ANDROID_PREFIXES`，`classify_chip` 仅作未收录类型兜底。`is_operable()`
+  改为 `platform() == Android`；新增 `DiscoveredDevice::type_label()`。
+- **UI**（`ui/pages/device_discovery.rs`）：行内「类型：手术状态屏（ss_state）」
+  按类型中文名展示（可操作行用正常前景色，非 Android 灰显）；「芯片：」仅
+  显示原始 `CHIP_INFORMATION`；删除原「类型未知，默认按可操作处理」标签；
+  边界提示/空态文案中的非 Android 示例改为「音频交换机、控制器、走廊屏等」。
+- **测试**：新增 `设备类型展示_中文名加原类型码`（25 项映射逐项 + 空值 +
+  未收录 + 大小写）与 `平台判定_按设备类型区分且pda属于android`（9 项非
+  Android、16 项 Android 含 pda、未收录类型回退芯片兜底）；原芯片启发式测试
+  改为`芯片前缀仅作未登记类型的兜底判断`；service 测试改断言 `platform()`。
+
+**验证：** `cargo test --offline` 263/263 通过；`cargo build --offline` 通过且
+rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
+改动零新增）。N1 真机验证（含新类型展示与 pda 勾选）由用户执行。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。
@@ -2969,16 +3006,21 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 
 ## 下一步（唯一）
 
-**第十三阶段「设备发现与 UDP 救援」（模块 M）当前挂起（用户 2026-12-24
-指示：无设备可被发现，明天再继续）**。N1 编码已完成（含重复点击修正，见
-上方「第十三阶段 N1 实现」「第十三阶段 N1 修正」），等待有设备时真机验证；
-验收通过后进入 N2（OPEN_ADB + 自动 adb connect）。
+**第十三阶段「设备发现与 UDP 救援」（模块 M）已恢复（用户 2026-12-25
+指示「第十三阶段可以继续了」）**。N1 编码完成并已按用户要求修正设备类型
+展示与 Android 判定（见上方「第十三阶段 N1 修正」和 D-047）；当前在
+Windows 开发机等待用户真机验证 N1（发现列表、类型中文名展示、pda 可勾选、
+非 Android 灰显、批量选择条），验收通过后进入 N2（OPEN_ADB + 自动 adb
+connect）。N1 编码期间的已知环境问题：此前 macOS 机器 UDP 16666 被僵尸
+套接字占用，Windows 机器需确认防火墙允许 UDP 16666 入站。
 
 - 返工 R6 阶段 1~4 已全部完成（阶段 4 由用户验收通过后启动第十三阶段）。
-- 第十三阶段里程碑（D-042）：N1 设备发现（**已完成编码待用户验证**）→
-  N2 打开 ADB + 自动连接 → N3 改 IP + 重启（均必然重启设备；**UPDATE_IP
-  批量方案实现前须与用户确认**：基准 IP+递增逐台预览 vs 禁用批量）→
-  N4 下发平台信息默认不做（待用户明确要求）。
+- 第十三阶段里程碑（D-042）：N1 设备发现（**已完成编码+类型展示修正，待
+  用户真机验证**）→ N2 打开 ADB + 自动连接 → N3 改 IP + 重启（均必然重启
+  设备；**UPDATE_IP 批量方案实现前须与用户确认**：基准 IP+递增逐台预览
+  vs 禁用批量）→ N4 下发平台信息默认不做（待用户明确要求）。
+- 返工 R7 四次修正（滚动条包裹层、内存泄漏修复等）均已完成，滚动条用户已
+  确认正常；内存泄漏用户持续观察，有其他问题另行反馈。
 - 仍待用户补测的协议未知项：`openADBStartTimer` 是否限时自动关闭 adb
   须在 **adb 处于关闭状态**的设备上实测（影响 N2 救援窗口 UX）。
 - 用户验证清单与结果待用户反馈后回填本文件。

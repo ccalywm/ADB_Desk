@@ -247,7 +247,7 @@ impl DeviceDiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::udp_rescue::{ChipKind, UDP_PORT as PROTO_PORT};
+    use crate::domain::udp_rescue::{PlatformKind, UDP_PORT as PROTO_PORT};
     use std::thread;
 
     /// 构造设备响应报文（与真机格式一致，字段可定制）。
@@ -335,11 +335,11 @@ END"
         assert_eq!(devices[0].name, "dev-new");
         assert_eq!(devices[0].ip, "172.16.14.9");
         assert_eq!(devices[0].mac, "42-4C-45-fc-23-63");
-        assert_eq!(devices[0].chip_kind(), ChipKind::Android);
+        assert_eq!(devices[0].platform(), PlatformKind::Android);
         assert!(devices[0].is_operable());
         assert_eq!(devices[1].name, "Controller_0000");
         assert_eq!(devices[1].device_type, "switch_new");
-        assert_eq!(devices[1].chip_kind(), ChipKind::NonAndroid);
+        assert_eq!(devices[1].platform(), PlatformKind::NonAndroid);
         assert!(!devices[1].is_operable());
     }
 

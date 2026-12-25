@@ -150,44 +150,104 @@ pub fn build_find_device_packet() -> Vec<u8> {
     .into_bytes()
 }
 
-/// 芯片类型判定结果（非 Android 灰显策略，D-043）。
+/// 芯片类型兜底判定结果（仅用于未登记 `DEVICE_TYPE` 时判断是否明确非 Android）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipKind {
-    /// 已知 Android SoC 前缀（实测 rk3568_11）→ 可操作
-    Android,
-    /// 已知非 Android 单片机前缀（实测 ESP32-3.2.3-12222）→ 操作灰显
+    /// 已知非 Android 单片机前缀（实测 ESP32-3.2.3-12222）
     NonAndroid,
-    /// 未知前缀 → **默认可操作**（误灰显等于功能不可用，误放行代价只是
-    /// 点击后得到明确错误提示——D-043 决策一）
+    /// 未知前缀（含 rk3568 等 Android SoC 与空值；默认按 Android 可操作）
     Unknown,
 }
 
-impl ChipKind {
-    /// 中文标签（UI 展示判定依据，便于人工复核）。
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Android => "Android SoC",
-            Self::NonAndroid => "非 Android",
-            Self::Unknown => "类型未知",
-        }
+/// 设备平台判定结果（非 Android 灰显策略，D-043 更新为按 DEVICE_TYPE 判定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformKind {
+    /// Android 设备（可执行 ADB 相关操作）
+    Android,
+    /// 非 Android 设备（操作灰显）
+    NonAndroid,
+}
+
+/// 用户 2026-12-25 明确的**非 Android** DEVICE_TYPE 集合：
+/// 「除了明确标明非安卓的都是安卓设备，包括 pda 也是安卓」。
+/// guard 为 AppType.Guard（高新部提供的门禁，源码注释明确非安卓）。
+/// 新增/校准请以用户提供清单为准，其余类型一律 Android。
+const NON_ANDROID_TYPES: &[&str] = &[
+    "switch",          // 音频交换机
+    "switch_new",      // 控制器
+    "passageway",      // 走廊屏
+    "mcu_sickbed",     // 嵌入式病床分机
+    "mcu_doorway",     // 嵌入式病房门口机
+    "mcu_btn_sickbed", // IP 病床分机
+    "sickbed",         // 病床分机
+    "poe_speaker",     // POE 扬声器
+    "guard",           // 高新部门禁
+];
+
+/// DEVICE_TYPE → 中文展示名（用户 2026-12-25 提供的清单，合并 AppType 枚举
+/// 中出现但清单未列出的类型；匹配时忽略大小写）。
+/// 界面统一展示为「中文名（device_type）」，枚举白名单仅用于展示，不丢弃设备。
+const DEVICE_TYPE_NAMES: &[(&str, &str)] = &[
+    ("ss_state", "手术状态屏"),
+    ("ss_bbs", "手术公告屏"),
+    ("ss_assist", "手术协同分机"),
+    ("ss_guest", "手术室分机"),
+    ("ss_host", "手术医护主机"),
+    ("doorway", "病房门口机"),
+    ("nurse", "智慧护理屏"),
+    ("host", "医护主机"),
+    ("apk_sickbed", "安卓版病床分机"),
+    ("bbs", "看板屏"),
+    ("icu_guard", "智能门禁"),
+    ("guard", "门禁"),
+    ("pda", "移动护理PDA"),
+    ("mcu_doorway", "嵌入式病房门口机"),
+    ("apk_passageway", "安卓版走廊屏"),
+    ("duty", "值班室分机"),
+    ("slave", "医生主机"),
+    ("switch", "音频交换机"),
+    ("bedside", "床旁分机"),
+    ("passageway", "走廊屏"),
+    ("mcu_sickbed", "嵌入式病床分机"),
+    ("mcu_btn_sickbed", "IP病床分机"),
+    ("sickbed", "病床分机"),
+    ("switch_new", "控制器"),
+    ("poe_speaker", "POE扬声器"),
+];
+
+/// 按 DEVICE_TYPE 查中文展示名（未收录返回 None；忽略大小写与首尾空白）。
+pub fn device_type_name(device_type: &str) -> Option<&'static str> {
+    let key = device_type.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    DEVICE_TYPE_NAMES
+        .iter()
+        .find(|(t, _)| *t == key)
+        .map(|(_, name)| *name)
+}
+
+/// 设备类型展示文案：已知类型 →「中文名（device_type）」，如
+/// 「手术状态屏（ss_state）」；未收录 →「未知类型（原值）」；空 →「未知类型」。
+pub fn device_type_label(device_type: &str) -> String {
+    let raw = device_type.trim();
+    if raw.is_empty() {
+        return "未知类型".to_string();
+    }
+    match device_type_name(raw) {
+        Some(name) => format!("{name}（{raw}）"),
+        None => format!("未知类型（{raw}）"),
     }
 }
 
-/// 已知非 Android 单片机前缀（不区分大小写）。
-/// 实测 ESP32（`ESP32-3.2.3-12222`）；其余为同类常见 MCU 前缀。
-/// 新机型需真机采样校准后追加，未知前缀一律按可操作处理。
+/// 已知非 Android 单片机前缀（不区分大小写），仅作为**未登记 DEVICE_TYPE**
+/// 时的兜底判断。实测 ESP32（`ESP32-3.2.3-12222`）；新机型需真机采样校准后追加。
 const NON_ANDROID_PREFIXES: &[&str] = &[
     "ESP32", "ESP8266", "ESP8285", "STM32", "STM8", "GD32", "CH32", "NRF", "CC2530", "MSP430",
     "ATMEGA", "ARDUINO",
 ];
 
-/// 已知 Android SoC 前缀（不区分大小写；实测 `rk3568_11`）。
-/// 仅用于 UI 展示"判定依据"，行为上与 Unknown 一致（均可操作）。
-const ANDROID_PREFIXES: &[&str] = &[
-    "RK", "MT", "MSM", "SDM", "QCOM", "EXYNOS", "AMLOGIC", "ALLWINNER", "SUN", "HI",
-];
-
-/// 按 `CHIP_INFORMATION` 启发式判定设备类型（D-043）。
+/// 按 `CHIP_INFORMATION` 启发式判定芯片类型（仅供未登记 DEVICE_TYPE 兜底与展示）。
 /// 注意：**禁止**改用"TCP 探测 5555 是否开放"作判定依据——adb 关闭正是
 /// 救援场景，那样会把最需要救援的设备灰掉（设计陷阱，写进文档防误改）。
 pub fn classify_chip(chip_information: &str) -> ChipKind {
@@ -201,13 +261,27 @@ pub fn classify_chip(chip_information: &str) -> ChipKind {
     {
         return ChipKind::NonAndroid;
     }
-    if ANDROID_PREFIXES
-        .iter()
-        .any(|prefix| upper.starts_with(prefix))
-    {
-        return ChipKind::Android;
-    }
     ChipKind::Unknown
+}
+
+/// 判定设备平台（D-043 更新，用户 2026-12-25 确认规则）：
+/// - DEVICE_TYPE 在明确非 Android 清单内 → NonAndroid（灰显、不可勾选）；
+/// - DEVICE_TYPE 是已收录类型（含 pda）→ Android；
+/// - 未收录类型 → 回退芯片前缀启发式，明确非 Android 单片机才灰显，
+///   其余一律默认 Android 可操作（D-043 决策一：未知默认放行）。
+pub fn classify_platform(device_type: &str, chip_information: &str) -> PlatformKind {
+    let key = device_type.trim().to_ascii_lowercase();
+    if NON_ANDROID_TYPES.contains(&key.as_str()) {
+        return PlatformKind::NonAndroid;
+    }
+    if device_type_name(&key).is_some() {
+        return PlatformKind::Android;
+    }
+    if classify_chip(chip_information) == ChipKind::NonAndroid {
+        PlatformKind::NonAndroid
+    } else {
+        PlatformKind::Android
+    }
 }
 
 /// 发现到的设备（FIND_DEVICE 响应解析结果）。
@@ -234,14 +308,19 @@ pub struct DiscoveredDevice {
 }
 
 impl DiscoveredDevice {
-    /// 芯片类型判定（D-043 启发式）。
-    pub fn chip_kind(&self) -> ChipKind {
-        classify_chip(&self.chip_information)
+    /// 设备平台判定（DEVICE_TYPE 优先，未收录类型回退芯片启发式，D-043 更新）。
+    pub fn platform(&self) -> PlatformKind {
+        classify_platform(&self.device_type, &self.chip_information)
     }
 
     /// 是否允许执行 ADB 相关操作（非 Android 灰显，未知默认放行）。
     pub fn is_operable(&self) -> bool {
-        self.chip_kind() != ChipKind::NonAndroid
+        self.platform() == PlatformKind::Android
+    }
+
+    /// 类型展示文案（「中文名（device_type）」）。
+    pub fn type_label(&self) -> String {
+        device_type_label(&self.device_type)
     }
 
     /// 去重键：MAC 归一（去空白 + 大写；原值仍原样保存在 `mac` 字段，
@@ -377,8 +456,10 @@ DEVICE_TYPE: ANY\r\n"
         assert_eq!(device.mac, "42-4C-45-fc-23-63");
         assert_eq!(device.dns, "8.8.8.8");
         assert_eq!(device.source_ip, "172.16.14.9");
-        assert_eq!(device.chip_kind(), ChipKind::Android);
+        assert_eq!(device.platform(), PlatformKind::Android);
         assert!(device.is_operable());
+        // slave 在用户清单中展示为「医生主机（slave）」
+        assert_eq!(device.type_label(), "医生主机（slave）");
     }
 
     #[test]
@@ -391,8 +472,9 @@ DEVICE_TYPE: ANY\r\n"
         assert_eq!(device.chip_information, "ESP32-3.2.3-12222");
         assert_eq!(device.mask, "255.255.248.0");
         assert_eq!(device.mac, "30-3a-ba-11-79-cc");
-        assert_eq!(device.chip_kind(), ChipKind::NonAndroid);
+        assert_eq!(device.platform(), PlatformKind::NonAndroid);
         assert!(!device.is_operable(), "非 Android 设备不可操作（按钮灰显）");
+        assert_eq!(device.type_label(), "控制器（switch_new）");
     }
 
     #[test]
@@ -486,15 +568,105 @@ GARBAGE: 1\n";
     }
 
     #[test]
-    fn 芯片类型判定_已知非android灰显未知默认可操作() {
-        assert_eq!(classify_chip("rk3568_11"), ChipKind::Android);
-        assert_eq!(classify_chip("RK3399"), ChipKind::Android);
+    fn 芯片前缀仅作未登记类型的兜底判断() {
         assert_eq!(classify_chip("ESP32-3.2.3-12222"), ChipKind::NonAndroid);
         assert_eq!(classify_chip("esp8266"), ChipKind::NonAndroid);
         assert_eq!(classify_chip("STM32F103"), ChipKind::NonAndroid);
-        // 未知前缀：默认放行（误灰显代价大于误放行，D-043）
+        // rk3568 等 Android SoC 与未知前缀均不判定为非 Android
+        assert_eq!(classify_chip("rk3568_11"), ChipKind::Unknown);
         assert_eq!(classify_chip("XYZ-9000"), ChipKind::Unknown);
         assert_eq!(classify_chip(""), ChipKind::Unknown);
-        assert!(classify_chip("XYZ-9000") != ChipKind::NonAndroid);
+    }
+
+    #[test]
+    fn 设备类型展示_中文名加原类型码() {
+        // 用户给出的示例
+        assert_eq!(device_type_label("ss_state"), "手术状态屏（ss_state）");
+        assert_eq!(device_type_label("pda"), "移动护理PDA（pda）");
+        // 用户清单全量映射抽查
+        assert_eq!(device_type_label("ss_bbs"), "手术公告屏（ss_bbs）");
+        assert_eq!(device_type_label("ss_assist"), "手术协同分机（ss_assist）");
+        assert_eq!(device_type_label("ss_guest"), "手术室分机（ss_guest）");
+        assert_eq!(device_type_label("ss_host"), "手术医护主机（ss_host）");
+        assert_eq!(device_type_label("doorway"), "病房门口机（doorway）");
+        assert_eq!(device_type_label("nurse"), "智慧护理屏（nurse）");
+        assert_eq!(device_type_label("host"), "医护主机（host）");
+        assert_eq!(device_type_label("apk_sickbed"), "安卓版病床分机（apk_sickbed）");
+        assert_eq!(device_type_label("bbs"), "看板屏（bbs）");
+        assert_eq!(device_type_label("icu_guard"), "智能门禁（icu_guard）");
+        assert_eq!(device_type_label("guard"), "门禁（guard）");
+        assert_eq!(device_type_label("mcu_doorway"), "嵌入式病房门口机（mcu_doorway）");
+        assert_eq!(device_type_label("apk_passageway"), "安卓版走廊屏（apk_passageway）");
+        assert_eq!(device_type_label("duty"), "值班室分机（duty）");
+        assert_eq!(device_type_label("slave"), "医生主机（slave）");
+        assert_eq!(device_type_label("switch"), "音频交换机（switch）");
+        assert_eq!(device_type_label("bedside"), "床旁分机（bedside）");
+        assert_eq!(device_type_label("passageway"), "走廊屏（passageway）");
+        assert_eq!(device_type_label("mcu_sickbed"), "嵌入式病床分机（mcu_sickbed）");
+        assert_eq!(device_type_label("mcu_btn_sickbed"), "IP病床分机（mcu_btn_sickbed）");
+        assert_eq!(device_type_label("sickbed"), "病床分机（sickbed）");
+        assert_eq!(device_type_label("switch_new"), "控制器（switch_new）");
+        assert_eq!(device_type_label("poe_speaker"), "POE扬声器（poe_speaker）");
+        // 空值与未收录类型：不丢弃、原样展示
+        assert_eq!(device_type_label(""), "未知类型");
+        assert_eq!(device_type_label("  "), "未知类型");
+        assert_eq!(device_type_label("mystery_box"), "未知类型（mystery_box）");
+        // 忽略大小写匹配，展示保留原值
+        assert_eq!(device_type_label("SS_STATE"), "手术状态屏（SS_STATE）");
+    }
+
+    #[test]
+    fn 平台判定_按设备类型区分且pda属于android() {
+        // 明确非 Android 的类型（用户清单标注 + guard）
+        for t in [
+            "switch",
+            "switch_new",
+            "passageway",
+            "mcu_sickbed",
+            "mcu_doorway",
+            "mcu_btn_sickbed",
+            "sickbed",
+            "poe_speaker",
+            "guard",
+        ] {
+            assert_eq!(
+                classify_platform(t, "rk3568_11"),
+                PlatformKind::NonAndroid,
+                "{t} 应判定为非 Android（类型优先于芯片）"
+            );
+        }
+        // 其余已列出的类型全部是 Android（含 pda、bedside、icu_guard 等）
+        for t in [
+            "ss_state",
+            "ss_bbs",
+            "ss_assist",
+            "ss_guest",
+            "ss_host",
+            "doorway",
+            "nurse",
+            "host",
+            "apk_sickbed",
+            "bbs",
+            "icu_guard",
+            "pda",
+            "apk_passageway",
+            "duty",
+            "slave",
+            "bedside",
+        ] {
+            assert_eq!(
+                classify_platform(t, "ESP32-3.2.3-12222"),
+                PlatformKind::Android,
+                "{t} 应判定为 Android（类型优先于芯片）"
+            );
+        }
+        // 未收录类型：回退芯片启发式，ESP32 非 Android，其余默认 Android 可操作
+        assert_eq!(
+            classify_platform("new_device", "ESP32-3.2.3-12222"),
+            PlatformKind::NonAndroid
+        );
+        assert_eq!(classify_platform("new_device", "rk3568_11"), PlatformKind::Android);
+        assert_eq!(classify_platform("new_device", ""), PlatformKind::Android);
+        assert_eq!(classify_platform("", ""), PlatformKind::Android);
     }
 }
