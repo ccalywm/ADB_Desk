@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# ADB Desk macOS 正式版打包脚本：生成标准 .app（无终端窗口、含真实二进制与图标）。
+# 用法：bash scripts/package_macos.sh
+# 产物：dist/ADB Desk.app，双击 .app 或 `open "dist/ADB Desk.app"` 启动。
+#
+# 说明（用户 2026-12-25）：
+# 1) 图标由仓库根目录 icon.jpg 用 macOS 自带 sips + iconutil 生成 AppIcon.icns；
+# 2) Contents/MacOS 下直接放真实 Mach-O 二进制（CFBundleExecutable=adb-desk），
+#    不放 shell 包装脚本——否则 Finder 启动 .app 时会附带终端窗口；
+# 3) 内置 tools/scrcpy 复制到 Contents/MacOS/tools（运行时按 exe 同级查找）。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+APP_NAME="ADB Desk"
+BUNDLE_ID="com.itc.adbdesk"
+BIN_NAME="adb-desk"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+[ -n "$VERSION" ] || VERSION="1.0.0"
+
+echo "==> cargo build --release"
+cargo build --release
+
+DIST="$ROOT/dist"
+APP="$DIST/$APP_NAME.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+# 真实可执行文件直接作为 CFBundleExecutable
+cp "$ROOT/target/release/$BIN_NAME" "$APP/Contents/MacOS/$BIN_NAME"
+chmod +x "$APP/Contents/MacOS/$BIN_NAME"
+
+# 自带工具（build.rs 解压到 target/release/tools）
+if [ -d "$ROOT/target/release/tools" ]; then
+  cp -R "$ROOT/target/release/tools" "$APP/Contents/MacOS/tools"
+fi
+
+# 由 icon.jpg 生成 AppIcon.icns
+ICON_SRC="$ROOT/icon.jpg"
+if [ -f "$ICON_SRC" ]; then
+  ICONSET="$DIST/AppIcon.iconset"
+  rm -rf "$ICONSET"
+  mkdir -p "$ICONSET"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+  rm -rf "$ICONSET"
+else
+  echo "警告：未找到 $ICON_SRC，跳过 AppIcon.icns 生成"
+fi
+
+# 标准 APPL 应用包 Info.plist（不设置 LSUIElement，保留 Dock 与菜单栏）
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleExecutable</key>
+    <string>${BIN_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>10.15</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+# ad-hoc 签名（本机分发与 Apple Silicon 需要；有开发者证书可替换身份）
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+fi
+
+# 清理可能从网络下载附带的 quarantine 属性
+xattr -cr "$APP" 2>/dev/null || true
+
+echo "已生成：$APP"
+echo "请用 Finder 双击 .app 或执行：open \"$APP\"（不要直接运行 Contents/MacOS/$BIN_NAME）"

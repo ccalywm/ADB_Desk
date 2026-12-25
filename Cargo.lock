@@ -164,11 +164,12 @@ dependencies = [
 
 [[package]]
 name = "adb-desk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "async-process",
  "directories",
+ "embed-resource",
  "encoding_rs",
  "flate2",
  "futures",

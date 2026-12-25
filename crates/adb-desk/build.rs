@@ -16,7 +16,25 @@ fn main() {
     #[cfg(target_os = "windows")]
     println!("cargo:rustc-link-arg=/STACK:16777216,4194304");
 
+    // Windows 图标与版本资源（用户 2026-12-25：用根目录 icon.jpg 生成 app 图标）
+    #[cfg(target_os = "windows")]
+    embed_windows_resources();
+
     extract_bundled_tools();
+}
+
+/// 把 assets/app.rc（icon.ico + VERSIONINFO）嵌入 Windows 可执行文件。
+/// 依赖构建期 crate embed-resource（不进产品二进制）；缺少 rc.exe 等环境时
+/// 只警告不阻断构建（与自带工具解压同策略）。
+#[cfg(target_os = "windows")]
+fn embed_windows_resources() {
+    println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    if let Err(err) =
+        embed_resource::compile("assets/app.rc", embed_resource::NONE).manifest_optional()
+    {
+        println!("cargo:warning=嵌入 Windows 图标资源失败（跳过）：{err}");
+    }
 }
 
 /// 构建产物旁的 tools/ 目录：OUT_DIR = <target>/<profile>/build/<pkg>/<hash>/out

@@ -1,8 +1,8 @@
 // 设置页：主题切换、ADB 路径管理（第二阶段）、scrcpy 路径管理（第八阶段）、
 // 默认导出目录（第五阶段）、后台任务演示。
 use gpui::{
-    AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, hsla, px,
+    AnyElement, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -182,47 +182,70 @@ fn render_adb_section(
     }
     let input_state = path_state.read(cx).input.clone();
 
-    // 候选列表
-    let candidate_list = v_flex().gap_1().children(adb_info.candidates.iter().map(|c| {
-        let version_text = c
-            .version
-            .as_ref()
-            .map(|v| format!("版本 {v}"))
-            .unwrap_or_else(|| "无法执行（版本未知）".to_string());
-        let is_chosen = adb_info.path.as_deref() == Some(c.path.as_str());
-        h_flex()
-            .gap_2()
-            .items_center()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .when(is_chosen, |this| this.bg(cx.theme().muted))
-            .child(
-                Icon::new(if is_chosen {
-                    IconName::CircleCheck
-                } else {
-                    IconName::Circle
-                })
-                .small()
-                .text_color(if is_chosen {
-                    hsla(0.38, 0.72, 0.45, 1.0)
-                } else {
-                    muted_fg
-                }),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(Label::new(c.path.clone()).text_sm().truncate())
+    // 候选列表（用户 2026-12-25：多个候选可点击直接选用，不再只是展示）
+    let muted_bg = cx.theme().muted;
+    let hover_bg = muted_bg.opacity(0.6);
+    let candidate_list = v_flex().gap_1().children(
+        adb_info
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(ix, c)| {
+                let version_text = c
+                    .version
+                    .as_ref()
+                    .map(|v| format!("版本 {v}"))
+                    .unwrap_or_else(|| "无法执行（版本未知）".to_string());
+                let is_chosen = adb_info.path.as_deref() == Some(c.path.as_str());
+                let selectable = c.version.is_some() && !is_chosen;
+                let root = ctx.root.clone();
+                let path = c.path.clone();
+                h_flex()
+                    .id(("adb-candidate", ix))
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(is_chosen, |this| this.bg(muted_bg))
+                    .when(selectable, |this| {
+                        this.cursor_pointer()
+                            .hover(move |this| this.bg(hover_bg))
+                            .on_click(move |_, _, cx| {
+                                let path = path.clone();
+                                let _ = root.update(cx, |root, cx| {
+                                    root.apply_manual_adb_path(path, cx)
+                                });
+                            })
+                    })
                     .child(
-                        Label::new(format!("{} · {}", c.source, version_text))
-                            .text_xs()
-                            .text_color(muted_fg),
-                    ),
-            )
-    }));
+                        Icon::new(if is_chosen {
+                            IconName::CircleCheck
+                        } else {
+                            IconName::Circle
+                        })
+                        .small()
+                        .text_color(if is_chosen {
+                            hsla(0.38, 0.72, 0.45, 1.0)
+                        } else {
+                            muted_fg
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(Label::new(c.path.clone()).text_sm().truncate())
+                            .child(
+                                Label::new(format!("{} · {}", c.source, version_text))
+                                    .text_xs()
+                                    .text_color(muted_fg),
+                            ),
+                    )
+            }),
+    );
 
     let apply_ctx = ctx.clone();
     let redetect_ctx = ctx.clone();
@@ -479,47 +502,70 @@ fn render_scrcpy_section(
     }
     let input_state = path_state.read(cx).input.clone();
 
-    // 候选列表
-    let candidate_list = v_flex().gap_1().children(scrcpy_info.candidates.iter().map(|c| {
-        let version_text = c
-            .version
-            .as_ref()
-            .map(|v| format!("版本 {v}"))
-            .unwrap_or_else(|| "无法执行（版本未知）".to_string());
-        let is_chosen = scrcpy_info.path.as_deref() == Some(c.path.as_str());
-        h_flex()
-            .gap_2()
-            .items_center()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .when(is_chosen, |this| this.bg(cx.theme().muted))
-            .child(
-                Icon::new(if is_chosen {
-                    IconName::CircleCheck
-                } else {
-                    IconName::Circle
-                })
-                .small()
-                .text_color(if is_chosen {
-                    hsla(0.38, 0.72, 0.45, 1.0)
-                } else {
-                    muted_fg
-                }),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(Label::new(c.path.clone()).text_sm().truncate())
+    // 候选列表（用户 2026-12-25：多个候选可点击直接选用，不再只是展示）
+    let muted_bg = cx.theme().muted;
+    let hover_bg = muted_bg.opacity(0.6);
+    let candidate_list = v_flex().gap_1().children(
+        scrcpy_info
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(ix, c)| {
+                let version_text = c
+                    .version
+                    .as_ref()
+                    .map(|v| format!("版本 {v}"))
+                    .unwrap_or_else(|| "无法执行（版本未知）".to_string());
+                let is_chosen = scrcpy_info.path.as_deref() == Some(c.path.as_str());
+                let selectable = c.version.is_some() && !is_chosen;
+                let root = ctx.root.clone();
+                let path = c.path.clone();
+                h_flex()
+                    .id(("scrcpy-candidate", ix))
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(is_chosen, |this| this.bg(muted_bg))
+                    .when(selectable, |this| {
+                        this.cursor_pointer()
+                            .hover(move |this| this.bg(hover_bg))
+                            .on_click(move |_, _, cx| {
+                                let path = path.clone();
+                                let _ = root.update(cx, |root, cx| {
+                                    root.apply_manual_scrcpy_path(path, cx)
+                                });
+                            })
+                    })
                     .child(
-                        Label::new(format!("{} · {}", c.source, version_text))
-                            .text_xs()
-                            .text_color(muted_fg),
-                    ),
-            )
-    }));
+                        Icon::new(if is_chosen {
+                            IconName::CircleCheck
+                        } else {
+                            IconName::Circle
+                        })
+                        .small()
+                        .text_color(if is_chosen {
+                            hsla(0.38, 0.72, 0.45, 1.0)
+                        } else {
+                            muted_fg
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(Label::new(c.path.clone()).text_sm().truncate())
+                            .child(
+                                Label::new(format!("{} · {}", c.source, version_text))
+                                    .text_xs()
+                                    .text_color(muted_fg),
+                            ),
+                    )
+            }),
+    );
 
     let apply_ctx = ctx.clone();
     let redetect_ctx = ctx.clone();

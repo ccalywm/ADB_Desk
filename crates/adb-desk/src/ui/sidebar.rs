@@ -1,22 +1,35 @@
-// 左侧导航栏：8 个功能模块入口 + 底部设置入口，支持折叠为图标模式。
+// 左侧导航栏：8 个功能模块入口 + 底部设置入口 + 底部应用图标/版本号，支持折叠为图标模式。
 // 点击菜单项通过 WeakEntity<Root> 切换当前模块页面。
+use std::sync::{Arc, OnceLock};
+
 use gpui::{
-    App, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, div, px,
+    App, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, div, img, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-    SidebarMenuItem,
+    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible as _, Icon, Sizable as _, StyledExt as _, h_flex,
+    ActiveTheme as _, Collapsible as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::ui::pages::ModulePage;
 use crate::ui::root::Root;
+
+/// 侧栏底部品牌区使用的应用图标（根目录 icon.jpg，编译期嵌入；只构造一次，
+/// 避免每次渲染重复拷贝/哈希图片字节）。
+fn app_icon_image() -> &'static Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Jpeg,
+            include_bytes!("../../../../icon.jpg").to_vec(),
+        ))
+    })
+}
 
 /// 渲染左侧导航栏。
 pub fn render(
@@ -56,55 +69,73 @@ pub fn render(
     let radius = theme.radius;
     let settings_active = active == ModulePage::Settings;
 
+    // 底部：设置入口 + 应用图标/版本号（用户反馈：原顶部「图标 + ADB Desk」
+    // 移到底部设置下方，图标改为 app 图标、文本改为当前版本「V1.0.0」）。
+    let settings_item = div()
+        .id("sidebar-settings-item")
+        .w_full()
+        .rounded(radius)
+        .text_sm()
+        .when(settings_active, |this| {
+            this.font_medium().bg(active_bg).text_color(active_fg)
+        })
+        .when(!settings_active, |this| {
+            this.hover(move |this| this.bg(hover_bg).text_color(hover_fg))
+        })
+        .on_click({
+            let footer_root = footer_root.clone();
+            move |_, window, cx| {
+                let _ = footer_root.update(cx, |r, cx| {
+                    r.set_module(ModulePage::Settings, window, cx)
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .gap_x_2()
+                .p_2()
+                .when(!collapsed, |this| this.h_7())
+                .when(collapsed, |this| this.justify_center())
+                .child(Icon::new(IconName::Settings).small())
+                // 用纯文本子节点而非 Label：文字颜色随父级 hover/active 继承
+                .when(!collapsed, |this| this.child(div().truncate().child("设置"))),
+        );
+
+    let brand_row = h_flex()
+        .id("sidebar-brand")
+        .w_full()
+        .gap_x_2()
+        .px_2()
+        .py_1()
+        .when(!collapsed, |this| this.h_7())
+        .when(collapsed, |this| this.justify_center())
+        .child(
+            img(app_icon_image().clone())
+                .size(px(20.))
+                .flex_none()
+                .object_fit(ObjectFit::Contain),
+        )
+        .when(!collapsed, |this| {
+            this.child(
+                Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
+                    .text_sm()
+                    .text_color(theme.muted_foreground),
+            )
+        });
+
     Sidebar::new("main-sidebar")
         .collapsible(SidebarCollapsible::Icon)
         .collapsed(collapsed)
         .w(px(220.))
-        .header(
-            SidebarHeader::new()
-                .collapsed(collapsed)
-                .child(Icon::new(IconName::Blocks).small())
-                .when(!collapsed, |this| {
-                    this.child(Label::new("ADB Desk").font_semibold())
-                }),
-        )
         .child(SidebarGroup::new("功能模块").child(menu))
         .footer(
-            SidebarFooter::new()
-                .collapsed(collapsed)
-                .child(
-                    div()
-                        .id("sidebar-settings-item")
-                        .w_full()
-                        .rounded(radius)
-                        .text_sm()
-                        .when(settings_active, |this| {
-                            this.font_medium().bg(active_bg).text_color(active_fg)
-                        })
-                        .when(!settings_active, |this| {
-                            this.hover(move |this| this.bg(hover_bg).text_color(hover_fg))
-                        })
-                        .on_click({
-                            let footer_root = footer_root.clone();
-                            move |_, window, cx| {
-                                let _ = footer_root.update(cx, |r, cx| {
-                                    r.set_module(ModulePage::Settings, window, cx)
-                                });
-                            }
-                        })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_x_2()
-                                .p_2()
-                                .when(!collapsed, |this| this.h_7())
-                                .when(collapsed, |this| this.justify_center())
-                                .child(Icon::new(IconName::Settings).small())
-                                // 用纯文本子节点而非 Label：文字颜色随父级 hover/active 继承
-                                .when(!collapsed, |this| {
-                                    this.child(div().truncate().child("设置"))
-                                }),
-                        ),
-                ),
+            SidebarFooter::new().collapsed(collapsed).child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(settings_item)
+                    .child(brand_row),
+            ),
         )
 }

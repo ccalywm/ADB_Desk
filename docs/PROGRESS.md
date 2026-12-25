@@ -7,9 +7,9 @@
 - **当前阶段：第十三阶段（设备发现与 UDP 救援，模块 M）——N1/N2、D-049 多端口、
   D-050 分组/过滤/非 Android 排底、D-051 Tab 顺序命名、N3 改 IP（D-052 +
   D-053 跨段网关放宽）、N3 重启设备、D-054 三项体验修复、D-055 网络监控列宽拖拽
-  修复与 D-056 三项体验增强（隐藏 MQTT 心跳开关、CA 证书自动导入设备、应用列表
-  真实图标）均已通过用户真机验证（2026-12-25）；D-057 正式版投屏页闪退/卡死
-  根因已定位并修复（localtime_r 栈越界 + 纹理回收方式调整），待用户 release 复验；
+  修复与 D-056 三项体验增强均已通过用户真机验证（2026-12-25）；D-057 正式版
+  投屏页闪退/卡死修复用户要求验收先挂起；D-058 三项（设置候选可点击选择、侧栏
+  底部品牌区/版本 V1.0.0、应用图标与 macOS/Windows 打包脚本）已编码完成待验证；
   N4 下发平台信息默认不做（待用户明确要求）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
@@ -3224,6 +3224,31 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --offline
   --all-targets` 23 bin / 38 test 与基线一致零新增。**用户 2026-12-25 验证
   通过：投屏无闪烁、投屏设备地址展示、设置页提示换行均通过**。
+
+## 设置候选选择 / 侧栏品牌区 / 应用图标与打包增强（2026-12-25，D-058）
+
+用户要求 D-057 验收先挂起，先处理三项体验问题：
+
+1. **设置页 ADB / scrcpy 多候选可点击选择**：候选行整行可点击（hover 高亮 +
+   手型光标），点击未选中的有效候选即调用对应 `apply_manual_*_path` 持久化并
+   应用；已选中或版本未知的候选不可点。
+2. **左侧栏顶部品牌区移到底部**：移除顶部「图标 + ADB Desk」，在底部设置项
+   下方新增品牌行：图标改为 `icon.jpg` 编译期内嵌的应用图标（20px），文本为
+   `V1.0.0`（workspace 版本提升至 `1.0.0`，由 `CARGO_PKG_VERSION` 动态拼接）；
+   折叠状态只显示居中图标。
+3. **应用图标与 macOS 正式版打包**：
+   - Windows：由 `icon.jpg` 生成多尺寸 `crates/adb-desk/assets/icon.ico`；
+     新增构建期依赖 `embed-resource` + `assets/app.rc`（图标 + 1.0.0 版本信息），
+     build.rs 在 Windows 构建时嵌入 exe；`scripts/package_windows.ps1` 生成
+     `dist/ADB Desk/ADB Desk.exe` + `tools/`。
+   - macOS：新增 `scripts/package_macos.sh`，生成标准 `dist/ADB Desk.app`：
+     真实二进制直接放 `Contents/MacOS/adb-desk`（不用 shell 脚本包装，避免
+     Finder 启动带终端窗口）、`sips + iconutil` 由 `icon.jpg` 生成
+     `AppIcon.icns`、Info.plist 配置 `CFBundleExecutable/IconFile/Identifier/
+     Version` 等、复制 `tools/`、ad-hoc 签名与 `xattr -cr`。
+- **验证**：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290；clippy 23/38 零新增；Windows exe 图标（32x32）与版本资源 1.0.0
+  已实测读取成功。界面与 macOS 脚本需用户实机验证。
 
 ## 正式版投屏页闪退/卡死修复（2026-12-25，D-057）
 

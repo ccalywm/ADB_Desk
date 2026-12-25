@@ -1771,3 +1771,55 @@
   290/290 通过；`cargo clippy --offline --all-targets` 23 bin / 38 test 零新增。
   macOS/Windows release 真机复验待用户执行；如 Windows 仍卡死，再针对该平台
   单独采集日志定位（当前怀疑与上述 Atlas/drop_image 相关，本次已一并移除）。
+  用户 2026-12-25 告知 D-057 验收先挂起，转而处理设置候选选择、侧栏品牌区与
+   应用图标/打包问题（见 D-058）。
+
+## D-058 设置候选可点击选择、侧栏底部品牌区、应用图标与 macOS 打包配置
+
+- **日期：** 2026-12-25（用户三项需求；D-057 验收挂起）
+- **1. 设置页 ADB / scrcpy 候选可点击选择：**
+  - `ui/pages/settings.rs` 的候选列表行改为可交互：`id(("adb-candidate", ix))`
+    / `id(("scrcpy-candidate", ix))`、`w_full`、hover 高亮、`cursor_pointer`，
+    点击未选中的有效候选（有版本号）直接调用 `Root::apply_manual_adb_path` /
+    `apply_manual_scrcpy_path`（持久化配置并重新检测/应用）；已选中或无法执行
+    （版本未知）的候选不可点击。点击后与「浏览/应用」走同一套配置保存与检测
+    流程，候选列表随快照刷新勾选状态。
+- **2. 侧栏顶部品牌区移到底部设置下方：**
+  - `ui/sidebar.rs` 移除 `SidebarHeader`（原顶部图标 +「ADB Desk」）；
+  - `SidebarFooter` 内改为纵向 `v_flex`：上方设置入口、下方品牌行；
+  - 品牌行图标使用根目录 `icon.jpg`（`include_bytes!` 编译期嵌入，`OnceLock`
+    只构造一次 `Arc<Image>`，`img().size(20px).object_fit(Contain)`）；
+  - 文本为 `format!("V{}", env!("CARGO_PKG_VERSION"))`；workspace 版本从
+    `0.1.0` 提升为 `1.0.0`（显示「V1.0.0」，同时用于应用包版本）；
+  - 折叠模式仅显示居中应用图标。
+- **3. 应用图标与 macOS 正式版打包（去除启动终端窗口）：**
+  - 图标来源：根目录 `icon.jpg` 纳入仓库；Windows 用 `assets/icon.ico`
+    （由 icon.jpg 生成的 16/24/32/48/64/128/256 多尺寸 ICO，256 为 PNG 压缩）；
+  - Windows exe：新增构建期依赖 `embed-resource = "3.0.12"`（仅 build.rs
+    调用 rc.exe 嵌入资源，不进产品二进制，评估口径同 D-039）；
+    `crates/adb-desk/assets/app.rc` 提供 `1 ICON` 与 `VERSIONINFO`（产品名
+    ADB Desk，FileVersion/ProductVersion 1.0.0）；build.rs 在 Windows 目标
+    下编译嵌入，缺少 rc.exe 时仅警告不阻断；实测 `ExtractAssociatedIcon`
+    32x32 图标与 VersionInfo 1.0.0 已生效；
+  - macOS 终端窗口根因：正常 `.app` 直接执行 `Contents/MacOS/<真实二进制>`
+    不会弹终端；出现终端窗口通常是 `Contents/MacOS/` 放的是 `#!/bin/bash`
+    之类包装脚本，或直接运行/双击裸可执行文件、Info.plist 不完整。
+    新增 `scripts/package_macos.sh`：
+    - `cargo build --release` 后生成 `dist/ADB Desk.app`；
+    - `Contents/MacOS/adb-desk` 为真实 Mach-O 二进制（`CFBundleExecutable`
+      指向它，无 shell 包装），并复制 `target/release/tools` 到
+      `Contents/MacOS/tools`（运行时按 exe 同级查找内置 scrcpy/adb）；
+    - 用系统自带 `sips` + `iconutil` 由 `icon.jpg` 生成
+      `Contents/Resources/AppIcon.icns`，Info.plist 配置 `CFBundleIconFile=
+      AppIcon`、`CFBundleIdentifier=com.itc.adbdesk`、`CFBundlePackageType=
+      APPL`、`CFBundleShortVersionString/CFBundleVersion`（取自 Cargo.toml）、
+      `NSHighResolutionCapable`、`NSPrincipalClass=NSApplication`，不设
+      `LSUIElement`（保留 Dock/菜单栏）；
+    - ad-hoc `codesign --force --deep --sign -` 与 `xattr -cr`；
+    - 启动方式：Finder 双击 `.app` 或 `open "dist/ADB Desk.app"`；
+  - 新增 `scripts/package_windows.ps1`：生成 `dist/ADB Desk/ADB Desk.exe`
+    并复制 `tools/`（图标与版本资源已由 build.rs 嵌入 exe）。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290；`cargo clippy --offline --all-targets` 23/38 与基线一致；Windows
+  exe 图标与版本资源已实测读取成功。界面交互与 macOS 打包脚本需用户在对应
+  平台执行验证。
