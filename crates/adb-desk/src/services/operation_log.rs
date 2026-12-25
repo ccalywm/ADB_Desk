@@ -115,8 +115,14 @@ pub fn local_timestamp() -> String {
     }
     #[cfg(not(windows))]
     {
+        // 只读取 struct tm 前 9 个 int 字段；但 macOS/Linux 的 struct tm 在
+        // isdst 之后还有 tm_gmtoff / tm_zone 等平台字段，localtime_r 会按完整
+        // 结构体写入。若缓冲区只按前 9 个 int 分配，会越界覆盖相邻栈变量，
+        // 在 release 优化下导致闪退/卡死（2026-12-25 macOS 实测：栈越界破坏
+        // App 引用，崩溃于 App::notify）。因此传入对齐的 128 字节零初始化
+        // 缓冲区，无论各平台尾部字段如何都不会越界。
         #[repr(C)]
-        #[derive(Default, Clone, Copy)]
+        #[derive(Clone, Copy)]
         struct Tm {
             sec: i32,
             min: i32,
@@ -128,25 +134,33 @@ pub fn local_timestamp() -> String {
             yday: i32,
             isdst: i32,
         }
+        #[repr(C, align(8))]
+        struct TmBuf {
+            bytes: [u8; 128],
+        }
         extern "C" {
             fn time(t: *mut i64) -> i64;
-            fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+            fn localtime_r(time: *const i64, result: *mut u8) -> *mut u8;
         }
         let mut t: i64 = 0;
-        let mut tm = Tm::default();
+        let mut buf = TmBuf {
+            bytes: [0u8; 128],
+        };
         unsafe {
             time(&mut t);
-            localtime_r(&t, &mut tm);
+            localtime_r(&t, buf.bytes.as_mut_ptr());
+            // 缓冲区对齐且已零初始化，前 9 个 int 有效
+            let tm = &*(buf.bytes.as_ptr() as *const Tm);
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                tm.year + 1900,
+                tm.mon + 1,
+                tm.mday,
+                tm.hour,
+                tm.min,
+                tm.sec
+            )
         }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            tm.year + 1900,
-            tm.mon + 1,
-            tm.mday,
-            tm.hour,
-            tm.min,
-            tm.sec
-        )
     }
 }
 

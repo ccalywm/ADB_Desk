@@ -756,13 +756,38 @@
     `Image::from_bytes` 交给 `img(Arc<Image>)` 走 `App.loading_assets` 异步解码
     （异步完成前 `img` 返回 None 造成刷新闪空白）；改为后台执行器
     `Image::to_image_data()` 预解码为 `RenderImage`，主线程原子替换后直接
-    `img(Arc<RenderImage>)` 同步绘制（不经 App 资源缓存），旧纹理用
-    `cx.drop_image(old, None)` 回收（宫格刷新/清理离线单元、截图预览/历史预览替换）。
-    `file_manager.rs` 仍走 `ImageSource::Image` + `release_image_asset`。
+    `img(Arc<RenderImage>)` 同步绘制（不经 App 资源缓存）。
+  - **2026-12-25 再次调整（D-057）**：不再在更新回调里主动 `cx.drop_image`；
+    只释放 `Arc<RenderImage>`，由 gpui-pre 0.3.16 的帧边界
+    `reap_dropped_images` 自动回收纹理（避免更新中途销毁在途帧/独立大纹理的
+    竞态与二次 pending drop）。`file_manager.rs` 仍走 `ImageSource::Image` +
+    `release_image_asset`。
+- **2026-12-25 追加根因（D-057，正式版投屏页闪退/卡死）：** `operation_log.rs`
+  非 Windows 分支的 `struct Tm` 缺少 `tm_gmtoff`/`tm_zone` 导致 `localtime_r`
+  栈越界写入，release 下破坏 `App` 引用，在 `scrcpy.rs` 首轮宫格刷新后的
+  `cx.notify()` 崩溃/卡死。已改为对齐 128 字节缓冲区并修复；详见 DECISIONS D-057。
 - **解决方案（纪律）：** gpui-pre 中 `img(Arc<Image>)` 依赖 App 级资源缓存，
   **不会**随 `Arc<Image>` 释放自动回收。凡动态生成/会替换的 `Image`，替换时必须
   调用 `ImageSource::Image(old).remove_asset(cx)`（或统一用
   `crate::ui::release_image_asset`）；若同时要求无闪烁刷新，改用后台预解码
-  `RenderImage` + `img(Arc<RenderImage>)`，替换旧图时调用 `App::drop_image`
-  回收窗口 sprite atlas 纹理；渲染期禁改状态、释放操作放事件/异步回调。
-  定期刷新图片的界面须在替换前释放旧图，并在移出列表/关闭预览时释放。
+  `RenderImage` + `img(Arc<RenderImage>)`，只释放旧 `Arc` 即可由 gpui-pre
+  帧边界自动回收纹理（不要再主动 `drop_image`，见 D-057）；渲染期禁改状态、
+  释放操作放事件/异步回调。定期刷新图片的界面须在替换/移出列表/关闭预览时
+  释放旧 Arc。
+
+## KI-036 正式版（release）进入投屏页闪退/卡死（已修复，D-057）
+
+- **现象：** debug 正常；`cargo build --release` 下 macOS Intel（14.8.9）
+  进入投屏页 100% 闪退（带符号构建复现时卡死），Windows release 进入投屏页
+  卡死。两者都是 D-056 验证通过后出现。
+- **根因：** `operation_log.rs` 非 Windows 分支的 `localtime_r` 缓冲区
+  （`struct Tm` 仅前 9 个 int）小于平台真实 `struct tm`（macOS/Linux 在
+  isdst 后还有 `tm_gmtoff`/`tm_zone`），栈越界写 16 字节；release 优化布局下
+  破坏相邻 `App`/上下文引用，首轮宫格刷新调用 `local_timestamp()` 后
+  `cx.notify()` 崩溃（lldb：`App::notify` hash map 访问非法地址 0x7540）。
+- **修复：** `TmBuf([u8; 128])` 对齐零初始化缓冲区，只读前 9 个 int；
+  Windows `GetLocalTime` 结构一致不变。同时移除更新回调中的主动
+  `cx.drop_image(..., None)`，改由 gpui-pre 帧边界自动回收纹理（D-057）。
+- **当前状态：** 代码已修复并通过 290/290 单测与编译检查；待用户在
+  macOS/Windows 重新 `cargo build --release` 实测验证投屏页。若 Windows 仍
+  卡死，需进一步采集该平台日志（release 无控制台，需临时文件日志）定位。

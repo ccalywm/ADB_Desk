@@ -361,9 +361,9 @@ impl ScrcpyView {
     // ---- 宫格 ----
 
     /// 清理离线/移除设备的宫格单元与勾选（设备列表事件回调，非渲染期）。
-    /// 移除单元时同步释放其缩略图在窗口 sprite atlas 中的纹理（KI-035；
-    /// 现为预解码 RenderImage，不经 App 资源缓存，直接 drop_image 回收）。
-    fn prune_grid(&mut self, online: &HashSet<String>, cx: &mut Context<Self>) {
+    /// 缩略图 Arc 释放后由 gpui 图集在帧边界自动回收纹理（不再主动调用
+    /// `drop_image`，避免在更新中途立即销毁仍在上一帧/在途帧引用的纹理）。
+    fn prune_grid(&mut self, online: &HashSet<String>, _cx: &mut Context<Self>) {
         let removed: Vec<String> = self
             .grid_cells
             .keys()
@@ -371,11 +371,7 @@ impl ScrcpyView {
             .cloned()
             .collect();
         for serial in removed {
-            if let Some(cell) = self.grid_cells.remove(&serial) {
-                if let Some(image) = cell.image {
-                    cx.drop_image(image, None);
-                }
-            }
+            self.grid_cells.remove(&serial);
         }
         self.grid_selected.retain(|serial| online.contains(serial));
     }
@@ -474,11 +470,10 @@ impl ScrcpyView {
                         let cell = view.grid_cells.entry(serial.clone()).or_default();
                         match decoded {
                             Ok(Ok(render_image)) => {
-                                // 直接替换预解码位图；旧纹理交由 drop_image 回收
-                                // （KI-035，防每轮刷新新增驻留位图）
-                                if let Some(old) = cell.image.replace(render_image) {
-                                    cx.drop_image(old, None);
-                                }
+                                // 直接替换预解码位图；旧 Arc 释放后由 gpui 图集
+                                // 在帧边界自动回收纹理（不主动 drop_image，
+                                // 避免更新中途销毁在途帧引用的纹理）
+                                cell.image = Some(render_image);
                                 cell.updated =
                                     Some(crate::services::operation_log::local_timestamp());
                                 cell.error = None;
@@ -705,13 +700,10 @@ impl ScrcpyView {
 
     // ---- 截图（自 capture.rs 迁移）----
 
-    /// 替换预览状态：先释放旧预览位图在窗口 sprite atlas 中的纹理（KI-035），
-    /// 避免连续截图/切历史预览时内存持续增长。新预览已预解码完成，同帧切换
-    /// 不会出现空白闪烁。
-    fn replace_preview(&mut self, preview: PreviewState, cx: &mut Context<Self>) {
-        if let PreviewState::Image { render, .. } = &self.preview {
-            cx.drop_image(render.clone(), None);
-        }
+    /// 替换预览状态：旧预览位图 Arc 释放后由 gpui 图集在帧边界自动回收纹理
+    /// （避免连续截图/切历史预览时内存持续增长，也不在更新中途主动销毁
+    /// 在途帧可能仍引用的纹理）。新预览已预解码完成，同帧切换不会闪烁。
+    fn replace_preview(&mut self, preview: PreviewState, _cx: &mut Context<Self>) {
         self.preview = preview;
     }
 

@@ -1738,4 +1738,36 @@
   AXML 图标资源引用与字符串路径、ARSC 多密度挑选/跳过 XML/资源别名、
   IconFormat 识别/过滤）+ MQTT 心跳过滤断言，总 290/290 通过；
   `cargo build --offline` 零 rustc 警告；`cargo clippy --offline --all-targets`
-  23 bin / 38 test 与基线一致。界面与真机（含不同设备/系统应用）由用户验证。
+  23 bin / 38 test 与基线一致。用户 2026-12-25 验证通过（含 N3 重启设备）。
+
+## D-057 正式版投屏页闪退/卡死排查：localtime_r 栈写越界修复 + 纹理回收方式调整
+
+- **日期：** 2026-12-25（D-056 验证通过后发现 `cargo build --release` 特有闪退/卡死）
+- **现象：** macOS（14.8.9 x86_64 Mac mini）release 进入投屏页后 100% 闪退，
+  lldb 带符号构建复现时表现为卡死；Windows release 进入投屏页卡死；debug 正常。
+- **根因（已确认）：**
+  - `services/operation_log.rs` 非 Windows 分支自声明 `struct Tm` 只含前 9 个
+    `int`（36 字节），但 macOS/Linux 的 `localtime_r` 会写入完整 `struct tm`
+    （macOS 末尾还有 `tm_gmtoff` / `tm_zone`，再多 16 字节）→ **栈缓冲区越界写入**。
+  - lldb 堆栈显示崩溃点：`scrcpy.rs:494 cx.notify()` → `App::notify`
+    `window_invalidators_by_entity.entry` 读取被破坏的 map 指针（地址 0x7540）。
+    进入投屏页首轮宫格刷新成功后调用 `local_timestamp()` 触发越界，破坏了相邻
+    栈上的 `App`/上下文引用。debug 因栈布局不同未表现，release 优化与 LTO 下
+    稳定复现；macOS 符号化构建下表现为卡死/段错误。
+- **修复：**
+  1. `local_timestamp()` 非 Windows 分支改为向对齐的 128 字节零初始化缓冲区
+     （`#[repr(C, align(8))] TmBuf([u8; 128])`）调用 `localtime_r`，只读取前 9 个
+     int 字段；任何平台尾部扩展字段都不会越界。Windows `GetLocalTime` 的
+     `SYSTEMTIME` 布局本来就一致（16 字节），保持不变。
+  2. 顺带调整 `scrcpy.rs` / `apps.rs` 的纹理回收：移除更新/替换回调中主动
+     `cx.drop_image(..., None)`，改为只释放 `Arc<RenderImage>`，由 gpui-pre
+     0.3.16 的 `reap_dropped_images`（`finish_frame` 中对 `Weak` 强引用计数为 0
+     且不在上一帧/下一帧绘制集合的纹理）在帧边界自动回收。原因：主动
+     `drop_image` 会立即从图集移除纹理（含大尺寸独立纹理），存在更新中途/在途
+     帧竞态风险，且 `App::drop_image(None)` 会把同一个图二次加入当前 update 的
+     pending drop 队列；自动回收在帧边界同步执行更安全。仍保留渲染期不创建/
+     不回收纹理的纪律。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290 通过；`cargo clippy --offline --all-targets` 23 bin / 38 test 零新增。
+  macOS/Windows release 真机复验待用户执行；如 Windows 仍卡死，再针对该平台
+  单独采集日志定位（当前怀疑与上述 Atlas/drop_image 相关，本次已一并移除）。

@@ -6,10 +6,11 @@
 
 - **当前阶段：第十三阶段（设备发现与 UDP 救援，模块 M）——N1/N2、D-049 多端口、
   D-050 分组/过滤/非 Android 排底、D-051 Tab 顺序命名、N3 改 IP（D-052 +
-  D-053 跨段网关放宽）、D-054 三项体验修复与 D-055 网络监控列宽拖拽修复均已
-  通过用户真机验证（2026-12-25）；D-056 三项体验增强（隐藏 MQTT 心跳开关、
-  CA 证书自动导入设备、应用列表真实图标）已编码完成待用户验证；N3 重启设备
-  （RESTART_DEVICE）分支待用户补验；N4 下发平台信息默认不做（待用户明确要求）**
+  D-053 跨段网关放宽）、N3 重启设备、D-054 三项体验修复、D-055 网络监控列宽拖拽
+  修复与 D-056 三项体验增强（隐藏 MQTT 心跳开关、CA 证书自动导入设备、应用列表
+  真实图标）均已通过用户真机验证（2026-12-25）；D-057 正式版投屏页闪退/卡死
+  根因已定位并修复（localtime_r 栈越界 + 纹理回收方式调整），待用户 release 复验；
+  N4 下发平台信息默认不做（待用户明确要求）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -3223,6 +3224,27 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --offline
   --all-targets` 23 bin / 38 test 与基线一致零新增。**用户 2026-12-25 验证
   通过：投屏无闪烁、投屏设备地址展示、设置页提示换行均通过**。
+
+## 正式版投屏页闪退/卡死修复（2026-12-25，D-057）
+
+- **现象**：`cargo build --release` 下，macOS Intel（14.8.9）进入投屏页 100% 闪退
+  （lldb 带符号复现时卡死），Windows release 进入投屏页卡死；debug 正常。
+- **根因**：lldb 崩溃堆栈停在 `scrcpy.rs:494 cx.notify()` → `App::notify` 的
+  `window_invalidators_by_entity.entry`（map 指针被破坏）。调用链上方刚执行
+  `operation_log::local_timestamp()`；其非 Windows 分支自声明的 `struct Tm`
+  只有 9 个 int（36 字节），而 macOS/Linux `localtime_r` 会写入 `tm_gmtoff`/
+  `tm_zone` 等尾部字段（多 16 字节），造成栈缓冲区越界写，覆盖相邻栈变量
+  （release 布局下破坏了 App/上下文引用）。
+- **修复**：
+  - `operation_log.rs` 非 Windows 分支改用对齐 128 字节零初始化缓冲区传给
+    `localtime_r`（只读取前 9 个 int），消除越界写；Windows `GetLocalTime`
+    结构体布局一致无需改动。
+  - `scrcpy.rs` / `apps.rs` 移除更新回调中主动 `cx.drop_image(..., None)`，
+    只释放 `Arc<RenderImage>`，由 gpui-pre 帧边界 `reap_dropped_images` 自动
+    回收纹理（避免立即移除大尺寸独立纹理与在途帧/二次 pending drop 的竞态）。
+- **验证**：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290 通过；`cargo clippy --offline --all-targets` 23/38 与基线一致。
+  待用户在 macOS/Windows 重新 `cargo build --release` 后复验投屏页。
 
 ## 三项体验增强（2026-12-25，D-056）
 

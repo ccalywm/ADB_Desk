@@ -169,18 +169,18 @@ impl AppsView {
             self.serial = serial;
             self.selected = None;
             self.detail = None;
-            // 切设备：旧设备图标全部释放（drop_image 回收纹理）并作废旧任务
+            // 切设备：旧设备图标全部释放并作废旧任务（纹理由 gpui 帧边界自动回收）
             self.clear_icons(cx);
             self.reload(cx);
         }
     }
 
-    /// 释放全部图标缓存纹理（切设备/无设备时调用）。
+    /// 释放全部图标缓存（切设备/无设备时调用）。Arc 释放后由 gpui 图集在帧
+    /// 边界自动回收纹理（不主动 drop_image）。
     fn clear_icons(&mut self, cx: &mut Context<Self>) {
+        let _ = cx;
         self.icon_generation = self.icon_generation.wrapping_add(1);
-        for (_, render) in self.icons.drain() {
-            cx.drop_image(render, None);
-        }
+        self.icons.clear();
         self.icon_failed.clear();
     }
 
@@ -257,10 +257,7 @@ impl AppsView {
                         let stale = view.icon_generation != generation
                             || view.serial.as_deref() != Some(serial.as_str());
                         if stale {
-                            // 过期结果：释放刚解码的位图纹理
-                            if let Some(render) = icon {
-                                cx.drop_image(render, None);
-                            }
+                            // 过期结果：icon 随闭包结束释放（从未绘制，无纹理驻留）
                             return;
                         }
                         match icon {
@@ -362,9 +359,7 @@ impl AppsView {
                     .cloned()
                     .collect();
                 for name in removed {
-                    if let Some(render) = view.icons.remove(&name) {
-                        cx.drop_image(render, None);
-                    }
+                    view.icons.remove(&name);
                 }
                 view.icon_failed.retain(|name| keep.contains(name));
                 view.sync_list_count(cx);
