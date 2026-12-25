@@ -9,10 +9,10 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarMenu, SidebarMenuItem,
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -102,8 +102,10 @@ pub fn render(
                 .when(!collapsed, |this| this.child(div().truncate().child("设置"))),
         );
 
+    // 品牌行：仅展示应用图标 + 版本号，不绑定任何交互（无 hover/点击效果），
+    // 与上方可点击的「设置」项保持明显间距（用户 2026-12-25 反馈：原放在
+    // SidebarFooter 里继承了整块 hover 背景，看起来像第二个可点击 item）。
     let brand_row = h_flex()
-        .id("sidebar-brand")
         .w_full()
         .gap_x_2()
         .px_2()
@@ -119,23 +121,24 @@ pub fn render(
         .when(!collapsed, |this| {
             this.child(
                 Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
-                    .text_sm()
+                    .text_xs()
                     .text_color(theme.muted_foreground),
             )
         });
 
+    // 不使用 SidebarFooter：其自身带 hover 高亮与圆角内边距，会把不可点击的
+    // 版本号品牌行也渲染成可点击项；改为普通纵向容器 + 顶部间距实现分隔。
     Sidebar::new("main-sidebar")
         .collapsible(SidebarCollapsible::Icon)
         .collapsed(collapsed)
         .w(px(220.))
         .child(SidebarGroup::new("功能模块").child(menu))
         .footer(
-            SidebarFooter::new().collapsed(collapsed).child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(settings_item)
-                    .child(brand_row),
-            ),
+            v_flex()
+                .w_full()
+                .gap_2()
+                .pt_1()
+                .child(settings_item)
+                .child(brand_row),
         )
 }

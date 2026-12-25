@@ -788,6 +788,6 @@
 - **修复：** `TmBuf([u8; 128])` 对齐零初始化缓冲区，只读前 9 个 int；
   Windows `GetLocalTime` 结构一致不变。同时移除更新回调中的主动
   `cx.drop_image(..., None)`，改由 gpui-pre 帧边界自动回收纹理（D-057）。
-- **当前状态：** 代码已修复并通过 290/290 单测与编译检查；待用户在
-  macOS/Windows 重新 `cargo build --release` 实测验证投屏页。若 Windows 仍
-  卡死，需进一步采集该平台日志（release 无控制台，需临时文件日志）定位。
+- **当前状态：** 代码已修复并通过 290/290 单测与编译检查；**macOS release
+  投屏页验收通过（2026-12-25 用户反馈）**；Windows release 仍待复验，若仍
+  卡死需进一步采集该平台日志（release 无控制台，需临时文件日志）定位。

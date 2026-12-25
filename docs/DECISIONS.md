@@ -1823,3 +1823,9 @@
   290/290；`cargo clippy --offline --all-targets` 23/38 与基线一致；Windows
   exe 图标与版本资源已实测读取成功。界面交互与 macOS 打包脚本需用户在对应
   平台执行验证。
+- **2026-12-25 用户反馈修正：** 设置页候选点击选择验收通过；侧栏版本号原放在
+  `SidebarFooter` 内，继承其整块 hover 高亮与内边距，看起来像第二个可点击
+  item。改为不使用 `SidebarFooter`，footer 自建普通 `v_flex`（`gap_2` + 顶部
+  `pt_1`）：上方仅「设置」保留可点击/hover，下方品牌行无 `id`/无点击/hover、
+  仅图标 + 小号弱化文字（`text_xs` + `muted_foreground`），与设置项留出间距。
+  同时回填 D-057 macOS 闪退修复验收通过（Windows release 仍待复验）。
