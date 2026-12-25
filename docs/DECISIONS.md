@@ -1655,3 +1655,26 @@
   单测，总 285/285；`cargo build --offline` 通过且 rustc 零警告；
   `cargo clippy --offline --all-targets` 23/38 与基线一致。界面效果与刷新
   无闪烁由用户验证。
+
+## D-055 network_monitor 列宽拖拽起点修正（与 file_manager 同源隐患）
+
+- **日期：** 2026-12-25（用户指示处理 PROGRESS 记录的「同源隐患」：network_monitor.rs
+  `col_resize_handle` 使用与 file_manager 阶段 3 修复前相同的 `on_drag` 起点写法，
+  M5 列宽拖拽可能一跳即到钳制上限）
+- **根因：** gpui `on_drag` 构造回调第二参 `point` 是「光标相对元素原点的
+  偏移」而非窗口绝对坐标；旧实现直接把它当 `start_x`，首次 `on_drag_move`
+  算出 `start_w + (mouse_x - 小偏移)` → 巨大值 → 每次都被钳到上限（如
+  method 列 300），表现为拖不动/不跟手。
+- **修复（对齐 file_manager D-045 阶段 3 方案）：**
+  - `ColResizeDragState` 改为记录 `start_x: Option<f32>`、`cursor_offset_x`、
+    `start_w`；
+  - `on_drag` 只记录 `cursor_offset_x = point.x` 与当前列宽；
+  - 首次 `on_drag_move` 用 handle 的 `event.bounds.origin.x + cursor_offset_x`
+    补算绝对起点（首次 move 时列宽未变，bounds 仍为初始位置），之后用新增
+    纯函数 `col_width_from_drag(start_w, start_x, mouse_x)` 计算增量并
+    `clamped()` 钳制；
+  - 新增单测 `列宽拖拽_绝对起点补算与钳制`（模拟 handle 原点 400 + 偏移 2 →
+    起点 402：右移 40 → 136、左移 40 → 56、越界钳制到 60/300、耗时列 160、
+    大小列 56）。
+- **影响：** `ui/pages/network_monitor.rs`、PROGRESS；`cargo test` 286/286，
+  `cargo build --offline` 零 rustc 警告；界面拖拽效果由用户验证。

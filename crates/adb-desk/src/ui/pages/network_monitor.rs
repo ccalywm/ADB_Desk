@@ -87,16 +87,22 @@ impl ColWidths {
     }
 }
 
-/// 列宽拖拽进行中的状态（on_drag ghost 构造时记录起点——构造回调
-/// 携带拖拽起始 Point；on_drag_move 用 当前x-起点x 算增量）。
+/// 列宽拖拽进行中的状态。注意 gpui 的 on_drag 构造回调第二参是「光标
+/// 相对元素原点的偏移」而非窗口绝对坐标（与 file_manager 栏宽拖拽同源
+/// 踩坑，2026-12-25 修复）：绝对起点 = 首次 on_drag_move 时 handle 的
+/// `bounds.origin.x`（此时列宽尚未变化，bounds 仍是初始值）+ 该偏移。
 /// 拖拽结束（松手）后此状态残留无害：gpui 的 on_drag_move 仅在
 /// active_drag 存在时触发，且下次 on_drag 起始会覆盖它，不需 on_drag_end
 /// 清理（gpui 也未提供该回调）。
 #[derive(Debug, Clone, Copy)]
 struct ColResizeDragState {
     kind: ColResizeKind,
-    start_x: f32,
+    /// 窗口绝对起点 x（首次 on_drag_move 补算）
+    start_x: Option<f32>,
+    /// 拖拽起始列宽
     start_w: f32,
+    /// on_drag 构造回调给出的光标在 handle 内的偏移
+    cursor_offset_x: f32,
 }
 
 /// 哪一列在调整（分隔条身份）。
@@ -1372,10 +1378,17 @@ impl Render for ColResizeGhost {
     }
 }
 
+/// 列宽拖拽增量公式（纯函数便于单测）：起始列宽 + (当前鼠标 x − 起始鼠标 x)。
+fn col_width_from_drag(start_w: f32, start_x: f32, mouse_x: f32) -> f32 {
+    start_w + (mouse_x - start_x)
+}
+
 /// 表头列宽分隔条（4px 宽热区，col-resize 光标；按住拖动调整左侧列宽，
-/// 返工 R4）。起点在 on_drag 构造回调记录（含拖拽起始 Point）；
+/// 返工 R4）。同源隐患修复（2026-12-25，对齐 file_manager 栏宽拖拽）：
+/// on_drag 构造回调的 point 是相对元素原点的偏移，绝对起点在首次
+/// on_drag_move 用 handle 的 `bounds.origin.x + 偏移` 补算；
 /// on_drag_move 按 gpui 语义「拖拽从本元素发起后，鼠标无论移到哪都触发」，
-/// 增量 = 当前 x − 起点 x（起点固定，手柄随列宽移动无累积漂移）。
+/// 增量 = 当前 x − 固定起点 x（手柄随列宽移动无累积漂移）。
 fn col_resize_handle(
     id: &'static str,
     weak: gpui::WeakEntity<NetworkMonitorView>,
@@ -1393,12 +1406,15 @@ fn col_resize_handle(
         .flex_none()
         .cursor_col_resize()
         .on_drag(payload, move |_value, point, _window, cx| {
-            // 拖拽起始：记录起点 x 与起始列宽到 view 状态
+            // 拖拽起始：point 是相对 handle 原点的偏移（不是窗口绝对坐标），
+            // 先记偏移与起始列宽，绝对起点在首次 on_drag_move 补算
+            let cursor_offset_x = f32::from(point.x);
             let _ = weak_start.update(cx, |view, cx| {
                 view.col_resize = Some(ColResizeDragState {
                     kind,
-                    start_x: f32::from(point.x),
+                    start_x: None,
                     start_w,
+                    cursor_offset_x,
                 });
                 cx.notify();
             });
@@ -1406,21 +1422,27 @@ fn col_resize_handle(
         })
         .on_drag_move::<ColResizeDrag>(move |event, _window, cx| {
             let mouse_x = f32::from(event.event.position.x);
+            let handle_origin_x = f32::from(event.bounds.origin.x);
             let _ = weak_move.update(cx, |view, cx| {
-                let Some(state) = view.col_resize else {
+                let Some(state) = view.col_resize.as_mut() else {
                     return;
                 };
                 if state.kind != kind {
                     return; // 不是本列的拖拽
                 }
-                let new_w = state.start_w + (mouse_x - state.start_x);
+                // 首次 move：列宽尚未变化，handle bounds 仍是初始位置
+                let start_x = *state
+                    .start_x
+                    .get_or_insert(handle_origin_x + state.cursor_offset_x);
+                let new_w = col_width_from_drag(state.start_w, start_x, mouse_x);
                 let mut cw = view.col_widths;
                 match state.kind {
                     ColResizeKind::Method => cw.method = new_w,
                     ColResizeKind::Duration => cw.duration = new_w,
                     ColResizeKind::Size => cw.size = new_w,
                 }
-                view.col_widths = cw.clamped();
+                let clamped = cw.clamped();
+                view.col_widths = clamped;
                 cx.notify();
             });
         })
@@ -2310,8 +2332,35 @@ pub fn default_start_dir() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::mqtt_detail_rows;
+    use super::{col_width_from_drag, mqtt_detail_rows, ColWidths};
     use crate::domain::net_capture::{CaptureMode, MqttCapture, MqttPacketType};
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 列宽拖拽_绝对起点补算与钳制() {
+        // 模拟 handle 原点 x=400、光标在 handle 内偏移 2px → 绝对起点 402。
+        // 旧实现误把相对偏移 2 当绝对起点：首次 move（鼠标 442）算出
+        // 96 + (442 - 2) = 536 → 立刻被钳到上限 300，表现为一跳到位拖不动。
+        let start_x = 400.0 + 2.0;
+        // 右移 40px：96 + 40 = 136，正常跟随
+        assert!((col_width_from_drag(96.0, start_x, 442.0) - 136.0).abs() < 0.01);
+        // 左移 40px：96 - 40 = 56（低于下限时由 clamped 收敛到 60）
+        assert!((col_width_from_drag(96.0, start_x, 362.0) - 56.0).abs() < 0.01);
+        let mut cw = ColWidths {
+            method: col_width_from_drag(96.0, start_x, 362.0),
+            ..ColWidths::default()
+        };
+        assert_eq!(cw.clamped().method, 60.0);
+        // 大幅右移由 clamped 收敛到 300
+        cw.method = col_width_from_drag(96.0, start_x, 1000.0);
+        assert_eq!(cw.clamped().method, 300.0);
+        // 耗时/大小列同样按增量计算并钳制
+        cw.duration = col_width_from_drag(64.0, start_x, 402.0 + 200.0);
+        cw.size = col_width_from_drag(72.0, start_x, 402.0 - 200.0);
+        let clamped = cw.clamped();
+        assert_eq!(clamped.duration, 160.0);
+        assert_eq!(clamped.size, 56.0);
+    }
 
     fn mqtt(packet_type: MqttPacketType, topic: Option<&str>, qos: Option<u8>, retain: bool, dup: bool, client_id: Option<&str>, note: &str) -> MqttCapture {
         MqttCapture {
