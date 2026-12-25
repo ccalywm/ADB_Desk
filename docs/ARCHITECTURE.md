@@ -82,7 +82,7 @@ ADB_Desk/
             │   │   ├── locator.rs   # AdbLocator：多候选路径收集 + 版本解析（KI-002）
             │   │   └── service.rs   # AdbService：argv 组装/超时/取消/getprops/connect/pair/restart_server/executor
             │   ├── device_service.rs # DeviceService：track-devices 事件驱动 + 退避重连 + 详情拉取（EventEmitter）
-            │   ├── device_discovery.rs # DeviceDiscoveryService：设备发现（第十三阶段 N1）——std::net::UdpSocket 绑定 16666/受限广播或单播 FIND_DEVICE/收集窗口内解析去重/软取消；无状态 Clone，不经 AdbService
+            │   ├── device_discovery.rs # DeviceDiscoveryService：设备发现与 UDP 救援（第十三阶段 N1/N2，D-049）——std::net::UdpSocket 绑定 16666 与 26666（普通系统/养老系统，按端口复用）/受限广播或单播 FIND_DEVICE/收集窗口内双端口解析去重并记录 protocol_port/按设备端口单播 OPEN_ADB 等回执（重试 3 次间隔≥2s）/软取消；无状态 Clone，ADB 连接由 UI 经 AdbService 执行
             │   ├── file_service.rs   # FileManagerService：设备端 ls/mkdir/rm/mv/stat/cat/sha256 + push/pull 启动；本地列目录/删除/新建/SHA-256
             │   ├── logcat_service.rs # LogcatService：长驻 adb logcat 流式消费 + 有界缓存 + 过滤重算 + 批量合并 flush（EventEmitter）
             │   ├── app_service.rs    # ApkManagerService：应用列表/详情/权限 + 启动/停止/清数据/卸载/停用启用(set_enabled)/安装（install[-multiple] -r -t）+ local_quick_roots（程序目录，两处共用）
@@ -746,21 +746,31 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
   证书 .crt）；导出诊断 JSON/HAR 前提示检查敏感数据；记录与导出头一律
   脱敏存储（与第十阶段同规则）。
 
-### 3.4j 设备发现 UDP 数据流（udp_rescue.rs + device_discovery.rs + device_discovery.rs 页面，第十三阶段 N1 已实现）
+### 3.4j 设备发现 UDP 数据流（udp_rescue.rs + device_discovery.rs + device_discovery.rs 页面，第十三阶段 N1/N2 已实现）
 
 ```
 用户点击「开始发现」
-  → DeviceDiscoveryView.start_scan：解析可选单播 IP（留空=受限广播 255.255.255.255:16666）
+  → DeviceDiscoveryView.start_scan：解析可选单播 IP（留空=受限广播 255.255.255.255:16666 与 :26666）
   → 代际号 +1、取消标志重置 → cx.spawn（前台）→ background_executor.spawn（阻塞 socket）
   → DeviceDiscoveryService.discover_blocking：
-      UdpSocket::bind(0.0.0.0:16666) → set_broadcast(true) → set_read_timeout(100ms)
-      → 发送 FIND_DEVICE（85 字节，CMD: MedicalServer + DEVICE_TYPE: ANY）
-      → 收集窗口 2.5s 内 recv_from 循环（取消标志置位即退出）
-      → parse_device_response：ITC 开头 + ACTIONCODE=MedicalRequestNet + CMD=MedicalClient
-        （过滤自身广播回环与其它命令回执）→ 按 MAC 去重（upsert_device）
-      → socket Drop 释放（仅单次发现期间存活）
+      按端口绑定/复用 UdpSocket（0.0.0.0:16666 普通系统、0.0.0.0:26666 养老系统）
+      → set_broadcast(true) → set_read_timeout(100ms) → drain_pending 清空旧报文
+      → 每个端口端点向自己端口的目标发送 FIND_DEVICE（85 字节，CMD: MedicalServer + DEVICE_TYPE: ANY）
+      → 收集窗口 2.5s 内轮询两个端口 recv_from（取消标志置位即退出）
+      → parse_device_response(文本, 来源 IP, 端点端口)：ITC 开头 + ACTIONCODE=MedicalRequestNet
+        + CMD=MedicalClient（过滤自身广播回环与其它命令回执）→ 按 MAC 去重（upsert_device）
+        → 记录 protocol_port（收到响应的桌面监听端口）
   → 结果经 update_in 回投页面：代际号不符则丢弃；更新列表/状态/勾选集合（仅保留可操作设备）
-  → operation_log 记录扫描开始与结果（只读发现不弹危险确认；写操作属 N2/N3 必须二次确认）
+  → operation_log 记录扫描开始与结果（只读发现不弹危险确认）
+
+用户点击行内「打开 ADB」或批量条「打开 ADB（N）」
+  → AlertDialog Danger 二次确认（回显目标名称/类型/IP/UDP 端口/MAC 与全部参数；非 Android 灰显跳过）
+  → 串行逐台（相邻间隔 300ms，可取消）：
+      DeviceDiscoveryService.open_adb：单播 OPEN_ADB（108 字节，PHYSICAL_ADDRESS=<原样 MAC>）
+        到 device.ip:protocol_port → 同端口等回执（MedicalRequestOpenAdb + MedicalClient）
+        单次 1.5s、重试间隔 ≥2s、最多 3 次
+      → 收到回执后经 AdbService 自动 adb connect <IP>:5555（短暂重试）
+      → 逐台结果回写列表行并写 operation_log
 ```
 
 - 非 Android 灰显（D-043）：`classify_chip(CHIP_INFORMATION)`——已知非 Android 前缀
@@ -770,8 +780,8 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
 - `DEVICE_TYPE` 自由字符串原样展示，不做枚举白名单校验；「ADB 已在线」仅作辅助标记
   （读取 `DeviceService` 在线设备的 IP，不参与灰显判定）。
 - 能力边界与风险常驻横幅（ITC 专用协议/App 未运行无效/协议无鉴权/广播仅同子网/
-  Windows 防火墙入站 16666）。协议细节见 DEVELOPMENT_PLAN.md 第十三阶段与 PROGRESS.md
-  「第十三阶段 N1 协议验证记录」。
+  Windows 防火墙入站 16666 与 26666）。协议细节见 DEVELOPMENT_PLAN.md 第十三阶段与
+  PROGRESS.md「第十三阶段 N1 协议验证记录」。
 
 ### 3.5 配置持久化（第六阶段实际实现）
 

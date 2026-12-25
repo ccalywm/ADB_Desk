@@ -20,8 +20,17 @@
 // 4. `PLATFORMIP` 源码拼写不一致（判断 contains("PLATFORMIP")、截值用
 //    "PLATFIRMIP: ".length()，两串等长故无害）——后续 N4 若实现不得"修正"。
 
-/// 设备端 UDP 监听端口（`init(16666)`）；桌面绑定同一端口收发。
+/// 普通系统设备端 UDP 监听端口（`init(16666)`）；桌面绑定同一端口收发。
 pub const UDP_PORT: u16 = 16666;
+
+/// 养老系统设备端 UDP 监听端口（用户 2026-12-25 提供：养老系统为 26666，
+/// 其他系统为 16666）。发现时两个端口都要搜索；某台设备用哪个端口由
+/// 收到其响应的桌面监听端口决定（记录到 `DiscoveredDevice::protocol_port`），
+/// N2 下发 OPEN_ADB 与等待回执使用同一端口。
+pub const UDP_PORT_ELDERLY: u16 = 26666;
+
+/// 发现与救援需要搜索的全部协议端口（普通系统 16666 + 养老系统 26666）。
+pub const UDP_PORTS: [u16; 2] = [UDP_PORT, UDP_PORT_ELDERLY];
 
 /// 报文首行占位（设备端解析循环固定从 index 1 读 ACTIONCODE，首行须占位）。
 pub const HEADER_LINE: &str = "ITC/1.1 200 OK";
@@ -361,6 +370,10 @@ pub struct DiscoveredDevice {
     pub dns: String,
     /// 收到响应的来源 IP（UDP 源地址，排查用）
     pub source_ip: String,
+    /// 设备使用的 UDP 协议端口（16666 普通系统 / 26666 养老系统），取自
+    /// 收到该响应的桌面监听端口；N2 下发 OPEN_ADB 与等待回执均使用此端口
+    /// （设备端 UDP 监听线程绑定哪个端口，命令与回执就走哪个端口）。
+    pub protocol_port: u16,
 }
 
 impl DiscoveredDevice {
@@ -395,7 +408,13 @@ impl DiscoveredDevice {
 ///   定向操作与 adb connect 的硬前提，缺任一不产出设备条目。
 ///
 /// `DEVICE_TYPE` 自由字符串原样保留，不做枚举白名单校验。
-pub fn parse_device_response(text: &str, source_ip: &str) -> Option<DiscoveredDevice> {
+/// `protocol_port` 为收到该响应的桌面监听端口（16666 普通系统 /
+/// 26666 养老系统），随设备记录供 N2 定向下发使用。
+pub fn parse_device_response(
+    text: &str,
+    source_ip: &str,
+    protocol_port: u16,
+) -> Option<DiscoveredDevice> {
     let message = parse_itc_message(text)?;
     if message.action_code()? != action::FIND_DEVICE {
         return None;
@@ -418,6 +437,7 @@ pub fn parse_device_response(text: &str, source_ip: &str) -> Option<DiscoveredDe
         mac,
         dns: message.get("DNS_0").unwrap_or("").to_string(),
         source_ip: source_ip.to_string(),
+        protocol_port,
     })
 }
 
@@ -501,7 +521,7 @@ DEVICE_TYPE: ANY\r\n"
 
     #[test]
     fn 解析真机android发现响应() {
-        let device = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9")
+        let device = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT)
             .expect("真机响应应解析成功");
         assert_eq!(device.name, "dev");
         assert_eq!(device.device_type, "slave");
@@ -512,6 +532,7 @@ DEVICE_TYPE: ANY\r\n"
         assert_eq!(device.mac, "42-4C-45-fc-23-63");
         assert_eq!(device.dns, "8.8.8.8");
         assert_eq!(device.source_ip, "172.16.14.9");
+        assert_eq!(device.protocol_port, UDP_PORT);
         assert_eq!(device.platform(), PlatformKind::Android);
         assert!(device.is_operable());
         // slave 在用户清单中展示为「医生主机（slave）」
@@ -520,7 +541,7 @@ DEVICE_TYPE: ANY\r\n"
 
     #[test]
     fn 解析esp32响应_类型原样保留且灰显() {
-        let device = parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165")
+        let device = parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165", UDP_PORT)
             .expect("ESP32 响应应解析成功");
         // DEVICE_TYPE 自由字符串：switch_new 不在源码 typeList 内也必须保留
         assert_eq!(device.device_type, "switch_new");
@@ -538,7 +559,7 @@ DEVICE_TYPE: ANY\r\n"
         // 桌面自己发出的发现包（CMD: MedicalServer）被自己收到 → 必须丢弃
         let request = String::from_utf8(build_find_device_packet()).unwrap();
         assert!(
-            parse_device_response(&request, "172.16.14.212").is_none(),
+            parse_device_response(&request, "172.16.14.212", UDP_PORT).is_none(),
             "CMD=MedicalServer 的回环不能当设备响应"
         );
         // 即使带齐设备字段，CMD 不是 MedicalClient 也不接受
@@ -549,14 +570,14 @@ DEVICE_NAME: ghost\r\n\
 IP_0: 172.16.14.212\r\n\
 PHYSICAL_ADDRESS_0: AA-BB-CC-DD-EE-FF\r\n\
 END";
-        assert!(parse_device_response(spoof, "172.16.14.212").is_none());
+        assert!(parse_device_response(spoof, "172.16.14.212", UDP_PORT).is_none());
         // 缺少 CMD 字段也不接受（方向不明）
         let no_cmd = "ITC/1.1 200 OK\r\n\
 ACTIONCODE: MedicalRequestNet\r\n\
 IP_0: 172.16.14.9\r\n\
 PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n\
 END";
-        assert!(parse_device_response(no_cmd, "172.16.14.9").is_none());
+        assert!(parse_device_response(no_cmd, "172.16.14.9", UDP_PORT).is_none());
     }
 
     #[test]
@@ -566,7 +587,7 @@ END";
 ACTIONCODE: MedicalRequestOpenAdb\r\n\
 CMD: MedicalClient\r\n\
 END";
-        assert!(parse_device_response(open_adb_receipt, "172.16.14.9").is_none());
+        assert!(parse_device_response(open_adb_receipt, "172.16.14.9", UDP_PORT).is_none());
         // 非 ITC 开头
         assert!(parse_itc_message("HTTP/1.1 200 OK\r\nACTIONCODE: X\r\n").is_none());
         // 缺少 ACTIONCODE
@@ -579,13 +600,13 @@ ACTIONCODE: MedicalRequestNet\r\n\
 CMD: MedicalClient\r\n\
 IP_0: 172.16.14.9\r\n\
 END";
-        assert!(parse_device_response(no_mac, "172.16.14.9").is_none());
+        assert!(parse_device_response(no_mac, "172.16.14.9", UDP_PORT).is_none());
         let no_ip = "ITC/1.1 200 OK\r\n\
 ACTIONCODE: MedicalRequestNet\r\n\
 CMD: MedicalClient\r\n\
 PHYSICAL_ADDRESS_0: 42-4C-45-fc-23-63\r\n\
 END";
-        assert!(parse_device_response(no_ip, "172.16.14.9").is_none());
+        assert!(parse_device_response(no_ip, "172.16.14.9", UDP_PORT).is_none());
     }
 
     #[test]
@@ -607,10 +628,11 @@ GARBAGE: 1\n";
 
     #[test]
     fn 按mac去重_保留顺序且以最新为准() {
-        let first = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9").unwrap();
+        let first = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT).unwrap();
         let mut second = first.clone();
         second.name = "dev-renamed".to_string();
-        let esp32 = parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165").unwrap();
+        let esp32 =
+            parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165", UDP_PORT).unwrap();
 
         let mut list = Vec::new();
         upsert_device(&mut list, first.clone());
@@ -790,5 +812,18 @@ END\r\n";
     fn adb连接地址固定5555端口() {
         assert_eq!(adb_connect_addr("172.16.14.9"), "172.16.14.9:5555");
         assert_eq!(adb_connect_addr(" 172.16.14.9 "), "172.16.14.9:5555");
+    }
+
+    #[test]
+    fn 养老系统端口26666记录到设备协议端口() {
+        // 用户 2026-12-25：养老系统 UDP 端口 26666，其他系统 16666
+        assert_eq!(UDP_PORTS, [16666, 26666]);
+        let device = parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT_ELDERLY)
+            .expect("养老系统响应应解析成功");
+        assert_eq!(device.protocol_port, 26666);
+        assert_eq!(device.protocol_port, UDP_PORT_ELDERLY);
+        // 设备字段解析与端口无关
+        assert_eq!(device.ip, "172.16.14.9");
+        assert_eq!(device.mac, "42-4C-45-fc-23-63");
     }
 }

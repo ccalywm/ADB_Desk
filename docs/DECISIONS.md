@@ -1432,3 +1432,39 @@
   （创建时传入 `AdbService`）。单测 271/271（新增 8：报文格式/空 MAC 拒绝、
   回执判定/方向过滤、连接地址、回执成功不重发、重试间隔与第二次成功、
   重试耗尽超时、空 MAC/非法 IP 拒绝、取消不发送）。
+
+## D-049 设备发现多端口：养老系统 26666、其他系统 16666
+
+- **日期：** 2026-12-25（用户确认第十三阶段 N1、N2 均真机验证通过后提出：
+  「N1 需要新增一个端口搜索，养老系统是 26666，其他的是 16666 端口」）
+- **问题：** 既有实现仅搜索/绑定 UDP 16666，养老系统设备监听 26666 会漏检；
+  且 N2 的 OPEN_ADB 与回执必须与设备所在端口一致，否则发现后无法打开 ADB。
+- **决定：**
+  1. **协议端口常量**：`domain/udp_rescue.rs` 新增
+     `UDP_PORT_ELDERLY = 26666` 与 `UDP_PORTS = [16666, 26666]`
+     （`UDP_PORT` 仍为普通系统 16666）。
+  2. **双端口发现**：`DeviceDiscoveryService` 按端口分别懒绑定并缓存复用
+     socket（0.0.0.0:16666 与 0.0.0.0:26666）；受限广播目标为
+     `255.255.255.255:16666` 与 `:26666`，单播目标为 `<ip>:16666` 与
+     `<ip>:26666`（`broadcast_targets` / `unicast_targets`）；每个端口端点
+     只向自己端口的目标发送 FIND_DEVICE；收集窗口 2.5s 内轮询两个端点接收
+     （取消响应最多约 200ms）；任一端口绑定失败返回 `Bind` 中文错误（含
+     端口号）。
+  3. **设备记录协议端口**：`parse_device_response(text, source_ip,
+     protocol_port)` 把「收到该响应的桌面监听端口」写入
+     `DiscoveredDevice::protocol_port`（16666 普通 / 26666 养老）；行内与
+     确认对话框展示「UDP 端口：xxx」（养老系统 `host` 与普通 `host` 同名同
+     类型，可借端口区分）。
+  4. **N2 端口一致**：`open_adb` / `open_adb_blocking` 增加 `protocol_port`
+     参数，单播 OPEN_ADB 发往 `device.ip:protocol_port`，并在同一端口
+     socket 上等待回执；自动 `adb connect` 仍固定 `<IP>:5555`。UI 确认框
+     回显 UDP 端口与单播目标。
+- **原因：** 与设备端监听端口对称（哪个端口收到发现响应，命令与回执就走
+  哪个端口）；保持 socket 跨轮次复用方案；零新增依赖。
+- **未验证项（需用户真机确认）：** 养老系统设备（26666）的 FIND_DEVICE
+  响应广播目标端口与 OPEN_ADB 回执端口按对称假设处理（26666）；若实测
+  回执发往别处需据实调整。
+- **影响：** `domain/udp_rescue.rs`、`services/device_discovery.rs`、
+  `ui/pages/device_discovery.rs`、ARCHITECTURE.md / DEVELOPMENT_PLAN.md；
+  单测 273/273（新增 2：domain 端口记录、service 双端口分别记录
+  protocol_port；既有发现/N2 测试适配）。

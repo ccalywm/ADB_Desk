@@ -1,33 +1,37 @@
-// DeviceDiscoveryService：设备发现与 UDP 救援服务（第十三阶段 N1/N2，D-042/D-043/D-048）。
+// DeviceDiscoveryService：设备发现与 UDP 救援服务（第十三阶段 N1/N2，D-042/D-043/D-048/D-049）。
 //
 // 职责：
-// - 绑定本地 UDP 16666（与设备端同端口收发，N1 实证设备响应发往
+// - 绑定本地 UDP 16666 与 26666（普通系统 16666 / 养老系统 26666，用户
+//   2026-12-25 提供；与设备端同端口收发，N1 实证设备响应发往
 //   255.255.255.255:16666）；
-// - 向目标发送 FIND_DEVICE 发现包（默认受限广播 255.255.255.255:16666；
-//   N1 实证子网定向广播 172.16.14.255 无响应，必须用受限广播；已知 IP 时
-//   优先单播最干净）；
-// - 在收集窗口内接收并解析响应：只收 `CMD: MedicalClient`（过滤自身回环）、
-//   ACTIONCODE 必须是 MedicalRequestNet，按 MAC 去重；
-// - N2：向指定设备单播下发 OPEN_ADB（显式携带目标 MAC）并等待回执
-//   （ACTIONCODE=MedicalRequestOpenAdb + CMD=MedicalClient）；重试 3 次，
-//   单次等待 1.5 秒，重试间隔 ≥2 秒（设备端畸形包 NPE 重启监听线程约有
-//   2 秒空窗，撞空窗会误判失败）；返回回执/超时/取消状态，后续
-//   `adb connect` 由 UI 层经 AdbService 执行；
-// - 支持取消（软取消：取消标志置位后停止收集/等待，最多约 100ms 内结束）。
+// - 向两个端口的广播/单播目标发送 FIND_DEVICE 发现包（默认受限广播
+//   255.255.255.255:16666 与 :26666；N1 实证子网定向广播 172.16.14.255
+//   无响应，必须用受限广播；已知 IP 时优先单播最干净）；
+// - 在收集窗口内同时从两个端口接收并解析响应：只收 `CMD: MedicalClient`
+//   （过滤自身回环）、ACTIONCODE 必须是 MedicalRequestNet，按 MAC 去重；
+//   记录收到响应的监听端口为设备的 `protocol_port`；
+// - N2：向指定设备按其 `protocol_port` 单播下发 OPEN_ADB（显式携带目标
+//   MAC）并在同端口等待回执（ACTIONCODE=MedicalRequestOpenAdb +
+//   CMD=MedicalClient）；重试 3 次，单次等待 1.5 秒，重试间隔 ≥2 秒（设备端
+//   畸形包 NPE 重启监听线程约有 2 秒空窗，撞空窗会误判失败）；返回回执/
+//   超时/取消状态，后续 `adb connect` 由 UI 层经 AdbService 执行；
+// - 支持取消（软取消：取消标志置位后停止收集/等待，最多约 200ms 内结束）。
 //
 // 约束：
 // - 零新增依赖：仅用 std::net::UdpSocket（D-042）；
 // - 阻塞 socket 操作放后台执行器（D-031 同先例），不阻塞 UI 主线程；
 // - 硬性安全规则：任何写报文必须显式携带目标 MAC，MAC 为空直接拒绝
 //   （本服务在触碰 socket 前拒绝构造），绝不发送空 MAC 报文（D-043）；
-// - 套接字首次发现时绑定 0.0.0.0:16666，之后**跨轮次复用**（用户反馈
-//   连续点击两次「开始发现」时每轮重新 bind 会报 Address already in use；
-//   复用同一 socket 后重复点击/取消后再点都能正常发起新一轮）。
-//   空闲期间积压的旧报文在每轮发送前清空（drain_pending），避免陈旧设备混入；
-// - 发现与打开 ADB 共用同一 UDP 套接字，UI 层保证二者互斥（发现中禁用
-//   打开 ADB，打开 ADB 中禁用发现），避免互相抢读报文；
+// - 套接字按端口首次绑定时缓存（0.0.0.0:16666 与 0.0.0.0:26666），之后
+//   **跨轮次复用**（用户反馈连续点击两次「开始发现」时每轮重新 bind 会报
+//   Address already in use；复用同一 socket 后重复点击/取消后再点都能正常
+//   发起新一轮）。空闲期间积压的旧报文在每轮发送前清空（drain_pending），
+//   避免陈旧设备混入；
+// - 发现与打开 ADB 共用 UDP 套接字，UI 层保证二者互斥（发现中禁用打开
+//   ADB，打开 ADB 中禁用发现），避免互相抢读报文；
 // - 所有下发由用户显式点击 + 二次确认触发，不自动/静默发送（合规约束）。
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +42,7 @@ use gpui::BackgroundExecutor;
 
 use crate::domain::udp_rescue::{
     build_find_device_packet, build_open_adb_packet, is_open_adb_receipt, parse_device_response,
-    upsert_device, DiscoveredDevice, UDP_PORT,
+    upsert_device, DiscoveredDevice, UDP_PORTS,
 };
 
 /// 默认发现收集窗口：广播发出后等待设备响应的时间。
@@ -97,13 +101,22 @@ pub enum OpenAdbStatus {
     Cancelled,
 }
 
-/// 设备发现服务（Clone 共享同一个复用 UDP 套接字；首次发现时绑定 16666，
-/// 之后跨轮次复用）。
+/// 设备发现服务（Clone 共享按端口复用的 UDP 套接字；首次发现时绑定
+/// 0.0.0.0:16666 与 0.0.0.0:26666，之后跨轮次复用）。
 #[derive(Clone, Default)]
 pub struct DeviceDiscoveryService {
-    /// 复用的 UDP 套接字（0.0.0.0:16666）。首次发现时创建，之后跨轮次复用，
-    /// 避免每轮重新 bind 在端口释放延迟或残留占用时直接报端口被占用。
-    socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+    /// 按协议端口复用的 UDP 套接字（16666 普通系统 / 26666 养老系统）。
+    /// 首次发现时创建，之后跨轮次复用，避免每轮重新 bind 在端口释放延迟
+    /// 或残留占用时直接报端口被占用。
+    sockets: Arc<Mutex<HashMap<u16, Arc<UdpSocket>>>>,
+}
+
+/// 发现端点（单端口）：协议端口 + 该端口的桌面监听/发送 socket + 该端口
+/// 要发送的目标列表。拆出便于单测注入本地回环 socket 与自定义目标。
+struct DiscoveryEndpoint<'a> {
+    port: u16,
+    socket: &'a UdpSocket,
+    targets: Vec<SocketAddr>,
 }
 
 impl DeviceDiscoveryService {
@@ -111,31 +124,41 @@ impl DeviceDiscoveryService {
         Self::default()
     }
 
-    /// 默认发现目标：受限广播 `255.255.255.255:16666`。
+    /// 单端口受限广播目标：`255.255.255.255:<port>`。
     /// （N1 实证：子网定向广播 172.16.14.255 无任何响应，必须用受限广播）
-    pub fn broadcast_target() -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, UDP_PORT))
+    pub fn broadcast_target(port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port))
     }
 
-    /// 单播发现目标：指定设备 `ip:16666`（已知 IP 时优先单播，最干净）。
-    pub fn unicast_target(ip: Ipv4Addr) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(ip, UDP_PORT))
+    /// 全部协议端口的受限广播目标（16666 普通系统 + 26666 养老系统）。
+    pub fn broadcast_targets() -> Vec<SocketAddr> {
+        UDP_PORTS.iter().map(|port| Self::broadcast_target(*port)).collect()
     }
 
-    /// 取复用的 UDP 套接字：已创建直接复用；未创建则绑定 0.0.0.0:16666
-    /// （设备响应发往 255.255.255.255:16666，本 socket 接收）。
+    /// 单端口单播目标：`ip:<port>`（已知 IP 时优先单播，最干净）。
+    pub fn unicast_target(ip: Ipv4Addr, port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(ip, port))
+    }
+
+    /// 全部协议端口的单播目标（16666 普通系统 + 26666 养老系统）。
+    pub fn unicast_targets(ip: Ipv4Addr) -> Vec<SocketAddr> {
+        UDP_PORTS.iter().map(|port| Self::unicast_target(ip, *port)).collect()
+    }
+
+    /// 取指定端口复用的 UDP 套接字：已创建直接复用；未创建则绑定
+    /// 0.0.0.0:<port>（设备响应发往 255.255.255.255:<port>，本 socket 接收）。
     /// 绑定失败不缓存失败态，下次点击可重试。
-    fn shared_socket(&self) -> Result<Arc<UdpSocket>, DiscoveryError> {
+    fn shared_socket(&self, port: u16) -> Result<Arc<UdpSocket>, DiscoveryError> {
         let mut guard = self
-            .socket
+            .sockets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(socket) = guard.as_ref() {
+        if let Some(socket) = guard.get(&port) {
             return Ok(socket.clone());
         }
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, UDP_PORT)).map_err(|err| {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|err| {
             DiscoveryError::Bind {
-                port: UDP_PORT,
+                port,
                 message: err.to_string(),
             }
         })?;
@@ -150,14 +173,14 @@ impl DeviceDiscoveryService {
                 message: err.to_string(),
             })?;
         let socket = Arc::new(socket);
-        *guard = Some(socket.clone());
-        tracing::info!("设备发现：已绑定本地 UDP 端口 {UDP_PORT} 并缓存复用");
+        guard.insert(port, socket.clone());
+        tracing::info!("设备发现：已绑定本地 UDP 端口 {port} 并缓存复用");
         Ok(socket)
     }
 
     /// 异步执行一次发现（阻塞 socket 操作放后台执行器，不阻塞 UI 主线程）。
-    /// 调用方通过 `cancel` 标志软取消：置位后最多一个读超时（100ms）内结束，
-    /// 返回已收集到的设备。套接字跨轮次复用，重复点击不会再次 bind。
+    /// 调用方通过 `cancel` 标志软取消：置位后最多两个读超时（约 200ms）内
+    /// 结束，返回已收集到的设备。套接字跨轮次复用，重复点击不会再次 bind。
     pub async fn discover(
         &self,
         executor: &BackgroundExecutor,
@@ -172,16 +195,32 @@ impl DeviceDiscoveryService {
     }
 
     /// 同步阻塞执行一次发现（供后台执行器/单测调用）：
-    /// 复用（或首次绑定）UDP 16666 → 清空积压旧报文 → 发送发现包 →
-    /// 收集窗口内接收解析并去重。
+    /// 复用（或首次绑定）UDP 16666 与 26666 → 清空积压旧报文 → 各自向对应
+    /// 端口的目标发送发现包 → 收集窗口内同时从两个端口接收解析并去重。
     pub fn discover_blocking(
         &self,
         targets: &[SocketAddr],
         collect: Duration,
         cancel: &AtomicBool,
     ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
-        let socket = self.shared_socket()?;
-        Self::run_discovery(&socket, targets, collect, cancel)
+        // 两个端口都需绑定（普通系统 + 养老系统）；任一失败即返回中文错误
+        let mut sockets: Vec<(u16, Arc<UdpSocket>)> = Vec::new();
+        for port in UDP_PORTS {
+            sockets.push((port, self.shared_socket(port)?));
+        }
+        let endpoints: Vec<DiscoveryEndpoint<'_>> = sockets
+            .iter()
+            .map(|(port, socket)| DiscoveryEndpoint {
+                port: *port,
+                socket: socket.as_ref(),
+                targets: targets
+                    .iter()
+                    .filter(|target| target.port() == *port)
+                    .copied()
+                    .collect(),
+            })
+            .collect();
+        Self::run_discovery(&endpoints, collect, cancel)
     }
 
     /// 清空复用套接字里积压的旧报文（上一轮取消后的迟到响应、其它工具的
@@ -200,32 +239,42 @@ impl DeviceDiscoveryService {
         let _ = socket.set_read_timeout(Some(READ_TIMEOUT));
     }
 
-    /// 在已绑定 socket 上执行发送与收集（拆出便于单测注入本地回环 socket）。
+    /// 在多端口端点上执行发送与收集（拆出便于单测注入本地回环 socket）：
+    /// 每个端口端点向自己的目标列表发送 FIND_DEVICE，收集窗口内轮询读取
+    /// 每个端点 socket；响应按收到它的端点端口记录 `protocol_port`。
     fn run_discovery(
-        socket: &UdpSocket,
-        targets: &[SocketAddr],
+        endpoints: &[DiscoveryEndpoint<'_>],
         collect: Duration,
         cancel: &AtomicBool,
     ) -> Result<Vec<DiscoveredDevice>, DiscoveryError> {
-        socket
-            .set_read_timeout(Some(READ_TIMEOUT))
-            .map_err(|err| DiscoveryError::Receive {
-                message: err.to_string(),
-            })?;
-        // 发送前先清空积压旧报文（复用套接字空闲期间可能有迟到响应）
-        Self::drain_pending(socket);
+        // 发送前重置读超时并清空积压旧报文（复用套接字空闲期间可能有迟到响应）
+        for endpoint in endpoints {
+            endpoint
+                .socket
+                .set_read_timeout(Some(READ_TIMEOUT))
+                .map_err(|err| DiscoveryError::Receive {
+                    message: err.to_string(),
+                })?;
+            Self::drain_pending(endpoint.socket);
+        }
 
         let packet = build_find_device_packet();
-        for target in targets {
-            socket
-                .send_to(&packet, target)
-                .map_err(|err| DiscoveryError::Send {
-                    message: format!("目标 {target}：{err}"),
-                })?;
+        let mut sent_total = 0usize;
+        for endpoint in endpoints {
+            for target in &endpoint.targets {
+                endpoint
+                    .socket
+                    .send_to(&packet, target)
+                    .map_err(|err| DiscoveryError::Send {
+                        message: format!("目标 {target}：{err}"),
+                    })?;
+                sent_total += 1;
+            }
         }
         tracing::info!(
-            "设备发现：已向 {} 个目标发送 FIND_DEVICE（收集窗口 {:?}）",
-            targets.len(),
+            "设备发现：已向 {} 个目标（端口 {:?}）发送 FIND_DEVICE（收集窗口 {:?}）",
+            sent_total,
+            endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
             collect
         );
 
@@ -240,42 +289,45 @@ impl DeviceDiscoveryService {
             if Instant::now() >= deadline {
                 break;
             }
-            match socket.recv_from(&mut buf) {
-                Ok((len, src)) => {
-                    let text = String::from_utf8_lossy(&buf[..len]);
-                    let source_ip = src.ip().to_string();
-                    match parse_device_response(&text, &source_ip) {
-                        Some(device) => {
-                            tracing::info!(
-                                "设备发现：收到响应 {}（IP {}，MAC {}，芯片 {}）",
-                                device.name,
-                                device.ip,
-                                device.mac,
-                                device.chip_information
-                            );
-                            upsert_device(&mut devices, device);
-                        }
-                        None => {
-                            // 自身广播回环（CMD=MedicalServer）、其它命令回执、
-                            // 畸形报文：均在此被过滤，不进入设备列表
-                            tracing::debug!(
-                                "设备发现：忽略非设备响应报文（来源 {src}，{len} 字节）"
-                            );
+            for endpoint in endpoints {
+                match endpoint.socket.recv_from(&mut buf) {
+                    Ok((len, src)) => {
+                        let text = String::from_utf8_lossy(&buf[..len]);
+                        let source_ip = src.ip().to_string();
+                        match parse_device_response(&text, &source_ip, endpoint.port) {
+                            Some(device) => {
+                                tracing::info!(
+                                    "设备发现：收到响应 {}（IP {}，MAC {}，芯片 {}，端口 {}）",
+                                    device.name,
+                                    device.ip,
+                                    device.mac,
+                                    device.chip_information,
+                                    device.protocol_port
+                                );
+                                upsert_device(&mut devices, device);
+                            }
+                            None => {
+                                // 自身广播回环（CMD=MedicalServer）、其它命令回执、
+                                // 畸形报文：均在此被过滤，不进入设备列表
+                                tracing::debug!(
+                                    "设备发现：忽略非设备响应报文（来源 {src}，端口 {}，{len} 字节）",
+                                    endpoint.port
+                                );
+                            }
                         }
                     }
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => {
-                    return Err(DiscoveryError::Receive {
-                        message: err.to_string(),
-                    });
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                                | ErrorKind::Interrupted
+                        ) => {}
+                    Err(err) => {
+                        return Err(DiscoveryError::Receive {
+                            message: err.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -284,31 +336,34 @@ impl DeviceDiscoveryService {
 
     /// 异步执行一次 OPEN_ADB 下发 + 等待回执（阻塞 socket 操作放后台执行器，
     /// 不阻塞 UI 主线程）。`device_ip` 来自 FIND_DEVICE 响应的 `IP_0`，
-    /// `mac` 原样回传 `PHYSICAL_ADDRESS_0`。
+    /// `mac` 原样回传 `PHYSICAL_ADDRESS_0`，`protocol_port` 为该设备响应对应
+    /// 的协议端口（16666 普通系统 / 26666 养老系统，见 `DiscoveredDevice::protocol_port`）。
     pub async fn open_adb(
         &self,
         executor: &BackgroundExecutor,
         device_ip: &str,
         mac: &str,
+        protocol_port: u16,
         cancel: Arc<AtomicBool>,
     ) -> Result<OpenAdbStatus, DiscoveryError> {
         let service = self.clone();
         let ip = device_ip.to_string();
         let mac = mac.to_string();
         executor
-            .spawn(async move { service.open_adb_blocking(&ip, &mac, &cancel) })
+            .spawn(async move { service.open_adb_blocking(&ip, &mac, protocol_port, &cancel) })
             .await
     }
 
     /// 同步阻塞执行一次 OPEN_ADB 下发 + 等待回执（供后台执行器/单测调用）。
     /// 硬性安全规则：MAC 为空直接拒绝（不触碰 socket，绝不发送空 MAC 报文）。
-    /// 报文单播发往 `device_ip:16666`（设备按 `PHYSICAL_ADDRESS` 与自身 MAC
-    /// 相等校验，只命中指定设备；回执为 `MedicalRequestOpenAdb` 且
-    /// `CMD: MedicalClient`）。
+    /// 报文单播发往 `device_ip:<protocol_port>`（设备按 `PHYSICAL_ADDRESS`
+    /// 与自身 MAC 相等校验，只命中指定设备；回执为 `MedicalRequestOpenAdb`
+    /// 且 `CMD: MedicalClient`），并在同一端口的监听 socket 上等待回执。
     pub fn open_adb_blocking(
         &self,
         device_ip: &str,
         mac: &str,
+        protocol_port: u16,
         cancel: &AtomicBool,
     ) -> Result<OpenAdbStatus, DiscoveryError> {
         // 先校验并组包：空 MAC 在触碰 socket 前即拒绝
@@ -319,8 +374,8 @@ impl DeviceDiscoveryService {
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| DiscoveryError::InvalidIp(device_ip.to_string()))?;
-        let target = Self::unicast_target(ip);
-        let socket = self.shared_socket()?;
+        let target = Self::unicast_target(ip, protocol_port);
+        let socket = self.shared_socket(protocol_port)?;
         Self::run_open_adb(
             &socket,
             target,
@@ -439,8 +494,23 @@ impl DeviceDiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::udp_rescue::{build_open_adb_packet, PlatformKind, UDP_PORT as PROTO_PORT};
+    use crate::domain::udp_rescue::{
+        build_open_adb_packet, PlatformKind, UDP_PORT as PROTO_PORT, UDP_PORT_ELDERLY,
+    };
     use std::thread;
+
+    /// 单端点发现调用辅助（单端口测试用）。
+    fn single_endpoint<'a>(
+        port: u16,
+        socket: &'a UdpSocket,
+        targets: Vec<SocketAddr>,
+    ) -> [DiscoveryEndpoint<'a>; 1] {
+        [DiscoveryEndpoint {
+            port,
+            socket,
+            targets,
+        }]
+    }
 
     /// 构造设备响应报文（与真机格式一致，字段可定制）。
     fn device_response(name: &str, ip: &str, mac: &str, chip: &str, device_type: &str) -> String {
@@ -513,9 +583,9 @@ END"
         // 桌面端：绑本地回环临时端口（不占 16666，避免与本机其它实例冲突）
         let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
         let cancel = AtomicBool::new(false);
+        let endpoints = single_endpoint(PROTO_PORT, &desktop, vec![device_addr]);
         let devices = DeviceDiscoveryService::run_discovery(
-            &desktop,
-            &[device_addr],
+            &endpoints,
             Duration::from_millis(400),
             &cancel,
         )
@@ -527,6 +597,7 @@ END"
         assert_eq!(devices[0].name, "dev-new");
         assert_eq!(devices[0].ip, "172.16.14.9");
         assert_eq!(devices[0].mac, "42-4C-45-fc-23-63");
+        assert_eq!(devices[0].protocol_port, 16666);
         assert_eq!(devices[0].platform(), PlatformKind::Android);
         assert!(devices[0].is_operable());
         assert_eq!(devices[1].name, "Controller_0000");
@@ -543,9 +614,9 @@ END"
         let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
         let cancel = AtomicBool::new(true);
         let started = Instant::now();
+        let endpoints = single_endpoint(PROTO_PORT, &desktop, vec![sink_addr]);
         let devices = DeviceDiscoveryService::run_discovery(
-            &desktop,
-            &[sink_addr],
+            &endpoints,
             Duration::from_secs(5),
             &cancel,
         )
@@ -557,11 +628,109 @@ END"
 
     #[test]
     fn 目标地址与协议端口一致() {
-        let broadcast = DeviceDiscoveryService::broadcast_target();
-        assert_eq!(broadcast.ip(), Ipv4Addr::BROADCAST);
-        assert_eq!(broadcast.port(), PROTO_PORT);
-        let unicast = DeviceDiscoveryService::unicast_target(Ipv4Addr::new(172, 16, 14, 9));
-        assert_eq!(unicast.to_string(), "172.16.14.9:16666");
+        // 普通系统 16666 + 养老系统 26666
+        let broadcasts = DeviceDiscoveryService::broadcast_targets();
+        assert_eq!(broadcasts.len(), 2);
+        assert_eq!(broadcasts[0].ip(), Ipv4Addr::BROADCAST);
+        assert_eq!(broadcasts[0].port(), 16666);
+        assert_eq!(broadcasts[1].ip(), Ipv4Addr::BROADCAST);
+        assert_eq!(broadcasts[1].port(), 26666);
+
+        let unicast = DeviceDiscoveryService::unicast_targets(Ipv4Addr::new(172, 16, 14, 9));
+        let unicast_text: Vec<String> = unicast.iter().map(|addr| addr.to_string()).collect();
+        assert_eq!(
+            unicast_text,
+            vec!["172.16.14.9:16666", "172.16.14.9:26666"]
+        );
+        let single = DeviceDiscoveryService::unicast_target(
+            Ipv4Addr::new(172, 16, 14, 9),
+            UDP_PORT_ELDERLY,
+        );
+        assert_eq!(single.to_string(), "172.16.14.9:26666");
+    }
+
+    #[test]
+    fn 双端口发现_普通16666与养老26666分别记录协议端口() {
+        // 普通系统设备（16666 端点收到响应）
+        let fake_normal = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake_normal
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let normal_addr = fake_normal.local_addr().unwrap();
+        let normal_responder = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (len, src) = fake_normal
+                .recv_from(&mut buf)
+                .expect("普通端口端点应发送发现包");
+            assert!(len > 0);
+            let response = device_response(
+                "nurse-dev",
+                "172.16.14.20",
+                "AA-BB-CC-DD-EE-01",
+                "rk3588",
+                "nurse",
+            );
+            fake_normal.send_to(response.as_bytes(), src).unwrap();
+        });
+
+        // 养老系统设备（26666 端点收到响应）
+        let fake_elderly = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake_elderly
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let elderly_addr = fake_elderly.local_addr().unwrap();
+        let elderly_responder = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (len, src) = fake_elderly
+                .recv_from(&mut buf)
+                .expect("养老端口端点应发送发现包");
+            assert!(len > 0);
+            let response = device_response(
+                "host-elderly",
+                "172.16.14.21",
+                "AA-BB-CC-DD-EE-02",
+                "rk3568_11",
+                "host",
+            );
+            fake_elderly.send_to(response.as_bytes(), src).unwrap();
+        });
+
+        let desktop_normal = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let desktop_elderly = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cancel = AtomicBool::new(false);
+        let endpoints = [
+            DiscoveryEndpoint {
+                port: PROTO_PORT,
+                socket: &desktop_normal,
+                targets: vec![normal_addr],
+            },
+            DiscoveryEndpoint {
+                port: UDP_PORT_ELDERLY,
+                socket: &desktop_elderly,
+                targets: vec![elderly_addr],
+            },
+        ];
+        let devices =
+            DeviceDiscoveryService::run_discovery(&endpoints, Duration::from_millis(500), &cancel)
+                .expect("双端口发现应成功");
+        normal_responder.join().unwrap();
+        elderly_responder.join().unwrap();
+
+        assert_eq!(devices.len(), 2);
+        let normal = devices
+            .iter()
+            .find(|d| d.mac == "AA-BB-CC-DD-EE-01")
+            .expect("应发现普通系统设备");
+        assert_eq!(normal.name, "nurse-dev");
+        assert_eq!(normal.protocol_port, 16666);
+        let elderly = devices
+            .iter()
+            .find(|d| d.mac == "AA-BB-CC-DD-EE-02")
+            .expect("应发现养老系统设备");
+        assert_eq!(elderly.name, "host-elderly");
+        assert_eq!(elderly.protocol_port, 26666);
+        // 同为 host 类型，养老设备通过协议端口 26666 区分
+        assert_eq!(elderly.type_label(), "医护主机（host）");
     }
 
     #[test]
@@ -609,9 +778,9 @@ END"
         let desktop = UdpSocket::bind("127.0.0.1:0").unwrap();
         let cancel = AtomicBool::new(false);
         for round in 1..=2 {
+            let endpoints = single_endpoint(PROTO_PORT, &desktop, vec![device_addr]);
             let devices = DeviceDiscoveryService::run_discovery(
-                &desktop,
-                &[device_addr],
+                &endpoints,
                 Duration::from_millis(300),
                 &cancel,
             )
@@ -781,16 +950,21 @@ END\r\n";
         let cancel = AtomicBool::new(false);
         // 空 MAC 在触碰 socket 前拒绝（绝不发送空 MAC 写报文）
         let err = service
-            .open_adb_blocking("127.0.0.1", "", &cancel)
+            .open_adb_blocking("127.0.0.1", "", PROTO_PORT, &cancel)
             .unwrap_err();
         assert!(matches!(err, DiscoveryError::EmptyMac));
         let err = service
-            .open_adb_blocking("127.0.0.1", "   ", &cancel)
+            .open_adb_blocking("127.0.0.1", "   ", PROTO_PORT, &cancel)
+            .unwrap_err();
+        assert!(matches!(err, DiscoveryError::EmptyMac));
+        // 养老端口同样拒绝空 MAC
+        let err = service
+            .open_adb_blocking("127.0.0.1", "", UDP_PORT_ELDERLY, &cancel)
             .unwrap_err();
         assert!(matches!(err, DiscoveryError::EmptyMac));
         // 非法 IP 在触碰 socket 前拒绝
         let err = service
-            .open_adb_blocking("not-an-ip", "42-4C-45-fc-23-63", &cancel)
+            .open_adb_blocking("not-an-ip", "42-4C-45-fc-23-63", PROTO_PORT, &cancel)
             .unwrap_err();
         assert!(matches!(err, DiscoveryError::InvalidIp(_)));
     }

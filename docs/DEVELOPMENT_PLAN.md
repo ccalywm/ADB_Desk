@@ -691,7 +691,7 @@ clippy 零新增；真机端到端实证：构造含 Authorization/Cookie 的 pc
 运行内存、高频请求 UI 响应、大量 MQTT 消息列表性能、Windows/macOS
 兼容性检查；更新全部项目文档。
 
-### 第十三阶段：设备发现与 UDP 救援（模块 M，规划 2026-12-24 用户提出；N1/N2 编码完成待用户验证，N3 未开工）
+### 第十三阶段：设备发现与 UDP 救援（模块 M，规划 2026-12-24 用户提出；N1/N2 已通过用户真机验证，D-049 多端口修正（养老 26666）待验证，N3 未开工）
 
 > 决策记录：**D-042**（独立模块 M + 四里程碑拆分）、**D-043**（非 Android
 > 设备灰显策略 + 批量操作安全规则）、**D-046**（N1 实现决策）。协议验证结论见
@@ -716,6 +716,10 @@ openADBStartTimer()` 确实能打开 adb，是 App 的合规功能，**无需再
 
 - **端口**：设备 `init(16666)` 监听 UDP 16666；设备回发响应也发往
   `255.255.255.255:16666`。桌面须 bind 16666 收发（同一端口）。
+  **养老系统端口 26666（用户 2026-12-25 补充，D-049）**：养老系统设备监听
+  UDP 26666，其他系统 16666；桌面同时绑定 16666 与 26666，向两个端口发送
+  发现包并从两个端口收集响应，设备记录其协议端口（`protocol_port`），
+  后续 OPEN_ADB 与回执均走对应端口。
 - **ACTIONCODE 常量（五个，全部已确认）**：
   `FIND_DEVICE="MedicalRequestNet"`、`OPEN_ADB="MedicalRequestOpenAdb"`、
   `UPDATE_IP="MedicalModifyNet"`、`SEND_INFORMATION="MedicalRequestPlatformInfo"`、
@@ -767,18 +771,22 @@ openADBStartTimer()` 确实能打开 adb，是 App 的合规功能，**无需再
 
 - **N1 协议验证 + 设备发现（FIND_DEVICE）**：协议**已于 2026-12-24 真机
   脚本验证通过**（证据见下节「N1 协议验证结论」）；**Rust 服务 + UI 发现
-  列表已编码完成**（`domain/udp_rescue.rs`、`services/device_discovery.rs`、
-  `ui/pages/device_discovery.rs`，含非 Android 设备展示与灰显、批量选择条，
-  258/258 单测，待用户真机验收；见 PROGRESS.md「第十三阶段 N1 实现」）。
+  列表已编码完成并已通过用户真机验证**（`domain/udp_rescue.rs`、
+  `services/device_discovery.rs`、`ui/pages/device_discovery.rs`，含非
+  Android 设备展示与灰显、批量选择条；2026-12-25 新增养老系统 26666 端口
+  搜索与设备协议端口记录，D-049，待用户真机验证 26666 端口；见
+  PROGRESS.md「第十三阶段 N1 实现」与「N1/N2 验证通过与多端口修正」）。
 - **N2 打开 ADB（OPEN_ADB）+ 自动连接（单个 + 批量）**：带 MAC 下发 →
   收到 `MedicalRequestOpenAdb`/`CMD: MedicalClient` 回执即视为成功
   （脚本验证已确认此回执可得）→ 自动 `adb connect <IP_0>:5555`。
   批量场景逐台发送并独立记录结果（已发/收回执/超时）。
-  **编码已完成**（2026-12-25，D-048；单测 271/271）：`build_open_adb_packet`
-  拒绝空 MAC、单播设备 `ip:16666`、最多尝试 3 次（单次等待 1.5 秒、
-  重试间隔 ≥2 秒）、收到回执后经 AdbService 自动 `adb connect <IP>:5555`
-  （短暂重试）、批量串行间隔 300ms、行内与批量按钮均 Danger 二次确认并
-  写 operation_log、逐台结果回写列表行、取消与离页中止；待用户真机验证。
+  **编码已完成并已通过用户真机验证**（2026-12-25，D-048；单测 271/271）：
+  `build_open_adb_packet` 拒绝空 MAC、按设备协议端口（16666 普通 / 26666
+  养老，D-049）单播下发、最多尝试 3 次（单次等待 1.5 秒、重试间隔 ≥2 秒）、
+  收到回执后经 AdbService 自动 `adb connect <IP>:5555`（短暂重试）、批量
+  串行间隔 300ms、行内与批量按钮均 Danger 二次确认并写 operation_log、
+  逐台结果回写列表行、取消与离页中止。养老系统 26666 端口（D-049）待用户
+  真机验证。
   **仍未测出的一项**：`openADBStartTimer` 的 "StartTimer" 是否限时后
   自动关闭 adb——脚本验证时该设备 adb 本就开着，监控 3 分钟无变化，
   **必须在 adb 处于关闭状态的设备上实测**才能确定救援窗口时长（N2 已实现

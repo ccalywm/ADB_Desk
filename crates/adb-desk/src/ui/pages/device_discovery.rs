@@ -4,8 +4,11 @@
 // 上下文懒创建（KI-012）。
 //
 // N1 范围（发现设备 FIND_DEVICE）：
-// - 用户显式点击「开始发现」→ UDP 16666 受限广播（或填写已知 IP 单播）→
-//   收集窗口内解析响应、按 MAC 去重、过滤自身回环（CMD: MedicalClient）；
+// - 用户显式点击「开始发现」→ 同时向 UDP 16666（普通系统）与 26666
+//   （养老系统）受限广播（或填写已知 IP 单播）→ 收集窗口内从两个端口解析
+//   响应、按 MAC 去重、过滤自身回环（CMD: MedicalClient）；每台设备记录
+//   收到其响应的协议端口（protocol_port），N2 下发 OPEN_ADB 与等待回执
+//   使用同一端口；
 // - 发现列表如实展示网段内所有应答设备（含音频交换机/控制器等非 Android 设备）：
 //   非 Android 行整体灰显、复选框禁用并带 tooltip「非 Android 设备，不支持
 //   ADB 操作」（D-043：展示但不可操作）；
@@ -274,11 +277,11 @@ impl DeviceDiscoveryView {
             return;
         }
         let raw = self.ip_input.read(cx).value().trim().to_string();
-        let target = if raw.is_empty() {
-            DeviceDiscoveryService::broadcast_target()
+        let targets = if raw.is_empty() {
+            DeviceDiscoveryService::broadcast_targets()
         } else {
             match raw.parse::<Ipv4Addr>() {
-                Ok(ip) => DeviceDiscoveryService::unicast_target(ip),
+                Ok(ip) => DeviceDiscoveryService::unicast_targets(ip),
                 Err(_) => {
                     operation_log::notify_warn(
                         window,
@@ -290,9 +293,9 @@ impl DeviceDiscoveryView {
             }
         };
         let target_desc = if raw.is_empty() {
-            "受限广播 255.255.255.255:16666".to_string()
+            "受限广播 255.255.255.255:16666 与 :26666（普通系统/养老系统）".to_string()
         } else {
-            format!("单播 {target}")
+            format!("单播 {raw}:16666 与 :26666（普通系统/养老系统）")
         };
 
         // 取消上一轮（若有）并开启新代际：旧任务结果因代际不符被丢弃
@@ -315,7 +318,6 @@ impl DeviceDiscoveryView {
         cx.notify();
 
         let service = self.service.clone();
-        let targets = vec![target];
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let result = service
@@ -458,6 +460,7 @@ impl DeviceDiscoveryView {
         let this = cx.weak_entity();
         let device_for_ok = device.clone();
         let mac = device.mac.trim().to_string();
+        let protocol_port = device.protocol_port;
         let connect_addr = adb_connect_addr(&device.ip);
         let name = device_display_name(&device);
         let type_label = device.type_label();
@@ -477,7 +480,7 @@ impl DeviceDiscoveryView {
                     .text_color(danger),
                 )
                 .description(format!(
-                    "目标设备：{name}\n类型：{type_label}\nIP：{ip}\nMAC：{mac}\n\n下发参数：ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer，PHYSICAL_ADDRESS={mac}\n自动连接：adb connect {connect_addr}"
+                    "目标设备：{name}\n类型：{type_label}\nIP：{ip}\nUDP 端口：{protocol_port}\nMAC：{mac}\n\n下发参数：ACTIONCODE=MedicalRequestOpenAdb，CMD=MedicalServer，PHYSICAL_ADDRESS={mac}（单播目标 {ip}:{protocol_port}）\n自动连接：adb connect {connect_addr}"
                 ))
                 .show_cancel(true)
                 .ok_text("确认打开 ADB")
@@ -524,13 +527,16 @@ impl DeviceDiscoveryView {
         let mut lines = String::new();
         for (ix, device) in targets.iter().enumerate() {
             lines.push_str(&format!(
-                "{}. {}（{}） IP {} MAC {}\n   下发 PHYSICAL_ADDRESS={}，自动 adb connect {}\n",
+                "{}. {}（{}） IP {} UDP 端口 {} MAC {}\n   下发 PHYSICAL_ADDRESS={}（单播 {}:{}），自动 adb connect {}\n",
                 ix + 1,
                 device_display_name(device),
                 device.type_label(),
                 device.ip,
+                device.protocol_port,
                 device.mac,
                 device.mac,
+                device.ip,
+                device.protocol_port,
                 adb_connect_addr(&device.ip),
             ));
         }
@@ -610,10 +616,11 @@ impl DeviceDiscoveryView {
             .iter()
             .map(|d| {
                 format!(
-                    "{}（{}） IP {} MAC {}",
+                    "{}（{}） IP {} UDP 端口 {} MAC {}",
                     device_display_name(d),
                     d.type_label(),
                     d.ip,
+                    d.protocol_port,
                     d.mac
                 )
             })
@@ -672,7 +679,13 @@ impl DeviceDiscoveryView {
 
                 // 1) UDP 下发 OPEN_ADB 并等待回执（重试 3 次、间隔 ≥2s、可取消）
                 let result = service
-                    .open_adb(&executor, &device.ip, &device.mac, cancel.clone())
+                    .open_adb(
+                        &executor,
+                        &device.ip,
+                        &device.mac,
+                        device.protocol_port,
+                        cancel.clone(),
+                    )
                     .await;
                 let current = this
                     .update(cx, |view, _| view.op_generation == gen)
@@ -926,7 +939,7 @@ impl Render for DeviceDiscoveryView {
             .items_center()
             .child(Label::new("设备发现").text_xl().font_semibold())
             .child(
-                Label::new("ITC 专用协议 · UDP 16666")
+                Label::new("ITC 专用协议 · UDP 16666/26666")
                     .text_xs()
                     .text_color(muted_fg)
                     .flex_none(),
@@ -957,7 +970,7 @@ impl Render for DeviceDiscoveryView {
                         .small()
                         .icon(IconName::Radar)
                         .label("开始发现")
-                        .tooltip("向 UDP 16666 发送 FIND_DEVICE 发现包（留空 IP = 受限广播；填写 IP = 单播）")
+                        .tooltip("向 UDP 16666（普通系统）与 26666（养老系统）发送 FIND_DEVICE 发现包（留空 IP = 受限广播；填写 IP = 单播）")
                         .disabled(opening)
                         .on_click(move |_, window, cx| {
                             let _ = weak_start
@@ -986,14 +999,14 @@ impl Render for DeviceDiscoveryView {
                     )
                     .child(
                         Label::new(
-                            "ITC 专用协议，非通用能力：仅适用于设备内 ITC 医护 App（com.itc.medicalcare 等）正在运行并监听 UDP 16666 的设备；App 未运行或设备关机时无法发现与救援。",
+                            "ITC 专用协议，非通用能力：仅适用于设备内 ITC 医护 App（com.itc.medicalcare 等）正在运行并监听 UDP 16666（普通系统）/ 26666（养老系统）的设备；App 未运行或设备关机时无法发现与救援。",
                         )
                         .text_xs(),
                     ),
             )
             .child(
                 Label::new(
-                    "协议无鉴权、无校验位（同网段任何人都可下发同样指令，属 App 既有设计）；广播仅同子网可达，跨网段请填写已知 IP 单播发现；Windows 首次使用可能需在防火墙放行 UDP 16666 入站。非 Android 设备（音频交换机、控制器、走廊屏等）会如实展示但不可操作。",
+                    "协议无鉴权、无校验位（同网段任何人都可下发同样指令，属 App 既有设计）；广播仅同子网可达，跨网段请填写已知 IP 单播发现；Windows 首次使用可能需在防火墙放行 UDP 16666 与 26666 入站。非 Android 设备（音频交换机、控制器、走廊屏等）会如实展示但不可操作。",
                 )
                 .text_xs()
                 .text_color(muted_fg),
@@ -1010,7 +1023,7 @@ impl Render for DeviceDiscoveryView {
             match (&status, &error) {
                 (_, Some(err)) => err.to_string(),
                 (Some(text), None) => text.to_string(),
-                (None, None) => "尚未发现设备：点击「开始发现」通过 UDP 16666 搜索应答设备。"
+                (None, None) => "尚未发现设备：点击「开始发现」通过 UDP 16666/26666 搜索应答设备。"
                     .to_string(),
             }
         };
@@ -1156,7 +1169,7 @@ impl Render for DeviceDiscoveryView {
                 )
                 .child(
                     Label::new(
-                        "点击「开始发现」通过 UDP 16666 搜索应答 ITC 协议的设备（Android 医护终端含 PDA 与非 Android 设备都会如实展示，并按设备类型标注名称）。",
+                        "点击「开始发现」通过 UDP 16666（普通系统）/ 26666（养老系统）搜索应答 ITC 协议的设备（Android 医护终端含 PDA 与非 Android 设备都会如实展示，并按设备类型标注名称）。",
                     )
                     .text_sm()
                     .text_color(muted_fg),
@@ -1305,6 +1318,11 @@ impl Render for DeviceDiscoveryView {
                                     Label::new(format!("IP：{}", device.ip))
                                         .text_xs()
                                         .text_color(text_color),
+                                )
+                                .child(
+                                    Label::new(format!("UDP 端口：{}", device.protocol_port))
+                                        .text_xs()
+                                        .text_color(muted_fg),
                                 )
                                 .child(
                                     Label::new(format!("MAC：{}", device.mac))
