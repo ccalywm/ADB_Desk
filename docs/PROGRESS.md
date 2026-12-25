@@ -2974,6 +2974,22 @@ rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一�
 rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致（本次
 改动零新增）。N1 真机验证（含新类型展示与 pda 勾选）由用户执行。
 
+### 补充（2026-12-25，用户补充手术病区/ICU病区/养老系统设备清单）
+
+- 手术病区更正/确认（全为 Android）：`ss_host` **手术室主机**（原名`手术医护主机`）、
+  `ss_guest` **手术室对讲分机**（原名`手术室分机`）、`ss_assist` **手术室协同分机**
+  （原名`手术协同分机`）、`ss_state` 手术状态屏、`ss_bbs` 手术公告屏。
+- ICU 病区新增（均为 Android）：`icu_family` 探视家属分机、`icu_host` 探视医护主机、
+  `icu_sickbed` 探视病床分机（`icu_guard`/`nurse`/`duty` 原已有）。
+- 养老系统新增（均为 Android）：`screen` 监护大屏、`bedhead` 床位分机；
+  `host` 医护主机与普通病区主机同名同包名，统一展示「医护主机（host）」。
+- `DEVICE_TYPE_NAMES` 由 25 项扩为 32 项；未新增非 Android 类型
+  （`NON_ANDROID_TYPES` 不变）。单测补全新类型展示与 Android 判定断言。
+  同步修订 `docs/DECISIONS.md` D-047 与 `docs/DEVELOPMENT_PLAN.md` 映射清单。
+
+**验证（补充后）：** `cargo test --offline` 263/263 通过；`cargo build --offline`
+通过且 rustc 零警告；`cargo clippy --offline --all-targets` 警告数与基线一致。
+
 ## 已知问题
 
 见 KNOWN_ISSUES.md。无阻塞项。

@@ -1312,19 +1312,26 @@
   并给出类型清单与 Android 归属规则。
 - **决定：**
   1. **类型展示**：`DEVICE_TYPE` → 中文名映射表 `DEVICE_TYPE_NAMES`（用户
-     提供清单：`ss_state` 手术状态屏、`ss_bbs` 手术公告屏、`ss_assist`
-     手术协同分机、`ss_guest` 手术室分机、`ss_host` 手术医护主机、
-     `doorway` 病房门口机、`nurse` 智慧护理屏、`host` 医护主机、
-     `apk_sickbed` 安卓版病床分机、`bbs` 看板屏、`icu_guard` 智能门禁、
-     `guard` 门禁、`pda` 移动护理PDA、`mcu_doorway` 嵌入式病房门口机、
-     `apk_passageway` 安卓版走廊屏、`duty` 值班室分机、`slave` 医生主机、
-     `switch` 音频交换机、`bedside` 床旁分机、`passageway` 走廊屏、
-     `mcu_sickbed` 嵌入式病床分机、`mcu_btn_sickbed` IP病床分机、
-     `sickbed` 病床分机、`switch_new` 控制器、`poe_speaker` POE扬声器；
-     前 6 项取自 AppType 枚举中清单未列出的型号）。匹配忽略大小写，展示
-     格式统一为「中文名（device_type）」，如「手术状态屏（ss_state）」；
-     未收录类型展示「未知类型（原值）」，空值展示「未知类型」，**不丢弃
-     设备、不做枚举白名单校验**（保持 D-046 第 6 条）。
+     2026-12-25 提供并补充的清单，共 32 项）：
+     - 手术病区（用户明确全为 Android）：`ss_host` 手术室主机、`ss_guest`
+       手术室对讲分机、`ss_assist` 手术室协同分机、`ss_state` 手术状态屏、
+       `ss_bbs` 手术公告屏；
+     - ICU 病区（未标非 Android → 均为 Android）：`icu_family` 探视家属分机、
+       `icu_host` 探视医护主机、`icu_sickbed` 探视病床分机、`icu_guard`
+       智能门禁、`nurse` 智慧护理屏、`duty` 值班室分机；
+     - 养老系统（均为 Android）：`screen` 监护大屏、`host` 医护主机、
+       `bedhead` 床位分机；**养老系统的 `host` 与普通病区主机同名同 app 包名，
+       无法也不做区分，统一展示「医护主机（host）」**；
+     - 普通病区：`doorway` 病房门口机、`nurse` 智慧护理屏、`host` 医护主机、
+       `apk_sickbed` 安卓版病床分机、`bbs` 看板屏、`guard` 门禁、`pda`
+       移动护理PDA、`mcu_doorway` 嵌入式病房门口机、`apk_passageway` 安卓版
+       走廊屏、`duty` 值班室分机、`slave` 医生主机、`switch` 音频交换机、
+       `bedside` 床旁分机、`passageway` 走廊屏、`mcu_sickbed` 嵌入式病床分机、
+       `mcu_btn_sickbed` IP病床分机、`sickbed` 病床分机、`switch_new` 控制器、
+       `poe_speaker` POE扬声器。
+     匹配忽略大小写，展示格式统一为「中文名（device_type）」，如
+     「手术状态屏（ss_state）」；未收录类型展示「未知类型（原值）」，空值
+     展示「未知类型」，**不丢弃设备、不做枚举白名单校验**（保持 D-046 第 6 条）。
   2. **Android 判定改为类型优先**：明确非 Android 类型集合
      `NON_ANDROID_TYPES` = `switch`、`switch_new`、`passageway`、
      `mcu_sickbed`、`mcu_doorway`、`mcu_btn_sickbed`、`sickbed`、

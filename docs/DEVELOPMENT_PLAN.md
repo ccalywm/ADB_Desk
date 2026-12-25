@@ -864,17 +864,26 @@ openADBStartTimer()` 确实能打开 adb，是 App 的合规功能，**无需再
 - **类型展示（用户 2026-12-25 要求）**：发现列表统一按设备类型展示为
   **「中文名（device_type）」**（如 `ss_state` →「手术状态屏（ss_state）」、
   `pda` →「移动护理PDA（pda）」、`switch_new` →「控制器（switch_new）」）；
-  全量映射表见 `domain/udp_rescue.rs` 的 `DEVICE_TYPE_NAMES`（用户提供清单
-  + AppType 枚举补齐项：`ss_state` 手术状态屏、`ss_bbs` 手术公告屏、
-  `ss_assist` 手术协同分机、`ss_guest` 手术室分机、`ss_host` 手术医护主机、
-  `doorway` 病房门口机、`nurse` 智慧护理屏、`host` 医护主机、`apk_sickbed`
-  安卓版病床分机、`bbs` 看板屏、`icu_guard` 智能门禁、`guard` 门禁、
-  `pda` 移动护理PDA、`mcu_doorway` 嵌入式病房门口机、`apk_passageway`
-  安卓版走廊屏、`duty` 值班室分机、`slave` 医生主机、`switch` 音频交换机、
-  `bedside` 床旁分机、`passageway` 走廊屏、`mcu_sickbed` 嵌入式病床分机、
-  `mcu_btn_sickbed` IP病床分机、`sickbed` 病床分机、`switch_new` 控制器、
-  `poe_speaker` POE扬声器）；未收录类型展示「未知类型（原值）」、空值展示
-  「未知类型」，且不丢弃设备、仍按可操作处理。
+  全量映射表见 `domain/udp_rescue.rs` 的 `DEVICE_TYPE_NAMES`（用户
+  2026-12-25 提供并补充，共 32 项）：
+  - 手术病区（全为 Android）：`ss_host` 手术室主机、`ss_guest` 手术室对讲
+    分机、`ss_assist` 手术室协同分机、`ss_state` 手术状态屏、`ss_bbs`
+    手术公告屏；
+  - ICU 病区（均为 Android）：`icu_family` 探视家属分机、`icu_host`
+    探视医护主机、`icu_sickbed` 探视病床分机、`icu_guard` 智能门禁、
+    `nurse` 智慧护理屏、`duty` 值班室分机；
+  - 养老系统（均为 Android）：`screen` 监护大屏、`host` 医护主机、
+    `bedhead` 床位分机（养老 `host` 与普通病区主机同名同 app 包名，无法
+    区分，统一展示「医护主机（host）」）；
+  - 普通病区：`doorway` 病房门口机、`host` 医护主机、`apk_sickbed`
+    安卓版病床分机、`bbs` 看板屏、`guard` 门禁、`pda` 移动护理PDA、
+    `mcu_doorway` 嵌入式病房门口机、`apk_passageway` 安卓版走廊屏、
+    `slave` 医生主机、`switch` 音频交换机、`bedside` 床旁分机、
+    `passageway` 走廊屏、`mcu_sickbed` 嵌入式病床分机、`mcu_btn_sickbed`
+    IP病床分机、`sickbed` 病床分机、`switch_new` 控制器、`poe_speaker`
+    POE扬声器。
+  未收录类型展示「未知类型（原值）」、空值展示「未知类型」，且不丢弃设备、
+  仍按可操作处理。
 
 **批量操作（用户 2026-12-24 要求：设备多时不能一个个点）：**
 - **多选机制**：列表行复选框 + 全选/反选 + 底部批量操作条（显示已选台数），

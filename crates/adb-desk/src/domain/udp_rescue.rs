@@ -184,21 +184,32 @@ const NON_ANDROID_TYPES: &[&str] = &[
     "guard",           // 高新部门禁
 ];
 
-/// DEVICE_TYPE → 中文展示名（用户 2026-12-25 提供的清单，合并 AppType 枚举
-/// 中出现但清单未列出的类型；匹配时忽略大小写）。
+/// DEVICE_TYPE → 中文展示名（用户 2026-12-25 提供的清单：普通病区 19 项、
+/// 手术病区 5 项、ICU 病区 6 项、养老系统 3 项；合并 AppType 枚举中未列出
+/// 的类型；匹配时忽略大小写）。
 /// 界面统一展示为「中文名（device_type）」，枚举白名单仅用于展示，不丢弃设备。
+/// 注意：`host` 在普通病区与养老系统同名同包名，统一展示「医护主机」。
 const DEVICE_TYPE_NAMES: &[(&str, &str)] = &[
+    // 手术病区（用户明确全为 Android）
+    ("ss_host", "手术室主机"),
+    ("ss_guest", "手术室对讲分机"),
+    ("ss_assist", "手术室协同分机"),
     ("ss_state", "手术状态屏"),
     ("ss_bbs", "手术公告屏"),
-    ("ss_assist", "手术协同分机"),
-    ("ss_guest", "手术室分机"),
-    ("ss_host", "手术医护主机"),
+    // ICU 病区（未标注非 Android → 均为 Android）
+    ("icu_family", "探视家属分机"),
+    ("icu_host", "探视医护主机"),
+    ("icu_sickbed", "探视病床分机"),
+    ("icu_guard", "智能门禁"),
+    // 养老系统（均为 Android；host 与普通病区相同）
+    ("screen", "监护大屏"),
+    ("host", "医护主机"),
+    ("bedhead", "床位分机"),
+    // 普通病区（用户清单；标注非 Android 的见 NON_ANDROID_TYPES）
     ("doorway", "病房门口机"),
     ("nurse", "智慧护理屏"),
-    ("host", "医护主机"),
     ("apk_sickbed", "安卓版病床分机"),
     ("bbs", "看板屏"),
-    ("icu_guard", "智能门禁"),
     ("guard", "门禁"),
     ("pda", "移动护理PDA"),
     ("mcu_doorway", "嵌入式病房门口机"),
@@ -583,11 +594,19 @@ GARBAGE: 1\n";
         // 用户给出的示例
         assert_eq!(device_type_label("ss_state"), "手术状态屏（ss_state）");
         assert_eq!(device_type_label("pda"), "移动护理PDA（pda）");
-        // 用户清单全量映射抽查
+        // 手术病区（2026-12-25 补充清单：全为 Android）
         assert_eq!(device_type_label("ss_bbs"), "手术公告屏（ss_bbs）");
-        assert_eq!(device_type_label("ss_assist"), "手术协同分机（ss_assist）");
-        assert_eq!(device_type_label("ss_guest"), "手术室分机（ss_guest）");
-        assert_eq!(device_type_label("ss_host"), "手术医护主机（ss_host）");
+        assert_eq!(device_type_label("ss_assist"), "手术室协同分机（ss_assist）");
+        assert_eq!(device_type_label("ss_guest"), "手术室对讲分机（ss_guest）");
+        assert_eq!(device_type_label("ss_host"), "手术室主机（ss_host）");
+        // ICU 病区（2026-12-25 补充清单）
+        assert_eq!(device_type_label("icu_family"), "探视家属分机（icu_family）");
+        assert_eq!(device_type_label("icu_host"), "探视医护主机（icu_host）");
+        assert_eq!(device_type_label("icu_sickbed"), "探视病床分机（icu_sickbed）");
+        // 养老系统（2026-12-25 补充清单；host 与普通病区相同）
+        assert_eq!(device_type_label("screen"), "监护大屏（screen）");
+        assert_eq!(device_type_label("bedhead"), "床位分机（bedhead）");
+        // 普通病区
         assert_eq!(device_type_label("doorway"), "病房门口机（doorway）");
         assert_eq!(device_type_label("nurse"), "智慧护理屏（nurse）");
         assert_eq!(device_type_label("host"), "医护主机（host）");
@@ -635,19 +654,25 @@ GARBAGE: 1\n";
                 "{t} 应判定为非 Android（类型优先于芯片）"
             );
         }
-        // 其余已列出的类型全部是 Android（含 pda、bedside、icu_guard 等）
+        // 其余已列出的类型全部是 Android（含 pda、bedside、icu_guard，
+        // 以及 2026-12-25 补充的手术病区 / ICU 病区 / 养老系统设备）
         for t in [
             "ss_state",
             "ss_bbs",
             "ss_assist",
             "ss_guest",
             "ss_host",
+            "icu_family",
+            "icu_host",
+            "icu_sickbed",
+            "icu_guard",
+            "screen",
+            "bedhead",
             "doorway",
             "nurse",
             "host",
             "apk_sickbed",
             "bbs",
-            "icu_guard",
             "pda",
             "apk_passageway",
             "duty",
