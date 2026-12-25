@@ -788,6 +788,9 @@ pub struct CaptureFilter {
     pub decrypt: Option<DecryptStatus>,
     /// 协议类型过滤（None = 全部）
     pub kind: Option<CaptureKind>,
+    /// 隐藏 MQTT 心跳包（PINGREQ / PINGRESP；用户 2026-12-25 新增开关，
+    /// 默认值由 UI 初始化为 true；domain 默认 false 保持既有单测语义）
+    pub hide_mqtt_heartbeat: bool,
     /// 时间范围起点（UNIX 秒，闭区间；None = 不限。M5：记录时间戳为
     /// 秒级，pcap 回放记录的时间是文件内抓包时刻）
     pub time_start: Option<u64>,
@@ -886,6 +889,15 @@ impl CaptureFilter {
                         .unwrap_or(false)
             }
             CaptureRecord::Mqtt(m) => {
+                // 隐藏 MQTT 心跳（PINGREQ/PINGRESP）：MQTT 专属过滤开关
+                if self.hide_mqtt_heartbeat
+                    && matches!(
+                        m.packet_type,
+                        MqttPacketType::Pingreq | MqttPacketType::Pingresp
+                    )
+                {
+                    return false;
+                }
                 if self.decrypt.is_some() {
                     return false; // 解密状态是 HTTP/TLS 专属维度
                 }
@@ -1463,6 +1475,34 @@ mod tests {
         assert!(!CaptureFilter { keyword: "nothing".into(), ..Default::default() }.matches(&mqtt_rec));
         assert!(CaptureFilter { kind: Some(CaptureKind::Mqtt), ..Default::default() }.matches(&mqtt_rec));
         assert!(!CaptureFilter { decrypt: Some(DecryptStatus::Decrypted), ..Default::default() }.matches(&mqtt_rec));
+
+        // 隐藏 MQTT 心跳开关（用户 2026-12-25）：PINGREQ/PINGRESP 被过滤，
+        // 普通 PUBLISH 不受影响；关闭开关后心跳恢复可见
+        let pingreq = CaptureRecord::Mqtt(Box::new(MqttCapture {
+            packet_type: MqttPacketType::Pingreq,
+            topic: None,
+            qos: None,
+            payload: None,
+            ..match &mqtt_rec {
+                CaptureRecord::Mqtt(m) => (**m).clone(),
+                _ => unreachable!(),
+            }
+        }));
+        let pingresp = CaptureRecord::Mqtt(Box::new(MqttCapture {
+            packet_type: MqttPacketType::Pingresp,
+            ..match &mqtt_rec {
+                CaptureRecord::Mqtt(m) => (**m).clone(),
+                _ => unreachable!(),
+            }
+        }));
+        let hide = CaptureFilter { hide_mqtt_heartbeat: true, ..Default::default() };
+        assert!(!hide.matches(&pingreq));
+        assert!(!hide.matches(&pingresp));
+        assert!(hide.matches(&mqtt_rec), "PUBLISH 不应被心跳开关过滤");
+        assert!(!CaptureFilter { hide_mqtt_heartbeat: true, kind: Some(CaptureKind::Http), ..Default::default() }.matches(&mqtt_rec));
+        let show = CaptureFilter { hide_mqtt_heartbeat: false, ..Default::default() };
+        assert!(show.matches(&pingreq));
+        assert!(show.matches(&pingresp));
     }
 
     #[test]

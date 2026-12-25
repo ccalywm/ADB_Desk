@@ -23,6 +23,11 @@ use crate::domain::apk::{
     parse_pm_list_packages, parse_pm_path, parse_ps_app_pids, AppDetail, ForegroundApp,
     PackageInfo, PackageScope,
 };
+use crate::domain::apk_icon::{
+    decompress_entry, find_entry, find_eocd, local_entry_data_offset, local_entry_payload,
+    parse_central_directory, parse_manifest_icon, resolve_icon_paths, IconAttr, IconFormat,
+    ZipEntry,
+};
 use crate::services::adb::{AdbError, AdbService};
 
 /// 应用管理操作错误。Display 为中文提示，raw 保留 ADB 原始输出（约束 3.3-5）。
@@ -40,6 +45,25 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// 查询类命令超时。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 应用图标提取相关上限/超时（用户 2026-12-25：列表展示真实图标，
+/// 不整包下载 APK，只按需读取 ZIP 目录/清单/资源表/图标少量字节）。
+const ICON_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const ICON_MAX_CD_BYTES: usize = 8 * 1024 * 1024;
+const ICON_MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const ICON_MAX_ARSC_BYTES: usize = 24 * 1024 * 1024;
+const ICON_MAX_ICON_BYTES: usize = 4 * 1024 * 1024;
+const ICON_MAX_ENTRY_COMPRESSED: usize = 32 * 1024 * 1024;
+/// 本地文件头读取时预留给 extra 字段的探测长度（常见为 0，zipalign 少量填充）。
+const ICON_LOCAL_PROBE: usize = 512;
+const ICON_DD_BLOCK: u64 = 4096;
+
+/// 提取到的应用真实图标（位图字节 + 格式；UI 负责解码为 RenderImage）。
+#[derive(Debug, Clone)]
+pub struct AppIcon {
+    pub bytes: Vec<u8>,
+    pub format: IconFormat,
+}
+
 /// APK 与应用管理服务。无状态可 Clone（同 FileManagerService 形态）。
 #[derive(Clone)]
 pub struct ApkManagerService {
@@ -49,6 +73,212 @@ pub struct ApkManagerService {
 impl ApkManagerService {
     pub fn new(adb: AdbService) -> Self {
         Self { adb }
+    }
+
+    // ---- 查询 ----
+
+    /// 从设备已安装 APK 中按需提取启动器真实图标（用户 2026-12-25）：
+    /// 1) `pm path <包>` 取 base.apk；
+    /// 2) `exec-out tail -c 65536` 找 ZIP EOCD → `dd` 块对齐读中央目录；
+    /// 3) 只读 AndroidManifest.xml（解析 android:icon）与 resources.arsc
+    ///    （解析资源 ID → 高密度 PNG/WebP/JPEG 候选路径）；
+    /// 4) 只解压命中的图标条目（store/deflate）。
+    ///
+    /// 不整包下载 APK（避免每应用几十 MB 传输）；任何解析失败返回
+    /// `Ok(None)`（UI 继续用现有兜底图标，不阻断列表）；ADB 通信错误返回 Err。
+    pub async fn app_icon(
+        &self,
+        serial: &str,
+        package: &str,
+    ) -> Result<Option<AppIcon>, AppError> {
+        let path_out = self
+            .adb
+            .run_with(Some(serial), &["shell", "pm", "path", package], QUERY_TIMEOUT)
+            .await?;
+        let Some(apk_path) = parse_pm_path(&path_out.stdout).into_iter().next() else {
+            tracing::debug!("提取应用图标：{package} 未返回 APK 路径");
+            return Ok(None);
+        };
+        let tail = self
+            .adb
+            .run_bytes_for_device(
+                serial,
+                &["exec-out", "tail", "-c", "65536", &apk_path],
+                ICON_CMD_TIMEOUT,
+            )
+            .await?;
+        let Some((cd_offset, cd_size)) = find_eocd(&tail.stdout) else {
+            tracing::debug!("提取应用图标：{package} 未找到 ZIP EOCD");
+            return Ok(None);
+        };
+        if cd_size == 0 || cd_size as usize > ICON_MAX_CD_BYTES {
+            return Ok(None);
+        }
+        let cd = self
+            .remote_range(serial, &apk_path, cd_offset, cd_size as usize, ICON_CMD_TIMEOUT)
+            .await?;
+        let entries = parse_central_directory(&cd);
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let Some(manifest) = self
+            .read_zip_entry(
+                serial,
+                &apk_path,
+                &entries,
+                "AndroidManifest.xml",
+                ICON_MAX_MANIFEST_BYTES,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(icon_attr) = parse_manifest_icon(&manifest) else {
+            return Ok(None);
+        };
+        let candidates: Vec<String> = match icon_attr {
+            IconAttr::Path(path) => vec![path],
+            IconAttr::Resource(res_id) => {
+                let Some(arsc) = self
+                    .read_zip_entry(
+                        serial,
+                        &apk_path,
+                        &entries,
+                        "resources.arsc",
+                        ICON_MAX_ARSC_BYTES,
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                resolve_icon_paths(&arsc, res_id)
+            }
+        };
+        for candidate in candidates {
+            if IconFormat::from_path(&candidate).is_none() {
+                continue;
+            }
+            let Some(bytes) = self
+                .read_zip_entry(
+                    serial,
+                    &apk_path,
+                    &entries,
+                    &candidate,
+                    ICON_MAX_ICON_BYTES,
+                )
+                .await?
+            else {
+                continue;
+            };
+            // 以文件魔数为准，避免扩展名与实际内容不符
+            if let Some(format) = IconFormat::detect(&bytes) {
+                return Ok(Some(AppIcon { bytes, format }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 从设备按字节区间读取 APK 片段（`exec-out dd` 块对齐读，二进制安全）。
+    /// 返回从 `offset` 起最多 `len` 字节（文件比预期短则返回实际可读长度）。
+    async fn remote_range(
+        &self,
+        serial: &str,
+        apk_path: &str,
+        offset: u64,
+        len: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AppError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let block = ICON_DD_BLOCK;
+        let start_block = offset / block;
+        let lead = (offset % block) as usize;
+        let Some(total) = lead.checked_add(len) else {
+            return Ok(Vec::new());
+        };
+        let count = (total as u64).div_ceil(block);
+        let if_arg = format!("if={apk_path}");
+        let skip_arg = format!("skip={start_block}");
+        let count_arg = format!("count={count}");
+        let out = self
+            .adb
+            .run_bytes_for_device(
+                serial,
+                &[
+                    "exec-out",
+                    "dd",
+                    &if_arg,
+                    "bs=4096",
+                    &skip_arg,
+                    &count_arg,
+                ],
+                timeout,
+            )
+            .await?;
+        if out.stdout.len() <= lead {
+            return Ok(Vec::new());
+        }
+        let mut bytes = out.stdout;
+        bytes = bytes.split_off(lead);
+        if bytes.len() > len {
+            bytes.truncate(len);
+        }
+        Ok(bytes)
+    }
+
+    /// 读取并解压 APK 中指定条目；条目不存在/不支持/解析失败返回 Ok(None)。
+    async fn read_zip_entry(
+        &self,
+        serial: &str,
+        apk_path: &str,
+        entries: &[ZipEntry],
+        name: &str,
+        max_out: usize,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        let Some(entry) = find_entry(entries, name) else {
+            return Ok(None);
+        };
+        if entry.compressed_size == 0
+            || entry.compressed_size as usize > ICON_MAX_ENTRY_COMPRESSED
+            || entry.uncompressed_size as usize > max_out
+        {
+            return Ok(None);
+        }
+        let comp_size = entry.compressed_size as usize;
+        // 一次读入本地头 + 预留 extra 余量 + 压缩数据（图标/清单/资源表通常
+        // 一次 adb 进程即可拿完）；extra 超过预留余量时再按数据起点补读。
+        let head_len = 30usize
+            .saturating_add(entry.name_len as usize)
+            .saturating_add(ICON_LOCAL_PROBE)
+            .saturating_add(comp_size);
+        let buf = self
+            .remote_range(serial, apk_path, entry.local_header_offset, head_len, ICON_CMD_TIMEOUT)
+            .await?;
+        let payload: Vec<u8> = if let Some(payload) = local_entry_payload(&buf, entry) {
+            payload.to_vec()
+        } else {
+            let Some(data_off) = local_entry_data_offset(&buf) else {
+                return Ok(None);
+            };
+            let Some(data_abs) = entry.local_header_offset.checked_add(data_off as u64) else {
+                return Ok(None);
+            };
+            let data = self
+                .remote_range(serial, apk_path, data_abs, comp_size, ICON_CMD_TIMEOUT)
+                .await?;
+            if data.len() < comp_size {
+                return Ok(None);
+            }
+            data
+        };
+        match decompress_entry(entry.method, &payload, entry.uncompressed_size, max_out) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) => {
+                tracing::debug!("提取应用图标解压失败（{name}）：{err}");
+                Ok(None)
+            }
+        }
     }
 
     // ---- 查询 ----

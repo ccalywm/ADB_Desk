@@ -27,6 +27,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     h_flex, v_flex,
@@ -202,6 +203,9 @@ pub struct NetworkMonitorView {
     decrypt_filter: Option<DecryptStatus>,
     /// 时间范围过滤（M5：全部 / 最近 X 分钟）
     time_range: TimeRange,
+    /// 隐藏 MQTT 心跳包（PINGREQ/PINGRESP）开关：默认开启（隐藏），
+    /// 用户 2026-12-25 新增；仅影响列表过滤，不丢弃缓存与导出「全部缓存」
+    hide_mqtt_heartbeat: bool,
 
     /// 列表虚拟滚动状态
     list_state: ListState,
@@ -254,6 +258,7 @@ impl NetworkMonitorView {
             kind_filter: None,
             decrypt_filter: None,
             time_range: TimeRange::default(),
+            hide_mqtt_heartbeat: true,
             list_state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
             visible: Vec::new(),
             selected_seq: None,
@@ -273,25 +278,45 @@ impl NetworkMonitorView {
                 }
             },
         ));
-        // 服务事件 → 刷新（记录到达与状态变化统一 Changed；回放结束弹通知）
+        // 服务事件 → 刷新（记录到达与状态变化统一 Changed；回放结束/CA 导入弹通知）
         view._subs.push(cx.subscribe_in(
             &view.service.clone(),
             window,
             |this, _, event: &MonitorEvent, window, cx| {
-                if let MonitorEvent::ReplayDone { message, is_error } = event {
-                    if *is_error {
-                        crate::services::operation_log::notify_error(
-                            window,
-                            cx,
-                            message.to_string(),
-                        );
-                    } else {
-                        crate::services::operation_log::notify_success(
-                            window,
-                            cx,
-                            message.to_string(),
-                        );
+                match event {
+                    MonitorEvent::ReplayDone { message, is_error } => {
+                        if *is_error {
+                            crate::services::operation_log::notify_error(
+                                window,
+                                cx,
+                                message.to_string(),
+                            );
+                        } else {
+                            crate::services::operation_log::notify_success(
+                                window,
+                                cx,
+                                message.to_string(),
+                            );
+                        }
                     }
+                    MonitorEvent::CaInstallDone { local, remote, error } => {
+                        match error {
+                            None => crate::services::operation_log::notify_success(
+                                window,
+                                cx,
+                                format!(
+                                    "CA 证书已导出到本地 {} 并导入设备 {remote}；请在设备「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」中选择 Download 里的同名文件完成安装",
+                                    local.display()
+                                ),
+                            ),
+                            Some(err) => crate::services::operation_log::notify_error(
+                                window,
+                                cx,
+                                err.to_string(),
+                            ),
+                        }
+                    }
+                    MonitorEvent::Changed => {}
                 }
                 this.rebuild_visible(cx);
             },
@@ -330,6 +355,7 @@ impl NetworkMonitorView {
         CaptureFilter {
             keyword: self.filter_input.read(cx).value().trim().to_string(),
             kind: self.kind_filter,
+            hide_mqtt_heartbeat: self.hide_mqtt_heartbeat,
             decrypt: self.decrypt_filter,
             time_start,
             time_end: None,
@@ -403,10 +429,21 @@ impl NetworkMonitorView {
     }
 
     /// CA 安装引导对话框（总指令 5.4：设备安装引导；同步回调打开，KI-019）。
+    /// 用户 2026-12-25 调整：确认后先导出 CA 到本地下载目录，再自动
+    /// `adb push` 到设备固定目录 /sdcard/Download，无需用户再手动上传。
     fn show_ca_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else {
+            crate::services::operation_log::notify_warn(
+                window,
+                cx,
+                "没有可用的在线设备，无法把 CA 证书导入设备",
+            );
+            return;
+        };
         let service = self.service.clone();
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let service = service.clone();
+            let serial = serial.clone();
             alert
                 .title("安装 CA 证书（HTTPS 解密前提）")
                 .width(px(560.))
@@ -414,33 +451,23 @@ impl NetworkMonitorView {
                     "Android 7+ 应用默认不信任用户安装的 CA：本工具解密的 HTTPS 仅对 \
                      targetSdk<24 或显式信任用户 CA 的应用有效；生产应用大多无法解密，\
                      此时仅记录隧道元数据（目标/SNI/时长）。\n\n\
-                     安装步骤：\n\
-                     1. 点击「导出 CA 证书」保存 adb-desk-ca.crt；\n\
-                     2. 传到设备（可用文件管理页上传到 /sdcard/Download）；\n\
-                     3. 设备「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」选择该文件；\n\
+                     点击下方按钮将自动：\n\
+                     1. 导出 CA 证书到本地下载目录 adb-desk-ca.crt；\n\
+                     2. 导入到设备固定目录 /sdcard/Download/adb-desk-ca.crt；\n\
+                     3. 在设备「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」中选择 \
+                     Download 里的 adb-desk-ca.crt；\n\
                      4. 确认系统警告后完成安装。\n\n\
                      本 CA 仅在本机生成与使用，私钥不会离开这台电脑；\
                      卸载入口：设置 → 安全 → 加密与凭据 → 信任的凭据 → 用户。",
                 )
                 .show_cancel(true)
-                .ok_text("导出 CA 证书")
-                .on_ok(move |_, window, cx| {
-                    // 导出到默认目录（或下载目录），成功弹通知
-                    let dir = default_start_dir();
-                    let dest = dir.join(format!("adb-desk-ca-{}.crt", now_unix_secs()));
-                    let result = service.read(cx).export_ca_cert(&dest);
-                    match result {
-                        Ok(()) => crate::services::operation_log::notify_success(
-                            window,
-                            cx,
-                            format!("CA 证书已导出：{}", dest.display()),
-                        ),
-                        Err(err) => crate::services::operation_log::notify_error(
-                            window,
-                            cx,
-                            format!("导出 CA 证书失败：{err}"),
-                        ),
-                    }
+                .ok_text("导出并导入到设备")
+                .on_ok(move |_, _window, cx| {
+                    // 本地固定文件名（覆盖旧的同源 CA，避免下载目录堆积多份）
+                    let dest = default_start_dir().join("adb-desk-ca.crt");
+                    service.update(cx, |svc, cx| {
+                        svc.install_ca_cert(serial.clone(), dest, cx);
+                    });
                     true
                 })
         });
@@ -587,6 +614,12 @@ impl NetworkMonitorView {
 
     fn set_decrypt_filter(&mut self, decrypt: Option<DecryptStatus>, cx: &mut Context<Self>) {
         self.decrypt_filter = decrypt;
+        self.rebuild_visible(cx);
+    }
+
+    /// 切换「隐藏 MQTT 心跳包」开关（用户 2026-12-25）：过滤缓存列表即时生效。
+    fn set_hide_mqtt_heartbeat(&mut self, hide: bool, cx: &mut Context<Self>) {
+        self.hide_mqtt_heartbeat = hide;
         self.rebuild_visible(cx);
     }
 
@@ -768,7 +801,7 @@ impl Render for NetworkMonitorView {
                         .small()
                         .icon(IconName::ShieldCheck)
                         .label("CA 证书")
-                        .tooltip("HTTPS 解密前提：导出 CA 并按引导安装到设备")
+                        .tooltip("HTTPS 解密前提：导出 CA 到本地并自动导入设备 /sdcard/Download")
                         .on_click(move |_, window, cx| {
                             let _ = weak_ca.update(cx, |view, cx| view.show_ca_guide(window, cx));
                         }),
@@ -894,9 +927,11 @@ impl Render for NetworkMonitorView {
         let weak_kind = weak.clone();
         let weak_decrypt = weak.clone();
         let weak_time = weak.clone();
+        let weak_heartbeat = weak.clone();
         let kind_filter = self.kind_filter;
         let decrypt_filter = self.decrypt_filter;
         let time_range = self.time_range;
+        let hide_mqtt_heartbeat = self.hide_mqtt_heartbeat;
         let filter_row = h_flex()
             .w_full()
             .h(px(32.))
@@ -1013,6 +1048,20 @@ impl Render for NetworkMonitorView {
                             );
                         }
                         menu
+                    }),
+            )
+            // 隐藏 MQTT 心跳开关（默认开启，用户 2026-12-25）：
+            // 只过滤心跳 PINGREQ/PINGRESP，缓存与「全部缓存」导出不受影响
+            .child(
+                Switch::new("netmon-hide-mqtt-heartbeat")
+                    .small()
+                    .checked(hide_mqtt_heartbeat)
+                    .label("隐藏 MQTT 心跳")
+                    .tooltip("默认开启：过滤 MQTT 心跳包（PINGREQ / PINGRESP），关闭后显示")
+                    .on_change(move |checked, _, cx| {
+                        let _ = weak_heartbeat.update(cx, |view, cx| {
+                            view.set_hide_mqtt_heartbeat(*checked, cx);
+                        });
                     }),
             )
             .child(div().flex_1())

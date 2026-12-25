@@ -20,10 +20,10 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, Hsla,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, list, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, Hsla, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement as _,
+    PathPromptOptions, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, WeakEntity, Window, div, img, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -40,6 +40,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::apk::{humanize_apk_path, AppDetail, ForegroundApp, PackageInfo, PackageScope};
+use crate::domain::apk_icon::IconFormat;
 use crate::services::app_service::{is_apk_file, ApkManagerService};
 use crate::services::transfer::TransferCenter;
 use crate::ui::root::Root;
@@ -89,8 +90,19 @@ pub struct AppsView {
     /// 进行中的操作描述（状态栏显示，如"正在安装…"）
     busy_text: Option<SharedString>,
 
+    /// 真实应用图标缓存（包名 → 预解码 RenderImage，用户 2026-12-25）。
+    /// 提取失败或无光栅图标（自适应 XML 等）不进此表，UI 继续用兜底图标。
+    icons: std::collections::HashMap<String, std::sync::Arc<RenderImage>>,
+    /// 已尝试提取但失败/无可用图标的包名（避免重复请求设备）
+    icon_failed: std::collections::HashSet<String>,
+    /// 图标加载代际号：刷新/切设备时递增，过期任务结果丢弃并释放纹理
+    icon_generation: u64,
+
     _subs: Vec<Subscription>,
 }
+
+/// 图标提取并发工作线程数（每个线程顺序请求设备，避免并发过多 adb 进程）。
+const ICON_WORKERS: usize = 3;
 
 impl AppsView {
     /// 创建页面（Root 在 set_module 事件上下文懒创建，KI-012）。
@@ -125,6 +137,9 @@ impl AppsView {
             detail_error: None,
             export_dir,
             busy_text: None,
+            icons: std::collections::HashMap::new(),
+            icon_failed: std::collections::HashSet::new(),
+            icon_generation: 0,
             _subs: Vec::new(),
         };
 
@@ -154,7 +169,114 @@ impl AppsView {
             self.serial = serial;
             self.selected = None;
             self.detail = None;
+            // 切设备：旧设备图标全部释放（drop_image 回收纹理）并作废旧任务
+            self.clear_icons(cx);
             self.reload(cx);
+        }
+    }
+
+    /// 释放全部图标缓存纹理（切设备/无设备时调用）。
+    fn clear_icons(&mut self, cx: &mut Context<Self>) {
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        for (_, render) in self.icons.drain() {
+            cx.drop_image(render, None);
+        }
+        self.icon_failed.clear();
+    }
+
+    /// 为当前列表缺失的包并发提取真实图标（每条 adb 命令只读少量字节，
+    /// 不整包下载 APK；结果按代际号校验，过期即丢弃并释放纹理）。
+    fn start_icon_loading(&mut self, cx: &mut Context<Self>) {
+        let Some(serial) = self.serial.clone() else { return };
+        let generation = self.icon_generation;
+        let service = self.service.clone();
+        let svg_renderer = cx.svg_renderer();
+        let pending: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|p| !self.icons.contains_key(&p.package) && !self.icon_failed.contains(&p.package))
+            .map(|p| p.package.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let workers = ICON_WORKERS.min(pending.len());
+        for worker in 0..workers {
+            let pkgs: Vec<String> = pending
+                .iter()
+                .skip(worker)
+                .step_by(ICON_WORKERS)
+                .cloned()
+                .collect();
+            let service = service.clone();
+            let serial = serial.clone();
+            let renderer = svg_renderer.clone();
+            cx.spawn(async move |this, cx| {
+                for pkg in pkgs {
+                    // 代际/设备已变或页面已释放 → 停止后续请求
+                    let alive = this
+                        .update(cx, |view, _cx| {
+                            view.icon_generation == generation
+                                && view.serial.as_deref() == Some(serial.as_str())
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                    let icon = match service.app_icon(&serial, &pkg).await {
+                        Ok(Some(icon)) => {
+                            let renderer = renderer.clone();
+                            let decoded = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let format = match icon.format {
+                                        IconFormat::Png => ImageFormat::Png,
+                                        IconFormat::Webp => ImageFormat::Webp,
+                                        IconFormat::Jpeg => ImageFormat::Jpeg,
+                                    };
+                                    Image::from_bytes(format, icon.bytes)
+                                        .to_image_data(renderer)
+                                        .map_err(|err| format!("图标解码失败：{err}"))
+                                })
+                                .await;
+                            match decoded {
+                                Ok(render) => Some(render),
+                                Err(err) => {
+                                    tracing::debug!("应用图标解码失败（{pkg}）：{err}");
+                                    None
+                                }
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(err) => {
+                            tracing::debug!("提取应用图标失败（{pkg}）：{err}");
+                            None
+                        }
+                    };
+                    let _ = this.update(cx, |view, cx| {
+                        let stale = view.icon_generation != generation
+                            || view.serial.as_deref() != Some(serial.as_str());
+                        if stale {
+                            // 过期结果：释放刚解码的位图纹理
+                            if let Some(render) = icon {
+                                cx.drop_image(render, None);
+                            }
+                            return;
+                        }
+                        match icon {
+                            Some(render) => {
+                                view.icons.insert(pkg.clone(), render);
+                            }
+                            None => {
+                                view.icon_failed.insert(pkg.clone());
+                            }
+                        }
+                        cx.notify();
+                    });
+                    // 代际已变时下一轮顶部检查会 break
+                }
+            })
+            .detach();
         }
     }
 
@@ -162,10 +284,13 @@ impl AppsView {
 
     /// 重新加载应用列表（一次 pm list + 一次 ps -A 填 PID；按需加载不轮询）。
     fn reload(&mut self, cx: &mut Context<Self>) {
+        // 作废旧图标任务（同设备刷新保留已成功图标，仅补缺失项）
+        self.icon_generation = self.icon_generation.wrapping_add(1);
         let Some(serial) = self.serial.clone() else {
             self.error = Some("没有可用的在线设备，请先在设备管理页连接设备。".into());
             self.packages.clear();
             self.foreground = None;
+            self.clear_icons(cx);
             self.sync_list_count(cx);
             return;
         };
@@ -224,7 +349,27 @@ impl AppsView {
                 // 勾选项同步清理（卸载/刷新后不存在的包名移除）
                 view.checked
                     .retain(|name| view.packages.iter().any(|p| &p.package == name));
+                // 已卸载应用的图标纹理回收（不再驻留）
+                let keep: std::collections::HashSet<String> = view
+                    .packages
+                    .iter()
+                    .map(|p| p.package.clone())
+                    .collect();
+                let removed: Vec<String> = view
+                    .icons
+                    .keys()
+                    .filter(|name| !keep.contains(*name))
+                    .cloned()
+                    .collect();
+                for name in removed {
+                    if let Some(render) = view.icons.remove(&name) {
+                        cx.drop_image(render, None);
+                    }
+                }
+                view.icon_failed.retain(|name| keep.contains(name));
                 view.sync_list_count(cx);
+                // 列表就绪后并发提取真实图标（缺失/未失败项）
+                view.start_icon_loading(cx);
             });
         })
         .detach();
@@ -1123,11 +1268,14 @@ impl Render for AppsView {
         let list_pane = {
             let weak_rows = weak.clone();
             let checked = self.checked.clone();
+            // 真实图标快照（渲染期只读；Arc 克隆廉价）
+            let icons_snapshot = self.icons.clone();
             let app_list = list(self.list_state.clone(), move |ix, _window, _cx| {
                 let Some(pkg) = rows.get(ix) else {
                     return div().into_any_element();
                 };
                 let name = pkg.package.clone();
+                let icon = icons_snapshot.get(&name).cloned();
                 let is_selected = selected.as_deref() == Some(name.as_str());
                 let is_checked = checked.contains(&name);
                 let click_weak = weak_rows.clone();
@@ -1180,19 +1328,33 @@ impl Render for AppsView {
                             }),
                     )
                     .child(
-                        Icon::new(if pkg.disabled {
-                            IconName::Ban
-                        } else if pkg.is_system {
-                            IconName::Shield
-                        } else {
-                            IconName::AppWindow
-                        })
-                        .small()
-                        .text_color(if pkg.disabled || pkg.is_system {
-                            muted_fg
-                        } else {
-                            success
-                        }),
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match icon {
+                                // 真实图标（后台提取并预解码，失败/自适应 XML 时走兜底）
+                                Some(render) => img(render)
+                                    .size(px(18.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element(),
+                                None => Icon::new(if pkg.disabled {
+                                    IconName::Ban
+                                } else if pkg.is_system {
+                                    IconName::Shield
+                                } else {
+                                    IconName::AppWindow
+                                })
+                                .small()
+                                .text_color(if pkg.disabled || pkg.is_system {
+                                    muted_fg
+                                } else {
+                                    success
+                                })
+                                .into_any_element(),
+                            }),
                     )
                     .child(
                         Label::new(name)

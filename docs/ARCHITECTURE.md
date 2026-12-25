@@ -60,11 +60,12 @@ ADB_Desk/
             │   ├── log.rs           # LogEntry/LogLevel + threadtime 解析 + LineFramer（终端页复用）+ ps 解析
             │   ├── log_filter.rs    # LogFilter 多维过滤（regex 可选，D-017）
             │   ├── apk.rs           # PackageInfo/AppDetail + pm list/ps/pm path/dumpsys 解析 + 路径可读化
+            │   ├── apk_icon.rs      # 应用真实图标提取纯解析（D-056）：ZIP EOCD/中央目录/本地头 + store/deflate 解压 + 二进制 AXML 清单 android:icon + resources.arsc 多密度候选/别名解析 + IconFormat 魔数识别
             │   ├── device_info.rs   # 电池/内存/存储(df/stat-f)/屏幕/刷新率/网络/进程/磁盘扇区(diskstats)解析（第六阶段）
             │   ├── capture.rs       # 截图/录屏文件名生成（非法字符替换+紧凑时间戳）+ PNG 魔数 + MP4 moov 完整性检测 + 录屏失败中文解释（第七阶段）
             │   ├── scrcpy.rs        # ScrcpyParams/build_args argv 组装 + window_title（优雅停止窗口查找共用）+ parse_scrcpy_version（第八阶段）
             │   ├── api_debug.rs     # HttpMethod/AuthKind/BodyKind/ApiRequest 模型 + URL 组装/认证头/base64/Body 四形态编码/JSON 保序美化/敏感头脱敏/Cookie 罐/环境变量替换/HAR 导出（第十阶段）
-            │   ├── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ ChunkedDecoder/decode_http_body（chunked/gzip/charset 解码，返工 R1）+ decode_url_for_display/split_query_params（URL 显示解码，返工 R2）+ mask_capture_headers 脱敏 + CaptureFilter 六维过滤 + export_json_diagnostic/export_capture_har（第十一阶段）
+            │   ├── net_capture.rs   # CaptureRecord 统一模型（Http/Tls/Mqtt，serde 标签枚举）+ DecryptStatus 七分类 + CaptureMode（代理/抓包）+ httparse 头解析 + rebuild_url（保留非标端口）+ ChunkedDecoder/decode_http_body（chunked/gzip/charset 解码，返工 R1）+ decode_url_for_display/split_query_params（URL 显示解码，返工 R2）+ mask_capture_headers 脱敏 + CaptureFilter 多维过滤（含 D-056 隐藏 MQTT 心跳开关）+ export_json_diagnostic/export_capture_har（第十一阶段）
             │   ├── pcap.rs          # pcap 流增量解析（大小端 magic/Ethernet/RawIP/SLL/Null 链路层/IPv4/TCP 段；污染流如实计数，M4）
             │   ├── tcp_stream.rs    # TCP 流重组（五元组 FlowKey 规范化/中途接入任意基准 seq/乱序缓存连锁冲刷/重传去重/seq 回绕/方向判定 SYN 权威+首见载荷启发/有界，M4）
             │   ├── mqtt.rs          # MQTT 14 类报文增量解析（粘包/分片/remaining length 变长/中途接入重同步/CONNECT 凭据字段刻意不落记录，M3）

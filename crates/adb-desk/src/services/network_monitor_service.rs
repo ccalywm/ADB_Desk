@@ -44,6 +44,10 @@ const REPLAY_READ_CHUNK: usize = 256 * 1024;
 /// channel 容量（满则代理线程 send_blocking 阻塞 = 背压）。
 const CHANNEL_CAPACITY: usize = 512;
 
+/// CA 证书在设备端的固定文件路径（用户 2026-12-25 指定：直接导入
+/// `/sdcard/Download`，无需用户再手动传文件）。
+pub const CA_REMOTE_PATH: &str = "/sdcard/Download/adb-desk-ca.crt";
+
 /// 监控模式（总指令 5.3 双模式；UI 启动前选择）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorMode {
@@ -113,6 +117,14 @@ pub enum MonitorEvent {
     ReplayDone {
         message: SharedString,
         is_error: bool,
+    },
+    /// CA 证书导出到本地并推送到设备 /sdcard/Download 完成（用户 2026-12-25）。
+    /// error = None 表示本地导出与设备推送都成功；Some 时 error 为中文原因
+    /// （本地导出失败时 local 可能未生成，提示按阶段区分由 error 文本承载）。
+    CaInstallDone {
+        local: std::path::PathBuf,
+        remote: String,
+        error: Option<String>,
     },
 }
 
@@ -821,10 +833,53 @@ impl NetworkMonitorService {
         Ok(ca)
     }
 
-    /// 导出 CA 证书到指定路径（用户选择，供设备安装）。
-    pub fn export_ca_cert(&self, dest: &std::path::Path) -> Result<(), String> {
-        let ca = self.ca.as_ref().ok_or_else(|| "CA 尚未初始化".to_string())?;
-        std::fs::write(dest, ca.ca_cert_pem().as_bytes()).map_err(|err| err.to_string())
+    /// 导出 CA 证书到本地并自动推送到设备固定目录 `/sdcard/Download`
+    /// （用户 2026-12-25 需求：无需再手动经文件管理上传）。
+    /// 流程：确保 CA 已生成/加载 → 写本地文件 → 异步 `adb push` 到
+    /// `CA_REMOTE_PATH` → 发出 `MonitorEvent::CaInstallDone` 由 UI 通知。
+    /// CA 未初始化也会先生成（无需先启动监控）。
+    pub fn install_ca_cert(
+        &mut self,
+        serial: String,
+        local_dest: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let export_result = (|| -> Result<(), String> {
+            let ca = self.ensure_ca()?;
+            if let Some(parent) = local_dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|err| format!("创建本地导出目录失败：{err}"))?;
+                }
+            }
+            std::fs::write(&local_dest, ca.ca_cert_pem().as_bytes())
+                .map_err(|err| format!("写入本地 CA 证书失败：{err}"))
+        })();
+        if let Err(err) = export_result {
+            cx.emit(MonitorEvent::CaInstallDone {
+                local: local_dest,
+                remote: CA_REMOTE_PATH.to_string(),
+                error: Some(err),
+            });
+            return;
+        }
+        let adb = self.adb.clone();
+        cx.spawn(async move |this, cx| {
+            let local_str = local_dest.to_string_lossy().to_string();
+            let push_result = adb
+                .run_for_device(&serial, &["push", &local_str, CA_REMOTE_PATH])
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("推送 CA 证书到设备失败：{err}"));
+            let _ = this.update(cx, |_svc, cx| {
+                cx.emit(MonitorEvent::CaInstallDone {
+                    local: local_dest,
+                    remote: CA_REMOTE_PATH.to_string(),
+                    error: push_result.err(),
+                });
+            });
+        })
+        .detach();
     }
 
     // ---- Root 能力探测（M4 用；本阶段仅探测展示，D-033 不改防火墙）----

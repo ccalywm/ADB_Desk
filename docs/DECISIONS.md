@@ -1677,4 +1677,65 @@
     起点 402：右移 40 → 136、左移 40 → 56、越界钳制到 60/300、耗时列 160、
     大小列 56）。
 - **影响：** `ui/pages/network_monitor.rs`、PROGRESS；`cargo test` 286/286，
-  `cargo build --offline` 零 rustc 警告；界面拖拽效果由用户验证。
+  `cargo build --offline` 零 rustc 警告；用户 2026-12-25 反馈**界面验证通过**。
+
+## D-056 网络监控 MQTT 心跳开关、CA 证书自动导入设备、应用列表真实图标
+
+- **日期：** 2026-12-25（用户反馈 D-055 验证通过后提出三项新需求）
+- **1. 网络监控隐藏 MQTT 心跳开关（默认开启）：**
+  - `domain/net_capture.rs` 的 `CaptureFilter` 新增 `hide_mqtt_heartbeat: bool`
+    （domain 默认 `false` 保持既有单测；UI 初始化 `true`）；
+  - `matches()` 对 MQTT 记录在开关开启时过滤 `MqttPacketType::Pingreq` /
+    `Pingresp`；普通 PUBLISH 与 HTTP/TLS 不受影响；
+  - UI 过滤行新增 `Switch`（`netmon-hide-mqtt-heartbeat`，label「隐藏 MQTT 心跳」，
+    tooltip 说明默认开启），切换即时 `rebuild_visible`；只影响列表过滤与
+    「导出当前可见」，「导出全部缓存」仍包含心跳，缓存与 pcap 回放不丢数据。
+- **2. CA 证书改为导出本地后自动导入设备 `/sdcard/Download`：**
+  - 用户明确设备端固定目录 `/sdcard/Download`，无需再手动上传；
+  - `services/network_monitor_service.rs` 新增常量 `CA_REMOTE_PATH =
+    /sdcard/Download/adb-desk-ca.crt` 与 `install_ca_cert(serial, local_dest, cx)`：
+    先 `ensure_ca()`（未启动监控也可用）→ 本地写 `adb-desk-ca.crt`（下载目录）
+    → 异步 `AdbService.run_for_device(serial, &["push", local, CA_REMOTE_PATH])`
+    → 发出新增事件 `MonitorEvent::CaInstallDone { local, remote, error }`；
+  - 删除原仅导出本地的 `export_ca_cert`；引导对话框文案改为自动流程（本地导出 →
+    推送 `/sdcard/Download/adb-desk-ca.crt` → 设备设置里从 Download 选同名文件
+    安装），按钮文案「导出并导入到设备」；无在线设备时直接提示不弹框；
+  - UI 订阅 `CaInstallDone` 弹成功/失败通知（失败保留中文原因）；成功通知
+    包含本地与设备路径及安装入口提示。
+- **3. 应用列表真实图标（无图标/失败回落现有兜底）：**
+  - 约束：不新增运行时依赖（`flate2` 已在运行时依赖中；不引入 aapt/zip）、
+    不整包下载 APK（避免每应用几十 MB 传输）、解析失败不得阻断列表；
+  - 新增纯解析模块 `domain/apk_icon.rs`：
+    - ZIP：`find_eocd`（尾部 64KB 找 EOCD）、`parse_central_directory`、
+      `local_entry_data_offset`/`local_entry_payload`、`decompress_entry`
+      （store/deflate，输出上限防膨胀）；不支持 ZIP64/加密等 → 返回 None；
+    - 二进制 AndroidManifest（AXML）：解析字符串池（UTF-8/UTF-16）+ 资源映射 +
+      StartElement，取 `<application android:icon>`（缺失回退 `<activity>` /
+      `<activity-alias>`），支持 TYPE_STRING 路径与 TYPE_REFERENCE（含 0x07
+      dynamic reference）；
+    - resources.arsc（ResTable）：按资源 ID 遍历匹配 package/type 的所有配置
+      条目（处理标准 offsets、FLAG_SPARSE、FLAG_OFFSET16），解析简单条目
+      STRING 路径 / REFERENCE 别名递归（≤4 层），收集候选后过滤光栅扩展名
+      （跳过 `.xml`、`.9.png`）并按密度从高到低排序（anydpi/nodpi
+      最低），得到高密度 PNG/WebP/JPEG 候选路径；
+    - `IconFormat`（Png/Webp/Jpeg）按扩展名/魔数识别。
+  - `services/app_service.rs` 新增 `app_icon(serial, package) -> Result<Option<AppIcon>, AppError>`：
+    `pm path` 取 base.apk → `exec-out tail -c 65536` 找 EOCD → `exec-out dd`
+    块对齐（4096）读中央目录/条目（二进制安全、只读少量字节）→ 按需解压
+    AndroidManifest.xml / resources.arsc / 命中图标条目；解析失败返回 Ok(None)。
+    大小上限：CD 8MB、Manifest 4MB、arsc 24MB、图标 4MB、单条目压缩 32MB。
+  - `ui/pages/apps.rs`：图标缓存 `icons: HashMap<包名, Arc<RenderImage>>` +
+    `icon_failed`（避免重复重试）+ `icon_generation`（刷新/切设备作废旧任务）；
+    列表加载完成后 3 个并发 worker 顺序请求（避免并发过多 adb 进程），后台
+    执行器用 `Image::to_image_data()` 预解码（不阻塞 UI、无闪烁），每张图标
+    完成即 `cx.notify()` 渐进出现；切设备 `clear_icons`、列表刷新清理已卸载
+    应用图标并用 `cx.drop_image` 回收纹理；渲染用 `img(Arc<RenderImage>)`
+    18px 容器，未就绪/失败/自适应 XML 图标继续用原 `IconName::AppWindow/
+    Shield/Ban` 兜底；行高保持 30px。
+  - 已知边界：仅提供 adaptive/vector XML 图标（无任何光栅 mipmap 候选）的
+    应用会走兜底图标；不支持的压缩/ZIP64/解析失败同样兜底。
+- **测试/验证：** 新增 4 个 domain 单测（ZIP 尾部/中央目录/本地头/解压、
+  AXML 图标资源引用与字符串路径、ARSC 多密度挑选/跳过 XML/资源别名、
+  IconFormat 识别/过滤）+ MQTT 心跳过滤断言，总 290/290 通过；
+  `cargo build --offline` 零 rustc 警告；`cargo clippy --offline --all-targets`
+  23 bin / 38 test 与基线一致。界面与真机（含不同设备/系统应用）由用户验证。
