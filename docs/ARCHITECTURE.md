@@ -762,6 +762,11 @@ RootCapturePipeline（domain/root_capture.rs，纯字节变换零 gpui）：
         → 记录 protocol_port（收到响应的桌面监听端口）
   → 结果经 update_in 回投页面：代际号不符则丢弃；更新列表/状态/勾选集合（仅保留可操作设备）
   → operation_log 记录扫描开始与结果（只读发现不弹危险确认）
+  → 渲染期应用分组/过滤/排序（纯函数，D-050）：
+      classify_group（全部/普通病区/手术病区/ICU 病区/养老系统/其他，养老按 26666 端口区分）
+      → device_matches_filter（IP/名称/类型，忽略大小写）
+      → select_visible_devices（非 Android 排底部，组内保持发现顺序）
+      → TabBar 分组 + 过滤输入框（InputEvent::Change 重渲染，不重新发起发现）
 
 用户点击行内「打开 ADB」或批量条「打开 ADB（N）」
   → AlertDialog Danger 二次确认（回显目标名称/类型/IP/UDP 端口/MAC 与全部参数；非 Android 灰显跳过）

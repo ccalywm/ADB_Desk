@@ -18,6 +18,13 @@
 //   的类型外均为 Android，pda 也是 Android）；
 // - 批量选择：复选框多选 + 全选/清空 + 已选台数 + 已跳过非 Android 台数提示
 //   （复用应用管理页批量卸载的交互模式）；
+// - 分组 Tab（用户 2026-12-25 确认按病区/系统）：全部（默认）/ 普通病区 /
+//   手术病区 / ICU 病区 / 养老系统 / 其他；nurse/duty 归普通病区，养老 host
+//   按 26666 端口区分；
+// - 过滤输入框：按 IP / 设备名称 / 设备类型（中文名与原始 device_type）
+//   过滤当前分组列表，忽略大小写；Tab 数量随过滤词联动；
+// - 非 Android 设备排到底部（组内保持发现顺序稳定）；全选/取消全选仅作用于
+//   当前可见列表的可操作 Android 设备；
 // - 能力边界与风险常驻提示（合规约束）。
 //
 // N2 范围（打开 ADB OPEN_ADB + 自动连接，单个 + 批量）：
@@ -49,10 +56,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::AlertDialog;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     h_flex, v_flex,
@@ -60,7 +68,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::device::DeviceState;
-use crate::domain::udp_rescue::{adb_connect_addr, DiscoveredDevice};
+use crate::domain::udp_rescue::{
+    DiscoveredDevice, DeviceGroup, adb_connect_addr, device_matches_filter, select_visible_devices,
+};
 use crate::services::adb::{AdbError, AdbService, CONNECT_TIMEOUT_SECS, connect_failure_explain};
 use crate::services::device_discovery::{
     BATCH_DEVICE_INTERVAL, DEFAULT_COLLECT_WINDOW, DeviceDiscoveryService, OPEN_ADB_ATTEMPT_WAIT,
@@ -194,6 +204,10 @@ pub struct DeviceDiscoveryView {
     op_status: HashMap<String, DeviceOpenState>,
     /// 可选单播目标 IP（留空 = 受限广播 255.255.255.255）
     ip_input: Entity<InputState>,
+    /// 当前分组 Tab（None = 全部，默认选中；其余按病区/系统分组）
+    active_group: Option<DeviceGroup>,
+    /// 设备过滤输入框（按 IP / 设备名称 / 设备类型过滤当前分组列表）
+    filter_input: Entity<InputState>,
     /// 最近一次状态提示（中文）
     status: Option<SharedString>,
     /// 最近一次错误（中文，保留原始错误）
@@ -215,6 +229,10 @@ impl DeviceDiscoveryView {
             InputState::new(window, cx)
                 .placeholder("指定设备 IP（可选，留空=广播发现）")
         });
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("按 IP / 设备名称 / 设备类型过滤…")
+        });
         let mut view = Self {
             service: DeviceDiscoveryService::new(),
             adb,
@@ -230,6 +248,8 @@ impl DeviceDiscoveryView {
             op_progress: None,
             op_status: HashMap::new(),
             ip_input,
+            active_group: None,
+            filter_input: filter_input.clone(),
             status: None,
             error: None,
             _subs: Vec::new(),
@@ -239,6 +259,16 @@ impl DeviceDiscoveryView {
             .push(cx.subscribe(&devices, |_, _, _event: &DeviceServiceEvent, cx| {
                 cx.notify();
             }));
+        // 过滤输入 → 重渲染（过滤在渲染时应用，不重新发起发现）
+        view._subs.push(cx.subscribe_in(
+            &filter_input,
+            window,
+            |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         view
     }
 
@@ -399,16 +429,23 @@ impl DeviceDiscoveryView {
         cx.notify();
     }
 
-    /// 全选/清空可操作设备（灰显的非 Android 设备自动跳过，D-043）。
-    fn set_checked_all(&mut self, select_all: bool, cx: &mut Context<Self>) {
-        self.checked.clear();
-        if select_all {
-            for device in &self.discovered {
-                if device.is_operable() {
-                    self.checked.insert(device.dedup_key());
-                }
+    /// 勾选/取消勾选当前可见列表（分组 Tab + 过滤后）的可操作设备；
+    /// 非 Android 设备不可勾选（D-043）。已勾选但被当前 Tab/过滤隐藏的
+    /// 设备保持原勾选状态不变。
+    fn set_visible_checked(&mut self, keys: Vec<String>, select: bool, cx: &mut Context<Self>) {
+        for key in keys {
+            if select {
+                self.checked.insert(key);
+            } else {
+                self.checked.remove(&key);
             }
         }
+        cx.notify();
+    }
+
+    /// 清空全部勾选（含被当前 Tab/过滤隐藏的已选设备）。
+    fn clear_checked(&mut self, cx: &mut Context<Self>) {
+        self.checked.clear();
         cx.notify();
     }
 
@@ -925,10 +962,54 @@ impl Render for DeviceDiscoveryView {
         let status = self.status.clone();
         let error = self.error.clone();
         let discovered = self.discovered.clone();
-        let operable_count = discovered.iter().filter(|d| d.is_operable()).count();
-        let non_android_count = discovered.len() - operable_count;
+        let active_group = self.active_group;
+        let query = self.filter_input.read(cx).value().to_string();
+
+        // 分组 Tab：第一个固定为「全部」并默认选中；其余按病区/系统分组
+        let group_tabs: Vec<(Option<DeviceGroup>, &'static str)> = vec![
+            (None, "全部"),
+            (Some(DeviceGroup::General), DeviceGroup::General.label()),
+            (Some(DeviceGroup::Surgery), DeviceGroup::Surgery.label()),
+            (Some(DeviceGroup::Icu), DeviceGroup::Icu.label()),
+            (Some(DeviceGroup::Elderly), DeviceGroup::Elderly.label()),
+            (Some(DeviceGroup::Other), DeviceGroup::Other.label()),
+        ];
+        let selected_tab = group_tabs
+            .iter()
+            .position(|(group, _)| *group == active_group)
+            .unwrap_or(0);
+        // Tab 数量随当前过滤词联动（显示该分组下匹配过滤词的设备台数）
+        let tab_labels: Vec<String> = group_tabs
+            .iter()
+            .map(|(group, name)| {
+                let count = discovered
+                    .iter()
+                    .filter(|device| group.is_none_or(|g| device.group() == g))
+                    .filter(|device| device_matches_filter(device, &query))
+                    .count();
+                format!("{name}（{count}）")
+            })
+            .collect();
+
+        // 当前可见列表：分组 + 过滤词筛选，非 Android 设备排到底部（组内稳定）
+        let visible: Vec<DiscoveredDevice> =
+            select_visible_devices(&discovered, active_group, &query)
+                .into_iter()
+                .cloned()
+                .collect();
+        let visible_total = visible.len();
+        let operable_count = visible.iter().filter(|d| d.is_operable()).count();
+        let non_android_count = visible_total - operable_count;
+        let visible_operable_keys: Vec<String> = visible
+            .iter()
+            .filter(|d| d.is_operable())
+            .map(|d| d.dedup_key())
+            .collect();
         let checked_count = self.checked.len();
-        let all_checked = operable_count > 0 && checked_count == operable_count;
+        let all_checked = !visible_operable_keys.is_empty()
+            && visible_operable_keys
+                .iter()
+                .all(|key| self.checked.contains(key));
 
         // ---------- 顶部：标题 + 操作 ----------
         let weak_start = weak.clone();
@@ -1048,17 +1129,44 @@ impl Render for DeviceDiscoveryView {
                     }),
             );
 
-        // ---------- 批量选择条（复用应用管理页批量卸载交互模式） ----------
+        // ---------- 分组 Tab + 过滤输入（设备非空时显示；第一个 Tab「全部」默认） ----------
+        let filter_bar = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(
+                div().flex_1().min_w_0().child(
+                    TabBar::new("discovery-group-tabs")
+                        .selected_index(selected_tab)
+                        .children(group_tabs.iter().enumerate().map(|(ix, (group, _))| {
+                            let weak_tab = weak.clone();
+                            let group = *group;
+                            let label = tab_labels[ix].clone();
+                            Tab::new().label(label).on_click(move |_, _, cx| {
+                                let _ = weak_tab.update(cx, |view, cx| {
+                                    view.active_group = group;
+                                    cx.notify();
+                                });
+                            })
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(280.))
+                    .flex_none()
+                    .child(Input::new(&self.filter_input).small().cleanable(true)),
+            );
+
+        // ---------- 批量选择条（复用应用管理页批量卸载交互模式；勾选作用于当前可见列表） ----------
         let batch_bar = h_flex()
             .w_full()
             .gap_2()
             .items_center()
             .child(
                 Label::new(format!(
-                    "共 {} 台 ｜ 可操作 {} 台 ｜ 非 Android {} 台",
-                    discovered.len(),
-                    operable_count,
-                    non_android_count
+                    "当前列表 {} 台 ｜ 可操作 {} 台 ｜ 非 Android {} 台",
+                    visible_total, operable_count, non_android_count
                 ))
                 .text_xs()
                 .text_color(muted_fg),
@@ -1066,6 +1174,7 @@ impl Render for DeviceDiscoveryView {
             .when(operable_count > 0, |this| {
                 let weak_all = weak.clone();
                 let weak_clear = weak.clone();
+                let visible_keys_for_all = visible_operable_keys.clone();
                 this.child(
                     Button::new("discovery-check-all")
                         .ghost()
@@ -1075,11 +1184,17 @@ impl Render for DeviceDiscoveryView {
                         } else {
                             IconName::Square
                         })
-                        .label(if all_checked { "取消全选" } else { "全选可操作设备" })
+                        .label(if all_checked {
+                            "取消全选当前列表"
+                        } else {
+                            "全选当前列表"
+                        })
+                        .tooltip("仅勾选当前分组 Tab 与过滤条件下的可操作 Android 设备")
                         .on_click(move |_, _, cx| {
                             let select = !all_checked;
+                            let keys = visible_keys_for_all.clone();
                             let _ = weak_all.update(cx, |view, cx| {
-                                view.set_checked_all(select, cx)
+                                view.set_visible_checked(keys, select, cx)
                             });
                         }),
                 )
@@ -1094,10 +1209,9 @@ impl Render for DeviceDiscoveryView {
                             .ghost()
                             .small()
                             .label("清空勾选")
+                            .tooltip("清空全部已勾选设备（含被当前分组/过滤隐藏的）")
                             .on_click(move |_, _, cx| {
-                                let _ = weak_clear.update(cx, |view, cx| {
-                                    view.set_checked_all(false, cx)
-                                });
+                                let _ = weak_clear.update(cx, |view, cx| view.clear_checked(cx));
                             }),
                     )
                     .when(!opening, |this| {
@@ -1175,8 +1289,37 @@ impl Render for DeviceDiscoveryView {
                     .text_color(muted_fg),
                 )
                 .into_any_element()
+        } else if visible.is_empty() {
+            // 已发现设备，但当前分组 Tab 或过滤词下无匹配：给出可操作提示
+            let active_tab_name = group_tabs
+                .get(selected_tab)
+                .map(|(_, name)| *name)
+                .unwrap_or("全部");
+            let detail = if query.trim().is_empty() {
+                format!(
+                    "「{active_tab_name}」分组下暂无设备：请切换上方分组 Tab 或重新开始发现。"
+                )
+            } else {
+                format!(
+                    "「{active_tab_name}」分组下没有匹配「{}」的设备：请清空或修改过滤关键词，或切换分组 Tab。",
+                    query.trim()
+                )
+            };
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(Icon::new(IconName::Radar).size_12().text_color(muted_fg))
+                .child(Label::new("当前条件下没有匹配的设备").text_lg())
+                .child(
+                    Label::new(detail)
+                        .text_sm()
+                        .text_color(muted_fg),
+                )
+                .into_any_element()
         } else {
-            let rows: Vec<gpui::AnyElement> = discovered
+            let rows: Vec<gpui::AnyElement> = visible
                 .iter()
                 .map(|device| {
                     let operable = device.is_operable();
@@ -1397,6 +1540,7 @@ impl Render for DeviceDiscoveryView {
             .child(header)
             .child(boundary_banner)
             .child(status_row)
+            .when(!discovered.is_empty(), |this| this.child(filter_bar))
             .when(!discovered.is_empty(), |this| this.child(batch_bar))
             .child(list_area)
     }

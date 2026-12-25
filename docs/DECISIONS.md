@@ -1468,3 +1468,46 @@
   `ui/pages/device_discovery.rs`、ARCHITECTURE.md / DEVELOPMENT_PLAN.md；
   单测 273/273（新增 2：domain 端口记录、service 双端口分别记录
   protocol_port；既有发现/N2 测试适配）。
+
+## D-050 设备发现页分组 Tab、过滤输入框与非 Android 排底
+
+- **日期：** 2026-12-25（用户确认 D-049 多端口修正「可以了」后提出：
+  「最好做个分组，以及过滤，分组使用 tab 分组，第一个默认显示所有，还需要
+  做个输入框根据 ip 或者设备名称类型过滤设备，并且把非安卓设备排序放到底部」）
+- **问题：** 设备数量多时列表难以按病区/系统查看与定位；非 Android 设备
+  混在列表中间影响 Android 设备操作；需要明确分组维度与重叠类型归属。
+- **决定：**
+  1. **分组维度（AskUserQuestion 与用户确认）**：按病区/系统分成 Tab：
+     `全部`（固定第一个、默认选中）/ `普通病区` / `手术病区` / `ICU 病区`
+     / `养老系统` / `其他`。`DeviceGroup` 枚举不含「全部」，UI 用
+     `active_group: Option<DeviceGroup>` 表示当前 Tab（`None` = 全部）。
+  2. **分组判定 `classify_group(device_type, protocol_port)`**：
+     - 收到响应的端口为养老系统端口（UDP 26666）→ 一律归「养老系统」
+       （含与普通病区同名同类型的 `host`，端口可区分）；
+     - 手术病区 `ss_*`（5 项）→ Surgery；ICU 病区 `icu_*`（4 项）→ Icu；
+     - 养老系统独有类型 `screen`、`bedhead` → Elderly；
+     - 普通病区已收录 19 项（含用户确认归入的 `nurse`、`duty` 以及 16666
+       端口的 `host`）→ General；
+     - 未收录/空类型 → Other（不丢弃设备）。
+     Tab 展示顺序：全部、普通病区、手术病区、ICU 病区、养老系统、其他；
+     Tab 标签带数量且随当前过滤词联动（`名称（匹配数）`）。
+  3. **过滤 `device_matches_filter(device, query)`**：匹配 IP（含片段）、
+     设备名称、原始 `device_type`、类型展示文案（「中文名（device_type）」），
+     忽略大小写与首尾空白；空查询恒匹配；过滤在渲染时应用，不重新发起发现
+     （沿用 apps.rs 搜索输入 `InputEvent::Change` → `cx.notify()` 模式）。
+  4. **非 Android 排底 `select_visible_devices(devices, group, query)`**：
+     先按分组与过滤词筛选，再 `sort_by_key(|d| !d.is_operable())`（稳定排序）
+     使 Android 在前、非 Android 在后，两组内部保持发现顺序。
+  5. **批量选择语义**：沿用 apps.rs「全选本页」先例——「全选当前列表 /
+     取消全选当前列表」仅作用于当前分组 + 过滤后可见的可操作 Android 设备；
+     已勾选但被分组/过滤隐藏的设备保持勾选；「清空勾选」清空全部；批量条
+     统计（当前列表 X 台 / 可操作 Y 台 / 非 Android Z 台 / 已跳过 Z 台）
+     按当前可见列表展示；底部批量按钮仍按全部已勾选设备执行并在确认框逐台
+     回显。当前条件下无匹配时给出空态提示（区分未发现设备）。
+- **原因：** 病区/系统分组贴合现场设备清单结构；端口优先区分养老 `host`；
+  过滤/排序为纯函数便于单测；保留隐藏勾选避免切 Tab 丢选择。
+- **影响：** `domain/udp_rescue.rs`（`DeviceGroup`、`classify_group`、
+  `device_matches_filter`、`select_visible_devices`、`DiscoveredDevice::group`
+  + 3 个单测）、`ui/pages/device_discovery.rs`（`TabBar/Tab` 分组、过滤输入框
+  及订阅、可见列表渲染/空态、批量条与全选逻辑）。单测 276/276（新增 3：
+  分组判定、过滤匹配、分组过滤与非安卓排底）。

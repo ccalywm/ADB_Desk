@@ -349,6 +349,129 @@ pub fn classify_platform(device_type: &str, chip_information: &str) -> PlatformK
     }
 }
 
+/// 设备所属病区/系统分组（用户 2026-12-25 确认按病区/系统 Tab 分组）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceGroup {
+    /// 普通病区（含用户确认归入的 nurse、duty 以及 16666 端口的 host）
+    General,
+    /// 手术病区（ss_*）
+    Surgery,
+    /// ICU 病区（icu_*；nurse/duty 已确认归普通病区）
+    Icu,
+    /// 养老系统（UDP 26666 设备 + screen/bedhead）
+    Elderly,
+    /// 其他（未收录/空设备类型）
+    Other,
+}
+
+impl DeviceGroup {
+    /// Tab 展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "普通病区",
+            Self::Surgery => "手术病区",
+            Self::Icu => "ICU 病区",
+            Self::Elderly => "养老系统",
+            Self::Other => "其他",
+        }
+    }
+}
+
+/// 手术病区设备类型（用户清单，全为 Android）。
+const SURGERY_TYPES: &[&str] = &["ss_host", "ss_guest", "ss_assist", "ss_state", "ss_bbs"];
+
+/// ICU 病区专属设备类型（nurse/duty 用户 2026-12-25 确认归普通病区）。
+const ICU_TYPES: &[&str] = &["icu_family", "icu_host", "icu_sickbed", "icu_guard"];
+
+/// 养老系统独有设备类型（host 与普通病区同名，靠 UDP 26666 端口区分，
+/// 故不列入本表；port=26666 的设备先于类型判定归入养老系统）。
+const ELDERLY_TYPES: &[&str] = &["screen", "bedhead"];
+
+/// 普通病区已收录设备类型（用户清单 19 项，含 host 与护士屏/值班分机）。
+const GENERAL_TYPES: &[&str] = &[
+    "doorway",
+    "nurse",
+    "host",
+    "apk_sickbed",
+    "bbs",
+    "guard",
+    "pda",
+    "mcu_doorway",
+    "apk_passageway",
+    "duty",
+    "slave",
+    "switch",
+    "bedside",
+    "passageway",
+    "mcu_sickbed",
+    "mcu_btn_sickbed",
+    "sickbed",
+    "switch_new",
+    "poe_speaker",
+];
+
+/// 判定设备所属分组（按病区/系统，用户 2026-12-25 确认规则）：
+/// 1. 收到响应的端口是养老系统端口（UDP 26666）→ 一律归「养老系统」
+///    （含与普通病区同名同类型的 `host`，端口可区分）；
+/// 2. 手术病区 `ss_*` / ICU 病区 `icu_*` 按类型归组（nurse/duty 归普通病区）；
+/// 3. 养老系统独有类型 `screen`/`bedhead` 归养老系统；
+/// 4. 其余已收录普通病区类型归「普通病区」；
+/// 5. 未收录或空类型归「其他」（不丢弃设备）。
+pub fn classify_group(device_type: &str, protocol_port: u16) -> DeviceGroup {
+    if protocol_port == UDP_PORT_ELDERLY {
+        return DeviceGroup::Elderly;
+    }
+    let key = device_type.trim().to_ascii_lowercase();
+    if SURGERY_TYPES.contains(&key.as_str()) {
+        return DeviceGroup::Surgery;
+    }
+    if ICU_TYPES.contains(&key.as_str()) {
+        return DeviceGroup::Icu;
+    }
+    if ELDERLY_TYPES.contains(&key.as_str()) {
+        return DeviceGroup::Elderly;
+    }
+    if GENERAL_TYPES.contains(&key.as_str()) {
+        return DeviceGroup::General;
+    }
+    DeviceGroup::Other
+}
+
+/// 设备过滤匹配（用户 2026-12-25：按 IP、设备名称、设备类型过滤）：
+/// 忽略大小写与首尾空白；查询为空恒匹配。类型同时匹配中文名与原始
+/// `device_type`（`type_label()` 形如「中文名（device_type）」）。
+pub fn device_matches_filter(device: &DiscoveredDevice, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let ip = device.ip.to_lowercase();
+    let name = device.name.to_lowercase();
+    let device_type = device.device_type.to_lowercase();
+    let type_label = device.type_label().to_lowercase();
+    ip.contains(&query)
+        || name.contains(&query)
+        || device_type.contains(&query)
+        || type_label.contains(&query)
+}
+
+/// 按分组 + 过滤词筛选并排序（用户 2026-12-25 要求非 Android 设备排到底部）：
+/// `group = None` 表示「全部」Tab；Android 在前、非 Android 在后，两组内部
+/// 均保持发现顺序稳定（`sort_by_key` 稳定排序）。
+pub fn select_visible_devices<'a>(
+    devices: &'a [DiscoveredDevice],
+    group: Option<DeviceGroup>,
+    query: &str,
+) -> Vec<&'a DiscoveredDevice> {
+    let mut visible: Vec<&DiscoveredDevice> = devices
+        .iter()
+        .filter(|device| group.is_none_or(|g| device.group() == g))
+        .filter(|device| device_matches_filter(device, query))
+        .collect();
+    visible.sort_by_key(|device| !device.is_operable());
+    visible
+}
+
 /// 发现到的设备（FIND_DEVICE 响应解析结果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -390,6 +513,11 @@ impl DiscoveredDevice {
     /// 类型展示文案（「中文名（device_type）」）。
     pub fn type_label(&self) -> String {
         device_type_label(&self.device_type)
+    }
+
+    /// 所属病区/系统分组（按病区/系统 Tab 分组，用户 2026-12-25 确认）。
+    pub fn group(&self) -> DeviceGroup {
+        classify_group(&self.device_type, self.protocol_port)
     }
 
     /// 去重键：MAC 归一（去空白 + 大写；原值仍原样保存在 `mac` 字段，
@@ -825,5 +953,165 @@ END\r\n";
         // 设备字段解析与端口无关
         assert_eq!(device.ip, "172.16.14.9");
         assert_eq!(device.mac, "42-4C-45-fc-23-63");
+    }
+
+    #[test]
+    fn 分组判定_按病区与系统且养老靠端口区分() {
+        // 养老系统端口 26666：host 与普通病区同名同类型，靠端口区分
+        assert_eq!(
+            classify_group("host", UDP_PORT_ELDERLY),
+            DeviceGroup::Elderly
+        );
+        assert_eq!(classify_group("host", UDP_PORT), DeviceGroup::General);
+        // 26666 端口上的任何设备都归养老系统
+        assert_eq!(
+            classify_group("doorway", UDP_PORT_ELDERLY),
+            DeviceGroup::Elderly
+        );
+        // 养老系统独有类型（16666 端口上出现也按类型归养老系统）
+        assert_eq!(classify_group("screen", UDP_PORT), DeviceGroup::Elderly);
+        assert_eq!(classify_group("bedhead", UDP_PORT), DeviceGroup::Elderly);
+        // 手术病区
+        for device_type in ["ss_host", "ss_guest", "ss_assist", "ss_state", "ss_bbs"] {
+            assert_eq!(
+                classify_group(device_type, UDP_PORT),
+                DeviceGroup::Surgery,
+                "{device_type}"
+            );
+        }
+        // ICU 病区（nurse/duty 用户确认归普通病区）
+        for device_type in ["icu_family", "icu_host", "icu_sickbed", "icu_guard"] {
+            assert_eq!(
+                classify_group(device_type, UDP_PORT),
+                DeviceGroup::Icu,
+                "{device_type}"
+            );
+        }
+        // 普通病区（含重叠的 nurse/duty 与普通 host）
+        for device_type in [
+            "doorway",
+            "nurse",
+            "host",
+            "apk_sickbed",
+            "bbs",
+            "guard",
+            "pda",
+            "mcu_doorway",
+            "apk_passageway",
+            "duty",
+            "slave",
+            "switch",
+            "bedside",
+            "passageway",
+            "mcu_sickbed",
+            "mcu_btn_sickbed",
+            "sickbed",
+            "switch_new",
+            "poe_speaker",
+        ] {
+            assert_eq!(
+                classify_group(device_type, UDP_PORT),
+                DeviceGroup::General,
+                "{device_type}"
+            );
+        }
+        // 大小写忽略；未收录/空类型归其他（不丢弃设备）
+        assert_eq!(classify_group("SS_STATE", UDP_PORT), DeviceGroup::Surgery);
+        assert_eq!(
+            classify_group("mystery_box", UDP_PORT),
+            DeviceGroup::Other
+        );
+        assert_eq!(classify_group("", UDP_PORT), DeviceGroup::Other);
+        // Tab 名称
+        assert_eq!(DeviceGroup::General.label(), "普通病区");
+        assert_eq!(DeviceGroup::Surgery.label(), "手术病区");
+        assert_eq!(DeviceGroup::Icu.label(), "ICU 病区");
+        assert_eq!(DeviceGroup::Elderly.label(), "养老系统");
+        assert_eq!(DeviceGroup::Other.label(), "其他");
+    }
+
+    #[test]
+    fn 过滤_按ip设备名称与类型匹配且忽略大小写() {
+        // REAL_ANDROID_RESPONSE：name=dev，type=slave（医生主机），ip=172.16.14.9
+        let device =
+            parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT).unwrap();
+        assert!(device_matches_filter(&device, ""));
+        assert!(device_matches_filter(&device, "   "));
+        // 按 IP（完整或片段）
+        assert!(device_matches_filter(&device, "172.16.14.9"));
+        assert!(device_matches_filter(&device, "14.9"));
+        // 按设备名称（忽略大小写）
+        assert!(device_matches_filter(&device, "DEV"));
+        // 按设备类型：原始 device_type 与中文名均可
+        assert!(device_matches_filter(&device, "slave"));
+        assert!(device_matches_filter(&device, "SLAVE"));
+        assert!(device_matches_filter(&device, "医生主机"));
+        assert!(device_matches_filter(&device, "医生主机（slave）"));
+        // 不匹配
+        assert!(!device_matches_filter(&device, "172.16.14.20"));
+        assert!(!device_matches_filter(&device, "pda"));
+    }
+
+    #[test]
+    fn 分组过滤与非安卓设备排底部() {
+        let mut android =
+            parse_device_response(REAL_ANDROID_RESPONSE, "172.16.14.9", UDP_PORT).unwrap();
+        android.protocol_port = UDP_PORT;
+        let esp32 =
+            parse_device_response(REAL_ESP32_RESPONSE, "172.16.13.165", UDP_PORT).unwrap();
+        assert!(!esp32.is_operable());
+
+        let mut elderly = android.clone();
+        elderly.device_type = "host".to_string();
+        elderly.name = "养老主机".to_string();
+        elderly.protocol_port = UDP_PORT_ELDERLY;
+
+        let mut surgery = android.clone();
+        surgery.device_type = "ss_state".to_string();
+        surgery.name = "手术状态屏".to_string();
+
+        let mut icu = android.clone();
+        icu.device_type = "icu_host".to_string();
+        icu.name = "探视医护主机".to_string();
+
+        let devices = vec![
+            esp32.clone(),
+            android.clone(),
+            elderly.clone(),
+            surgery.clone(),
+            icu.clone(),
+        ];
+
+        // 全部：非 Android 排到底部，Android 组内保持发现顺序稳定
+        let all = select_visible_devices(&devices, None, "");
+        let names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["dev", "养老主机", "手术状态屏", "探视医护主机", "Controller_0000"]
+        );
+        assert!(!all.last().unwrap().is_operable());
+
+        // 分组筛选
+        let elderly_only = select_visible_devices(&devices, Some(DeviceGroup::Elderly), "");
+        assert_eq!(elderly_only.len(), 1);
+        assert_eq!(elderly_only[0].name, "养老主机");
+        let general = select_visible_devices(&devices, Some(DeviceGroup::General), "");
+        let general_names: Vec<&str> = general.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(general_names, vec!["dev", "Controller_0000"]);
+        let surgery_only = select_visible_devices(&devices, Some(DeviceGroup::Surgery), "");
+        assert_eq!(surgery_only.len(), 1);
+        assert_eq!(surgery_only[0].name, "手术状态屏");
+        let icu_only = select_visible_devices(&devices, Some(DeviceGroup::Icu), "");
+        assert_eq!(icu_only.len(), 1);
+        assert_eq!(icu_only[0].name, "探视医护主机");
+        assert!(select_visible_devices(&devices, Some(DeviceGroup::Other), "").is_empty());
+
+        // 分组 + 过滤词组合
+        let general_filtered =
+            select_visible_devices(&devices, Some(DeviceGroup::General), "switch");
+        assert_eq!(general_filtered.len(), 1);
+        assert_eq!(general_filtered[0].name, "Controller_0000");
+        // 跨分组不会被过滤词带入（手术设备不在普通分组内）
+        assert!(select_visible_devices(&devices, Some(DeviceGroup::General), "ss_state").is_empty());
     }
 }
