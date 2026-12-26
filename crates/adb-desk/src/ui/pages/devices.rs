@@ -67,8 +67,8 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                         .update(cx, |service, cx| service.refresh_once(cx));
                 }),
         )
-        .child(div().w(px(190.)).flex_none().child(Input::new(&ip_input).small().cleanable(true)))
-        .child(div().w(px(80.)).flex_none().child(Input::new(&port_input).small()))
+        .child(div().w(px(190.)).flex_none().child(crate::ui::theme::xp_input(Input::new(&ip_input), cx).small().cleanable(true)))
+        .child(div().w(px(80.)).flex_none().child(crate::ui::theme::xp_input(Input::new(&port_input), cx).small()))
         .child(
             Button::new("wireless-connect-inline")
                 .small()
@@ -570,6 +570,7 @@ fn confirm_power(
 fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
     let host_state = cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.100:37123"));
     let code_state = cx.new(|cx| InputState::new(window, cx).placeholder("6 位配对码"));
+    let xp_theme = crate::ui::theme::is_xp_active(cx);
     window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
         let host_state = host_state.clone();
         let code_state = code_state.clone();
@@ -584,13 +585,13 @@ fn open_pair_dialog(ctx: PageContext, window: &mut Window, cx: &mut App) {
                         v_flex()
                             .gap_1()
                             .child(Label::new("配对地址（IP:配对端口）").text_sm())
-                            .child(Input::new(&host_state).cleanable(true)),
+                            .child(crate::ui::theme::xp_input_with(Input::new(&host_state), xp_theme).cleanable(true)),
                     )
                     .child(
                         v_flex()
                             .gap_1()
                             .child(Label::new("配对码").text_sm())
-                            .child(Input::new(&code_state).cleanable(true)),
+                            .child(crate::ui::theme::xp_input_with(Input::new(&code_state), xp_theme).cleanable(true)),
                     ),
             )
             .description("在设备「开发者选项 → 无线调试 → 使用配对码配对」中查看地址与配对码。配对码为一次性信息，不会被保存或上传。")
@@ -634,6 +635,7 @@ fn open_alias_dialog(
         }
         state
     });
+    let xp_theme = crate::ui::theme::is_xp_active(cx);
     window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
         let input_state = input_state.clone();
         let ctx = ctx.clone();
@@ -641,7 +643,7 @@ fn open_alias_dialog(
         alert
             .title(format!("重命名设备：{serial}"))
             .width(px(440.))
-            .child(Input::new(&input_state).cleanable(true))
+            .child(crate::ui::theme::xp_input_with(Input::new(&input_state), xp_theme).cleanable(true))
             .description("别名保存在本地配置文件，仅用于显示。")
             .show_cancel(true)
             .ok_text("保存")

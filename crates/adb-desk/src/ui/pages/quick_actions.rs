@@ -856,7 +856,7 @@ impl Render for QuickActionsView {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    Input::new(&self.package_input)
+                                    crate::ui::theme::xp_input(Input::new(&self.package_input), cx)
                                         .small()
                                         .list(&self.package_list),
                                 ),

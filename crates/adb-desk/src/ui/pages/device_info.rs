@@ -968,7 +968,7 @@ impl Render for DeviceInfoView {
                     .child(
                         div()
                             .w(px(180.))
-                            .child(Input::new(&self.process_filter).small().cleanable(true)),
+                            .child(crate::ui::theme::xp_input(Input::new(&self.process_filter), cx).small().cleanable(true)),
                     ),
             )
             // 列标题

@@ -6,7 +6,7 @@
 use gpui::{
     App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    div, px,
+    div, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,7 +14,9 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::file::human_size;
@@ -22,6 +24,7 @@ use crate::services::transfer::{
     format_duration, status_label, TransferCenter, TransferDirection, TransferStatus,
 };
 use crate::ui::root::Root;
+use crate::ui::theme;
 
 /// 底部面板标签页定义。
 const TABS: [&str; 4] = ["终端", "任务进度", "操作事件", "错误信息"];
@@ -57,7 +60,10 @@ pub fn render(
     let collapse_root = root.clone();
     let tab_root = root.clone();
     let resize_root = root.clone();
+    let xp_tab_root = root.clone();
+    let xp_collapse_root = root.clone();
     let clear_log_root = root;
+    let xp = theme::is_xp_active(cx);
 
     let active_count = transfers.read(cx).active_count();
     let log_count = operation_log.read(cx).entries().len();
@@ -75,24 +81,95 @@ pub fn render(
         })
         .collect();
 
-    let tab_bar = TabBar::new("bottom-panel-tabs")
-        .selected_index(selected)
-        .children(tab_titles.into_iter().enumerate().map(|(ix, label)| {
-            let root = tab_root.clone();
-            Tab::new().label(label).on_click(move |_, _, cx| {
-                let _ = root.update(cx, |r, cx| r.set_bottom_panel_tab(ix, cx));
-            })
-        }))
-        .suffix(
-            Button::new("collapse-bottom-panel")
-                .ghost()
-                .small()
-                .icon(IconName::ChevronDown)
-                .tooltip("收起面板")
-                .on_click(move |_, _, cx| {
-                    let _ = collapse_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
-                }),
-        );
+    // 底部标签页：XP 下自绘一体化标签条（激活项与内容区同浅底 + 顶部 2px
+    // 琥珀橙高亮条，未激活为暗米色）；其他主题保持组件库 TabBar。
+    let tab_bar: gpui::AnyElement = if xp {
+        let mut tabs_row = h_flex()
+            .w_full()
+            .h(px(28.))
+            .items_center()
+            .bg(rgb(0xD9D0B8));
+        for (ix, label) in tab_titles.into_iter().enumerate() {
+            let active = ix == selected;
+            let root = xp_tab_root.clone();
+            tabs_row = tabs_row.child(
+                div()
+                    .id(("bottom-xp-tab", ix))
+                    .relative()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(0xECE9D8)
+                    } else {
+                        rgb(0xD9D0B8)
+                    })
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(rgb(0xF8B330)),
+                        )
+                    })
+                    .when(!active, |this| this.hover(|s| s.bg(rgb(0xE8E2D0))))
+                    .on_click(move |_, _, cx| {
+                        let _ = root.update(cx, |r, cx| r.set_bottom_panel_tab(ix, cx));
+                    })
+                    .child(
+                        Label::new(label)
+                            .text_size(px(13.))
+                            .text_color(if active {
+                                rgb(0x0B3385)
+                            } else {
+                                rgb(0x4D4A3A)
+                            })
+                            .when(active, |l| l.font_semibold()),
+                    ),
+            );
+        }
+        let collapse_btn = Button::new("collapse-bottom-panel")
+            .ghost()
+            .small()
+            .icon(IconName::ChevronDown)
+            .tooltip("收起面板")
+            .on_click(move |_, _, cx| {
+                let _ = xp_collapse_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
+            });
+        v_flex()
+            .w_full()
+            .child(
+                tabs_row
+                    .child(div().flex_1())
+                    .child(div().pr_1().child(collapse_btn)),
+            )
+            .into_any_element()
+    } else {
+        TabBar::new("bottom-panel-tabs")
+            .selected_index(selected)
+            .children(tab_titles.into_iter().enumerate().map(|(ix, label)| {
+                let root = tab_root.clone();
+                Tab::new().label(label).on_click(move |_, _, cx| {
+                    let _ = root.update(cx, |r, cx| r.set_bottom_panel_tab(ix, cx));
+                })
+            }))
+            .suffix(
+                Button::new("collapse-bottom-panel")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronDown)
+                    .tooltip("收起面板")
+                    .on_click(move |_, _, cx| {
+                        let _ = collapse_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
+                    }),
+            )
+            .into_any_element()
+    };
 
     // 标签页内容
     let body: gpui::AnyElement = match selected.min(TAB_PLACEHOLDERS.len() - 1) {

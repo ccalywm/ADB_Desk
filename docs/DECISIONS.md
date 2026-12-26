@@ -1998,3 +1998,26 @@
        （上 1px `#ACA899` + 下 1px `#FFFFFF`）。
     验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline` 295/295
     通过；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。
+
+  - **视觉缺陷修复记录（2026-12-26 第三轮，5 项主工作区修复）：**
+    1. **设备发现列表蓝底黑字**（`device_discovery.rs`）：行选中态改为由勾选
+       决定；未勾选底色 `#FCFBF7`（偶数行 `#F3F1E6` 斑马纹）、边框 `#ACA899`、
+       主文字 `#111111`、次要文字 `#555555`；hover 淡天蓝 `#E8F1FC`；仅勾选
+       选中时 `#316AC5` 且主次文字/状态文字/图标同步反白。非 XP 主题仍使用
+       `list*/accent_foreground` 主题 token，同样修复了常态蓝底问题。
+    2. **XP 内凹输入框**（`theme.rs` + 全部页面输入框调用点）：新增
+       `xp_input` / `xp_input_with`，XP 下统一纯白底 `#FFFFFF`、`#7F9DB9`
+       边框、2px 圆角、8px 左右内边距与 27px 最小高度；非 XP 原样返回。
+       GPUI/组件库 Input 不支持四边独立着色，故边框统一 `#7F9DB9`，未做
+       上/左深、下/右白的内凹双色边。
+    3. **左侧 XP 任务窗格字号与间距**（`sidebar.rs`）：菜单项字号 12→13px、
+       行高 26→30px、项间距 4px、图标文字间距 8px、卡片内边距 4px；底部
+       「设置」同步放大。
+    4. **重启危险按钮与跳过提示**（`device_discovery.rs`）：XP 下行内
+       「打开 ADB」「改 IP」「重启」及批量三按钮统一改为 `xp_tinted_button`
+       乳白微渐变立体按钮（`#003C74` 边框、hover `#F8B330`）；「重启」仅
+       图标与文字用暗砖红 `#B81D13`，不再大面积纯红底；「已跳过 N 台非
+       Android 设备」XP 下改深琥珀褐 `#9A5B00`。
+    5. **底部一体化 Tab**（`bottom_panel.rs`）：XP 下自绘标签条，激活项与
+       内容区同浅底 `#ECE9D8` + 顶部 2px 琥珀橙 `#F8B330` 高亮条 + 深蓝加粗
+       文字，未激活项暗米色 `#D9D0B8`；非 XP 保持组件库 TabBar。

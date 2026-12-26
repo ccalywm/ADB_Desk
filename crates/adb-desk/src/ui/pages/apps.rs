@@ -1549,7 +1549,7 @@ impl Render for AppsView {
             .child(
                 div()
                     .w(px(200.))
-                    .child(Input::new(&self.search).small().cleanable(true)),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.search), cx).small().cleanable(true)),
             )
             .when(checked_count > 0, |this| {
                 this.child(div().w(px(8.)))

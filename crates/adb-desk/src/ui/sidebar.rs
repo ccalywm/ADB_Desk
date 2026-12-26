@@ -184,8 +184,8 @@ fn render_xp(
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(26.))
-                        .px(px(6.))
+                        .h(px(30.))
+                        .px(px(8.))
                         .gap_2()
                         .items_center()
                         .when(collapsed, |this| this.justify_center())
@@ -199,7 +199,7 @@ fn render_xp(
                             this.child(
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .when(is_active, |d| {
                                         d.font_medium().text_color(rgb(0xFFFFFF))
                                     })
@@ -239,8 +239,8 @@ fn render_xp(
             v_flex()
                 .w_full()
                 .bg(rgb(0xD6DFF7))
-                .p(px(2.))
-                .gap(px(1.))
+                .p(px(4.))
+                .gap(px(4.))
                 .children(nav_items),
         );
 
@@ -265,8 +265,8 @@ fn render_xp(
         .child(
             h_flex()
                 .w_full()
-                .h(px(26.))
-                .px(px(6.))
+                .h(px(30.))
+                .px(px(8.))
                 .gap_2()
                 .items_center()
                 .when(collapsed, |this| this.justify_center())
@@ -284,7 +284,7 @@ fn render_xp(
                     this.child(
                         div()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(13.))
                             .when(settings_active, |d| {
                                 d.font_medium().text_color(rgb(0xFFFFFF))
                             })
@@ -304,7 +304,7 @@ fn render_xp(
             v_flex()
                 .w_full()
                 .bg(rgb(0xD6DFF7))
-                .p(px(2.))
+                .p(px(4.))
                 .child(settings_item),
         );
 

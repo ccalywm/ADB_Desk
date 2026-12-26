@@ -416,7 +416,7 @@ fn render_adb_section(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&input_state).cleanable(true)),
+                                    .child(crate::ui::theme::xp_input(Input::new(&input_state), cx).cleanable(true)),
                             )
                             .child(
                                 Button::new("browse-adb-path")
@@ -701,7 +701,7 @@ fn render_scrcpy_section(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&input_state).cleanable(true)),
+                                    .child(crate::ui::theme::xp_input(Input::new(&input_state), cx).cleanable(true)),
                             )
                             .child(
                                 Button::new("browse-scrcpy-path")

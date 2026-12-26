@@ -800,7 +800,7 @@ impl Render for TerminalView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.command_input).small()),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.command_input), cx).small()),
             )
             .child(
                 Button::new("term-exec")
@@ -845,7 +845,7 @@ impl Render for TerminalView {
             .child(
                 div()
                     .w(px(260.))
-                    .child(Input::new(&self.package_input).small()),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.package_input), cx).small()),
             )
             .when(running, |this| {
                 this.child(

@@ -1350,24 +1350,24 @@ impl Render for LogcatView {
             .border_b_1()
             .border_color(border)
             .child(level_menu)
-            .child(div().w(px(70.)).child(Input::new(&self.pid_input).small()))
+            .child(div().w(px(70.)).child(crate::ui::theme::xp_input(Input::new(&self.pid_input), cx).small()))
             .child(
                 div().w(px(240.)).child(
                     // 进程名输入框挂包名补全弹窗：输入即过滤设备包名列表，
                     // 回车/点击选中写回（Input::list，HTML <input list> 等价物）。
                     // 弹窗宽度跟随输入框，240px 尽量多显示长包名。
-                    Input::new(&self.process_input)
+                    crate::ui::theme::xp_input(Input::new(&self.process_input), cx)
                         .small()
                         .list(&self.package_list),
                 ),
             )
-            .child(div().w(px(120.)).child(Input::new(&self.tag_input).small()))
-            .child(div().w(px(140.)).child(Input::new(&self.keyword_input).small()))
+            .child(div().w(px(120.)).child(crate::ui::theme::xp_input(Input::new(&self.tag_input), cx).small()))
+            .child(div().w(px(140.)).child(crate::ui::theme::xp_input(Input::new(&self.keyword_input), cx).small()))
             .child(regex_button)
             .child(
                 div()
                     .w(px(160.))
-                    .child(Input::new(&self.regex_input).small().disabled(!self.use_regex)),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.regex_input), cx).small().disabled(!self.use_regex)),
             );
 
         // ---------- 状态栏 ----------

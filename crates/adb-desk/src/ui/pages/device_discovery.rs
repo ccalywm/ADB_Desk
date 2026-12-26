@@ -70,8 +70,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Window, div, px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -101,6 +101,7 @@ use crate::services::device_discovery::{
 };
 use crate::services::device_service::{DeviceService, DeviceServiceEvent};
 use crate::services::operation_log::{self, OpLogLevel};
+use crate::ui::theme;
 
 /// 收到 OPEN_ADB 回执后自动 `adb connect` 的最大尝试次数（刚开启 adb 时
 /// adbd 可能需片刻才监听 5555，失败时短暂重试）。
@@ -1919,7 +1920,13 @@ impl Render for DeviceDiscoveryView {
         let success = cx.theme().success;
         let warning = cx.theme().warning;
         let accent_bg = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
+        let list_bg = cx.theme().colors.list;
+        let list_even = cx.theme().colors.list_even;
+        let list_hover = cx.theme().colors.list_hover;
+        let list_active = cx.theme().colors.list_active;
         let primary = cx.theme().primary;
+        let xp = theme::is_xp_active(cx);
 
         let weak = cx.weak_entity();
 
@@ -2006,7 +2013,7 @@ impl Render for DeviceDiscoveryView {
                 div()
                     .w(px(240.))
                     .flex_none()
-                    .child(Input::new(&self.ip_input).small().cleanable(true)),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.ip_input), cx).small().cleanable(true)),
             )
             .when(scanning, |this| {
                 this.child(
@@ -2135,7 +2142,7 @@ impl Render for DeviceDiscoveryView {
                 div()
                     .w(px(280.))
                     .flex_none()
-                    .child(Input::new(&self.filter_input).small().cleanable(true)),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.filter_input), cx).small().cleanable(true)),
             );
 
         // ---------- 批量选择条（复用应用管理页批量卸载交互模式；勾选作用于当前可见列表） ----------
@@ -2199,48 +2206,102 @@ impl Render for DeviceDiscoveryView {
                         let weak_batch_open = weak.clone();
                         let weak_batch_ip = weak.clone();
                         let weak_batch_restart = weak.clone();
-                        this.child(
+                        let batch_open_label = format!("打开 ADB（{checked_count}）");
+                        let batch_ip_label = format!("改 IP（{checked_count}）");
+                        let batch_restart_label = format!("重启（{checked_count}）");
+                        let batch_open_tip = "对已勾选的 Android 设备逐台下发 OPEN_ADB（二次确认后执行），收到回执后自动 adb connect <IP>:5555";
+                        let batch_ip_tip = "批量改 IP（基准 IP + 自动递增）：在表单填写基准 IP/掩码/网关/DNS，确认框逐台预览新地址后才会发送；每台设备改完必然重启";
+                        let batch_restart_tip = "对已勾选的 Android 设备逐台下发 RESTART_DEVICE（最强二次确认后执行；设备将立即重启）";
+                        this.child(if xp {
+                            theme::xp_tinted_button(
+                                "discovery-batch-open-adb",
+                                IconName::Smartphone,
+                                batch_open_label,
+                                rgb(0x1A1A1A),
+                                scanning,
+                                Some(SharedString::from(batch_open_tip)),
+                                move |_, window, cx| {
+                                    let _ = weak_batch_open.update(cx, |view, cx| {
+                                        view.confirm_open_adb_checked(window, cx)
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        } else {
                             Button::new("discovery-batch-open-adb")
                                 .danger()
                                 .small()
                                 .icon(IconName::Smartphone)
-                                .label(format!("打开 ADB（{checked_count}）"))
+                                .label(batch_open_label)
                                 .disabled(scanning)
-                                .tooltip("对已勾选的 Android 设备逐台下发 OPEN_ADB（二次确认后执行），收到回执后自动 adb connect <IP>:5555")
+                                .tooltip(batch_open_tip)
                                 .on_click(move |_, window, cx| {
                                     let _ = weak_batch_open.update(cx, |view, cx| {
                                         view.confirm_open_adb_checked(window, cx)
                                     });
-                                }),
-                        )
-                        .child(
+                                })
+                                .into_any_element()
+                        })
+                        .child(if xp {
+                            theme::xp_tinted_button(
+                                "discovery-batch-ip",
+                                IconName::Pencil,
+                                batch_ip_label,
+                                rgb(0x1A1A1A),
+                                scanning,
+                                Some(SharedString::from(batch_ip_tip)),
+                                move |_, window, cx| {
+                                    let _ = weak_batch_ip.update(cx, |view, cx| {
+                                        view.open_ip_form_batch(window, cx)
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        } else {
                             Button::new("discovery-batch-ip")
                                 .danger()
                                 .small()
                                 .icon(IconName::Pencil)
-                                .label(format!("改 IP（{checked_count}）"))
+                                .label(batch_ip_label)
                                 .disabled(scanning)
-                                .tooltip("批量改 IP（基准 IP + 自动递增）：在表单填写基准 IP/掩码/网关/DNS，确认框逐台预览新地址后才会发送；每台设备改完必然重启")
+                                .tooltip(batch_ip_tip)
                                 .on_click(move |_, window, cx| {
                                     let _ = weak_batch_ip.update(cx, |view, cx| {
                                         view.open_ip_form_batch(window, cx)
                                     });
-                                }),
-                        )
-                        .child(
+                                })
+                                .into_any_element()
+                        })
+                        .child(if xp {
+                            theme::xp_tinted_button(
+                                "discovery-batch-restart",
+                                IconName::RotateCw,
+                                batch_restart_label,
+                                rgb(0xB81D13),
+                                scanning,
+                                Some(SharedString::from(batch_restart_tip)),
+                                move |_, window, cx| {
+                                    let _ = weak_batch_restart.update(cx, |view, cx| {
+                                        view.confirm_restart_checked(window, cx)
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        } else {
                             Button::new("discovery-batch-restart")
                                 .danger()
                                 .small()
                                 .icon(IconName::RotateCw)
-                                .label(format!("重启（{checked_count}）"))
+                                .label(batch_restart_label)
                                 .disabled(scanning)
-                                .tooltip("对已勾选的 Android 设备逐台下发 RESTART_DEVICE（最强二次确认后执行；设备将立即重启）")
+                                .tooltip(batch_restart_tip)
                                 .on_click(move |_, window, cx| {
                                     let _ = weak_batch_restart.update(cx, |view, cx| {
                                         view.confirm_restart_checked(window, cx)
                                     });
-                                }),
-                        )
+                                })
+                                .into_any_element()
+                        })
                     })
                 })
             })
@@ -2264,12 +2325,18 @@ impl Render for DeviceDiscoveryView {
                 )
             })
             .when(non_android_count > 0, |this| {
+                // XP 米黄底上主题 warning 亮黄对比度不足，改深琥珀褐；其他主题保持 warning。
+                let skipped_fg: gpui::Hsla = if xp {
+                    rgb(0x9A5B00).into()
+                } else {
+                    warning
+                };
                 this.child(
                     Label::new(format!(
                         "已跳过 {non_android_count} 台非 Android 设备（不支持 ADB 操作）"
                     ))
                     .text_xs()
-                    .text_color(cx.theme().warning),
+                    .text_color(skipped_fg),
                 )
             });
 
@@ -2282,7 +2349,7 @@ impl Render for DeviceDiscoveryView {
                     .child(
                         div()
                             .w(px(180.))
-                            .child(Input::new(input).small().cleanable(true)),
+                            .child(crate::ui::theme::xp_input(Input::new(input), cx).small().cleanable(true)),
                     )
             };
             let (title, hint, ip_label_text) = match &form.mode {
@@ -2442,12 +2509,63 @@ impl Render for DeviceDiscoveryView {
         } else {
             let rows: Vec<gpui::AnyElement> = visible
                 .iter()
-                .map(|device| {
+                .enumerate()
+                .map(|(idx, device)| {
                     let operable = device.is_operable();
                     let key = device.dedup_key();
                     let is_checked = self.checked.contains(&key);
                     let online = online_ips.contains(&device.ip);
-                    let text_color = if operable { foreground } else { muted_fg };
+                    // 列表行配色（D-061 修复“蓝底黑字”）：
+                    // - 未选中常态：柔象牙白 #FCFBF7 / 斑马纹 #F3F1E6，暖灰边框 #ACA899；
+                    // - hover：淡天蓝 #E8F1FC（保持深色文字）；
+                    // - 选中（已勾选）：XP 选中蓝 #316AC5，全部主次文字反白。
+                    let row_bg: gpui::Hsla = if is_checked {
+                        if xp {
+                            rgb(0x316AC5).into()
+                        } else {
+                            list_active
+                        }
+                    } else if xp {
+                        if idx % 2 == 1 {
+                            rgb(0xF3F1E6).into()
+                        } else {
+                            rgb(0xFCFBF7).into()
+                        }
+                    } else if idx % 2 == 1 {
+                        list_even
+                    } else {
+                        list_bg
+                    };
+                    let row_hover_bg: gpui::Hsla = if xp {
+                        rgb(0xE8F1FC).into()
+                    } else {
+                        list_hover
+                    };
+                    let row_border: gpui::Hsla = if xp {
+                        if is_checked {
+                            rgb(0x316AC5).into()
+                        } else {
+                            rgb(0xACA899).into()
+                        }
+                    } else {
+                        border
+                    };
+                    let text_color: gpui::Hsla = if is_checked {
+                        accent_fg
+                    } else if xp {
+                        rgb(0x111111).into()
+                    } else if operable {
+                        foreground
+                    } else {
+                        muted_fg
+                    };
+                    let secondary_color: gpui::Hsla = if is_checked {
+                        rgb(0xFFFFFF).into()
+                    } else if xp {
+                        rgb(0x555555).into()
+                    } else {
+                        muted_fg
+                    };
                     let name_text = if device.name.trim().is_empty() {
                         "（未命名设备）".to_string()
                     } else {
@@ -2467,16 +2585,186 @@ impl Render for DeviceDiscoveryView {
                     let restart_id = SharedString::from(format!("discovery-restart-{key}"));
                     let can_open = operable && !scanning && !opening;
                     let op_state = op_status.get(&key).cloned();
+                    let open_tip = if !operable {
+                        "非 Android 设备，不支持 ADB 操作"
+                    } else if scanning {
+                        "正在发现设备，请等待发现结束或取消"
+                    } else if opening {
+                        "已有下发操作进行中，请等待完成或取消"
+                    } else {
+                        "二次确认后下发 OPEN_ADB（开启网络调试端口 5555）并自动 adb connect"
+                    };
+                    let ip_tip = if !operable {
+                        "非 Android 设备，不支持 ADB 操作"
+                    } else if scanning {
+                        "正在发现设备，请等待发现结束或取消"
+                    } else if opening {
+                        "已有下发操作进行中，请等待完成或取消"
+                    } else {
+                        "填写新 IP/掩码/网关/DNS 并二次确认后下发 UPDATE_IP；设备将立即重启"
+                    };
+                    let restart_tip = if !operable {
+                        "非 Android 设备，不支持 ADB 操作"
+                    } else if scanning {
+                        "正在发现设备，请等待发现结束或取消"
+                    } else if opening {
+                        "已有下发操作进行中，请等待完成或取消"
+                    } else {
+                        "二次确认后下发 RESTART_DEVICE（强制携带目标 MAC）；设备将立即重启"
+                    };
+
+                    // XP 下三个行内操作统一为乳白微渐变立体按钮（#003C74 边框 +
+                    // hover 琥珀橙描边）；「重启」仅图标/文字用暗砖红 #B81D13，
+                    // 避免列表大面积纯红底色。
+                    let open_btn: gpui::AnyElement = if xp {
+                        theme::xp_tinted_button(
+                            open_id,
+                            IconName::Smartphone,
+                            "打开 ADB",
+                            rgb(0x1A1A1A),
+                            !can_open,
+                            Some(SharedString::from(open_tip)),
+                            move |_, window, cx| {
+                                let device = device_for_open.clone();
+                                let _ = weak_open.update(cx, |view, cx| {
+                                    view.confirm_open_adb_single(device, window, cx)
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        Button::new(open_id)
+                            .outline()
+                            .small()
+                            .icon(IconName::Smartphone)
+                            .label("打开 ADB")
+                            .disabled(!can_open)
+                            .when(!operable, |this| {
+                                this.tooltip("非 Android 设备，不支持 ADB 操作")
+                            })
+                            .when(operable && scanning, |this| {
+                                this.tooltip("正在发现设备，请等待发现结束或取消")
+                            })
+                            .when(operable && opening, |this| {
+                                this.tooltip("已有下发操作进行中，请等待完成或取消")
+                            })
+                            .on_click(move |_, window, cx| {
+                                let device = device_for_open.clone();
+                                let _ = weak_open.update(cx, |view, cx| {
+                                    view.confirm_open_adb_single(device, window, cx)
+                                });
+                            })
+                            .into_any_element()
+                    };
+
+                    let ip_btn: gpui::AnyElement = if xp {
+                        theme::xp_tinted_button(
+                            ip_id,
+                            IconName::Pencil,
+                            "改 IP",
+                            rgb(0x1A1A1A),
+                            !can_open,
+                            Some(SharedString::from(ip_tip)),
+                            move |_, window, cx| {
+                                let device = device_for_ip.clone();
+                                let _ = weak_ip.update(cx, |view, cx| {
+                                    view.open_ip_form_single(device, window, cx)
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        Button::new(ip_id)
+                            .outline()
+                            .small()
+                            .icon(IconName::Pencil)
+                            .label("改 IP")
+                            .disabled(!can_open)
+                            .when(!operable, |this| {
+                                this.tooltip("非 Android 设备，不支持 ADB 操作")
+                            })
+                            .when(operable && scanning, |this| {
+                                this.tooltip("正在发现设备，请等待发现结束或取消")
+                            })
+                            .when(operable && opening, |this| {
+                                this.tooltip("已有下发操作进行中，请等待完成或取消")
+                            })
+                            .when(can_open, |this| {
+                                this.tooltip("填写新 IP/掩码/网关/DNS 并二次确认后下发 UPDATE_IP；设备将立即重启")
+                            })
+                            .on_click(move |_, window, cx| {
+                                let device = device_for_ip.clone();
+                                let _ = weak_ip.update(cx, |view, cx| {
+                                    view.open_ip_form_single(device, window, cx)
+                                });
+                            })
+                            .into_any_element()
+                    };
+
+                    let restart_btn: gpui::AnyElement = if xp {
+                        theme::xp_tinted_button(
+                            restart_id,
+                            IconName::RotateCw,
+                            "重启",
+                            rgb(0xB81D13),
+                            !can_open,
+                            Some(SharedString::from(restart_tip)),
+                            move |_, window, cx| {
+                                let device = device_for_restart.clone();
+                                let _ = weak_restart.update(cx, |view, cx| {
+                                    view.confirm_restart_single(device, window, cx)
+                                });
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        Button::new(restart_id)
+                            .danger()
+                            .small()
+                            .icon(IconName::RotateCw)
+                            .label("重启")
+                            .disabled(!can_open)
+                            .when(!operable, |this| {
+                                this.tooltip("非 Android 设备，不支持 ADB 操作")
+                            })
+                            .when(operable && scanning, |this| {
+                                this.tooltip("正在发现设备，请等待发现结束或取消")
+                            })
+                            .when(operable && opening, |this| {
+                                this.tooltip("已有下发操作进行中，请等待完成或取消")
+                            })
+                            .when(can_open, |this| {
+                                this.tooltip(
+                                    "二次确认后下发 RESTART_DEVICE（强制携带目标 MAC）；设备将立即重启",
+                                )
+                            })
+                            .on_click(move |_, window, cx| {
+                                let device = device_for_restart.clone();
+                                let _ = weak_restart.update(cx, |view, cx| {
+                                    view.confirm_restart_single(device, window, cx)
+                                });
+                            })
+                            .into_any_element()
+                    };
 
                     v_flex()
+                        .id(SharedString::from(format!("discovery-row-{key}")))
                         .w_full()
                         .gap_1()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .when(xp, |this| this.rounded(px(4.)))
+                        .when(!xp, |this| this.rounded_lg())
                         .border_1()
-                        .border_color(border)
-                        .bg(accent_bg)
+                        .border_color(row_border)
+                        .bg(row_bg)
+                        .hover(move |s| {
+                            if is_checked {
+                                s
+                            } else {
+                                s.bg(row_hover_bg)
+                            }
+                        })
                         .child(
                             h_flex()
                                 .w_full()
@@ -2505,7 +2793,13 @@ impl Render for DeviceDiscoveryView {
                                         IconName::Cpu
                                     })
                                     .small()
-                                    .text_color(if operable { success } else { muted_fg })
+                                    .text_color(if is_checked {
+                                        rgb(0xFFFFFF).into()
+                                    } else if operable {
+                                        success
+                                    } else {
+                                        secondary_color
+                                    })
                                     .flex_none(),
                                 )
                                 .child(
@@ -2521,7 +2815,7 @@ impl Render for DeviceDiscoveryView {
                                         device.type_label()
                                     ))
                                     .text_xs()
-                                    .text_color(if operable { foreground } else { muted_fg })
+                                    .text_color(text_color)
                                     .flex_none(),
                                 )
                                 .child(
@@ -2534,14 +2828,18 @@ impl Render for DeviceDiscoveryView {
                                         }
                                     ))
                                     .text_xs()
-                                    .text_color(muted_fg)
+                                    .text_color(secondary_color)
                                     .flex_none(),
                                 )
                                 .when(online, |this| {
                                     this.child(
                                         Label::new("ADB 已在线")
                                             .text_xs()
-                                            .text_color(success)
+                                            .text_color(if is_checked {
+                                                rgb(0xFFFFFF).into()
+                                            } else {
+                                                success
+                                            })
                                             .flex_none(),
                                     )
                                 })
@@ -2554,81 +2852,9 @@ impl Render for DeviceDiscoveryView {
                                     )
                                 })
                                 .child(div().flex_1())
-                                .child(
-                                    Button::new(open_id)
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Smartphone)
-                                        .label("打开 ADB")
-                                        .disabled(!can_open)
-                                        .when(!operable, |this| {
-                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
-                                        })
-                                        .when(operable && scanning, |this| {
-                                            this.tooltip("正在发现设备，请等待发现结束或取消")
-                                        })
-                                        .when(operable && opening, |this| {
-                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let device = device_for_open.clone();
-                                            let _ = weak_open.update(cx, |view, cx| {
-                                                view.confirm_open_adb_single(device, window, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(ip_id)
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Pencil)
-                                        .label("改 IP")
-                                        .disabled(!can_open)
-                                        .when(!operable, |this| {
-                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
-                                        })
-                                        .when(operable && scanning, |this| {
-                                            this.tooltip("正在发现设备，请等待发现结束或取消")
-                                        })
-                                        .when(operable && opening, |this| {
-                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
-                                        })
-                                        .when(can_open, |this| {
-                                            this.tooltip("填写新 IP/掩码/网关/DNS 并二次确认后下发 UPDATE_IP；设备将立即重启")
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let device = device_for_ip.clone();
-                                            let _ = weak_ip.update(cx, |view, cx| {
-                                                view.open_ip_form_single(device, window, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(restart_id)
-                                        .danger()
-                                        .small()
-                                        .icon(IconName::RotateCw)
-                                        .label("重启")
-                                        .disabled(!can_open)
-                                        .when(!operable, |this| {
-                                            this.tooltip("非 Android 设备，不支持 ADB 操作")
-                                        })
-                                        .when(operable && scanning, |this| {
-                                            this.tooltip("正在发现设备，请等待发现结束或取消")
-                                        })
-                                        .when(operable && opening, |this| {
-                                            this.tooltip("已有下发操作进行中，请等待完成或取消")
-                                        })
-                                        .when(can_open, |this| {
-                                            this.tooltip("二次确认后下发 RESTART_DEVICE（强制携带目标 MAC）；设备将立即重启")
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let device = device_for_restart.clone();
-                                            let _ = weak_restart.update(cx, |view, cx| {
-                                                view.confirm_restart_single(device, window, cx)
-                                            });
-                                        }),
-                                ),
+                                .child(open_btn)
+                                .child(ip_btn)
+                                .child(restart_btn),
                         )
                         .child(
                             h_flex()
@@ -2645,7 +2871,7 @@ impl Render for DeviceDiscoveryView {
                                 .child(
                                     Label::new(format!("UDP 端口：{}", device.protocol_port))
                                         .text_xs()
-                                        .text_color(muted_fg),
+                                        .text_color(secondary_color),
                                 )
                                 .child(
                                     Label::new(format!("MAC：{}", device.mac))
@@ -2655,38 +2881,42 @@ impl Render for DeviceDiscoveryView {
                                 .child(
                                     Label::new(format!("掩码：{}", device.mask))
                                         .text_xs()
-                                        .text_color(muted_fg),
+                                        .text_color(secondary_color),
                                 )
                                 .child(
                                     Label::new(format!("网关：{}", device.gateway))
                                         .text_xs()
-                                        .text_color(muted_fg),
+                                        .text_color(secondary_color),
                                 )
                                 .child(
                                     Label::new(format!("DNS：{}", device.dns))
                                         .text_xs()
-                                        .text_color(muted_fg),
+                                        .text_color(secondary_color),
                                 )
                                 .child(
                                     Label::new(format!("来源：{}", device.source_ip))
                                         .text_xs()
-                                        .text_color(muted_fg),
+                                        .text_color(secondary_color),
                                 ),
                         )
                         .when(op_state.is_some(), |this| {
                             let state = op_state.clone().expect("op_state 已判空");
-                            let state_color = match &state {
-                                DeviceOpenState::Opening
-                                | DeviceOpenState::Connecting
-                                | DeviceOpenState::UpdatingIp
-                                | DeviceOpenState::Restarting => primary,
-                                DeviceOpenState::Connected(_)
-                                | DeviceOpenState::IpAcked(_)
-                                | DeviceOpenState::RestartAcked => success,
-                                DeviceOpenState::IpUnacked(_)
-                                | DeviceOpenState::RestartUnacked => warning,
-                                DeviceOpenState::Failed(_) => danger,
-                                DeviceOpenState::Cancelled => muted_fg,
+                            let state_color: gpui::Hsla = if is_checked {
+                                rgb(0xFFFFFF).into()
+                            } else {
+                                match &state {
+                                    DeviceOpenState::Opening
+                                    | DeviceOpenState::Connecting
+                                    | DeviceOpenState::UpdatingIp
+                                    | DeviceOpenState::Restarting => primary,
+                                    DeviceOpenState::Connected(_)
+                                    | DeviceOpenState::IpAcked(_)
+                                    | DeviceOpenState::RestartAcked => success,
+                                    DeviceOpenState::IpUnacked(_)
+                                    | DeviceOpenState::RestartUnacked => warning,
+                                    DeviceOpenState::Failed(_) => danger,
+                                    DeviceOpenState::Cancelled => muted_fg,
+                                }
                             };
                             let active = state.is_active();
                             this.child(
@@ -2697,7 +2927,13 @@ impl Render for DeviceDiscoveryView {
                                     .items_center()
                                     .flex_wrap()
                                     .when(active, |this| {
-                                        this.child(Spinner::new().small().color(primary))
+                                        this.child(
+                                            Spinner::new().small().color(if is_checked {
+                                                rgb(0xFFFFFF).into()
+                                            } else {
+                                                primary
+                                            }),
+                                        )
                                     })
                                     .child(
                                         Label::new(format!("操作：{}", state.label()))

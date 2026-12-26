@@ -843,8 +843,8 @@ impl ApiDebugView {
                 }
             };
             let weak_enable = weak.clone();
-            let key_input = Input::new(&key_state).small();
-            let value_input = Input::new(&value_state).small();
+            let key_input = crate::ui::theme::xp_input(Input::new(&key_state), cx).small();
+            let value_input = crate::ui::theme::xp_input(Input::new(&value_state), cx).small();
             rows_elements.push(
                 h_flex()
                     .id(SharedString::from(format!("{id}-row-{ix}")))
@@ -1022,13 +1022,13 @@ impl ApiDebugView {
                                 div()
                                     .w(px(170.)).flex_none()
                                     .min_w(px(80.))
-                                    .child(Input::new(&key_state).small()),
+                                    .child(crate::ui::theme::xp_input(Input::new(&key_state), cx).small()),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(100.))
-                                    .child(Input::new(&value_state).small()),
+                                    .child(crate::ui::theme::xp_input(Input::new(&value_state), cx).small()),
                             ),
                     );
                 }
@@ -1115,13 +1115,13 @@ impl ApiDebugView {
                                         div()
                                             .flex_1()
                                             .min_w(px(60.))
-                                            .child(Input::new(&name_state).small()),
+                                            .child(crate::ui::theme::xp_input(Input::new(&name_state), cx).small()),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(80.))
-                                            .child(Input::new(&filename_state).small()),
+                                            .child(crate::ui::theme::xp_input(Input::new(&filename_state), cx).small()),
                                     ),
                             )
                             .child(div().h(px(44.)).w_full().child(
@@ -1240,12 +1240,12 @@ impl ApiDebugView {
                 .child(
                     div()
                         .w(px(200.))
-                        .child(Input::new(&self.basic_user).small()),
+                        .child(crate::ui::theme::xp_input(Input::new(&self.basic_user), cx).small()),
                 )
                 .child(
                     div()
                         .w(px(200.))
-                        .child(Input::new(&self.basic_pass).small().mask_toggle()),
+                        .child(crate::ui::theme::xp_input(Input::new(&self.basic_pass), cx).small().mask_toggle()),
                 )
                 .child(
                     Label::new("→ Authorization: Basic base64(用户:密码)")
@@ -1260,7 +1260,7 @@ impl ApiDebugView {
                     div()
                         .flex_1()
                         .min_w(px(200.))
-                        .child(Input::new(&self.bearer_token).small().mask_toggle()),
+                        .child(crate::ui::theme::xp_input(Input::new(&self.bearer_token), cx).small().mask_toggle()),
                 )
                 .child(
                     Label::new("→ Authorization: Bearer <token>")
@@ -1275,12 +1275,12 @@ impl ApiDebugView {
                 .child(
                     div()
                         .w(px(160.))
-                        .child(Input::new(&self.apikey_name).small()),
+                        .child(crate::ui::theme::xp_input(Input::new(&self.apikey_name), cx).small()),
                 )
                 .child(
                     div()
                         .w(px(240.))
-                        .child(Input::new(&self.apikey_value).small().mask_toggle()),
+                        .child(crate::ui::theme::xp_input(Input::new(&self.apikey_value), cx).small().mask_toggle()),
                 )
                 .child(
                     Button::new("api-apikey-loc")
@@ -1389,7 +1389,7 @@ impl ApiDebugView {
                             .w(px(80.))
                             .flex_none(),
                     )
-                    .child(div().w(px(100.)).child(Input::new(&self.timeout_input).small())),
+                    .child(div().w(px(100.)).child(crate::ui::theme::xp_input(Input::new(&self.timeout_input), cx).small())),
             )
             .child(
                 h_flex()
@@ -1402,7 +1402,7 @@ impl ApiDebugView {
                             .w(px(80.))
                             .flex_none(),
                     )
-                    .child(div().w(px(100.)).child(Input::new(&self.redirects_input).small()))
+                    .child(div().w(px(100.)).child(crate::ui::theme::xp_input(Input::new(&self.redirects_input), cx).small()))
                     .child(
                         Label::new("（0 = 不跟随重定向）")
                             .text_xs()
@@ -2255,13 +2255,13 @@ impl ApiDebugView {
                         div()
                             .w(px(110.))
                             .flex_none()
-                            .child(Input::new(&name_state).small()),
+                            .child(crate::ui::theme::xp_input(Input::new(&name_state), cx).small()),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(80.))
-                            .child(Input::new(&value_state).small()),
+                            .child(crate::ui::theme::xp_input(Input::new(&value_state), cx).small()),
                     )
                     .child(
                         Button::new(SharedString::from(format!("api-env-var-del-{vix}")))
@@ -2432,7 +2432,7 @@ impl Render for ApiDebugView {
                     .flex_1()
                     .min_w(px(200.))
                     .child(
-                        Input::new(&self.url_input)
+                        crate::ui::theme::xp_input(Input::new(&self.url_input), cx)
                             .small()
                             .cleanable(true),
                     ),

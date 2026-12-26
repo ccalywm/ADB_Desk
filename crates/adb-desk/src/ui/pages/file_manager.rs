@@ -952,6 +952,7 @@ impl FileBrowser {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件夹名称"));
         let this = cx.weak_entity();
         let current = self.device_path.clone();
+        let xp_theme = crate::ui::theme::is_xp_active(cx);
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
@@ -959,7 +960,7 @@ impl FileBrowser {
             alert
                 .title("在设备上新建文件夹")
                 .width(px(420.))
-                .child(Input::new(&input).cleanable(true))
+                .child(crate::ui::theme::xp_input_with(Input::new(&input), xp_theme).cleanable(true))
                 .description(format!("将创建于设备目录 {current} 内"))
                 .show_cancel(true)
                 .ok_text("创建")
@@ -1010,6 +1011,7 @@ impl FileBrowser {
         }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name.clone()));
         let this = cx.weak_entity();
+        let xp_theme = crate::ui::theme::is_xp_active(cx);
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
@@ -1017,7 +1019,7 @@ impl FileBrowser {
             alert
                 .title(format!("重命名：{name}"))
                 .width(px(420.))
-                .child(Input::new(&input).cleanable(true))
+                .child(crate::ui::theme::xp_input_with(Input::new(&input), xp_theme).cleanable(true))
                 .show_cancel(true)
                 .ok_text("重命名")
                 .on_ok(move |_, window, cx| {
@@ -1129,6 +1131,7 @@ impl FileBrowser {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件夹名称"));
         let this = cx.weak_entity();
         let current = self.local_path.display().to_string();
+        let xp_theme = crate::ui::theme::is_xp_active(cx);
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
@@ -1136,7 +1139,7 @@ impl FileBrowser {
             alert
                 .title("在本地新建文件夹")
                 .width(px(420.))
-                .child(Input::new(&input).cleanable(true))
+                .child(crate::ui::theme::xp_input_with(Input::new(&input), xp_theme).cleanable(true))
                 .description(format!("将创建于 {current}"))
                 .show_cancel(true)
                 .ok_text("创建")
@@ -1222,6 +1225,7 @@ impl FileBrowser {
         }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name.clone()));
         let this = cx.weak_entity();
+        let xp_theme = crate::ui::theme::is_xp_active(cx);
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let input = input.clone();
             let this = this.clone();
@@ -1229,7 +1233,7 @@ impl FileBrowser {
             alert
                 .title(format!("重命名：{name}"))
                 .width(px(420.))
-                .child(Input::new(&input).cleanable(true))
+                .child(crate::ui::theme::xp_input_with(Input::new(&input), xp_theme).cleanable(true))
                 .show_cancel(true)
                 .ok_text("重命名")
                 .on_ok(move |_, window, cx| {
@@ -2552,7 +2556,7 @@ impl Render for FileBrowser {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    Input::new(&self.device_path_input)
+                                    crate::ui::theme::xp_input(Input::new(&self.device_path_input), cx)
                                         .small()
                                         .cleanable(true),
                                 ),
@@ -2560,7 +2564,7 @@ impl Render for FileBrowser {
                         .child(
                             div()
                                 .w(px(150.))
-                                .child(Input::new(&self.device_filter).small().cleanable(true)),
+                                .child(crate::ui::theme::xp_input(Input::new(&self.device_filter), cx).small().cleanable(true)),
                         ),
                 )
                 // 操作按钮行
@@ -3060,12 +3064,12 @@ impl Render for FileBrowser {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.local_path_input).small().cleanable(true)),
+                                .child(crate::ui::theme::xp_input(Input::new(&self.local_path_input), cx).small().cleanable(true)),
                         )
                         .child(
                             div()
                                 .w(px(150.))
-                                .child(Input::new(&self.local_filter).small().cleanable(true)),
+                                .child(crate::ui::theme::xp_input(Input::new(&self.local_filter), cx).small().cleanable(true)),
                         ),
                 )
                 .child({

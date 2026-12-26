@@ -755,7 +755,7 @@ impl Render for NetworkMonitorView {
                             div()
                                 .w(px(110.))
                                 .flex_none()
-                                .child(Input::new(&self.mqtt_port_input).small()),
+                                .child(crate::ui::theme::xp_input(Input::new(&self.mqtt_port_input), cx).small()),
                         ),
                 )
             })
@@ -944,7 +944,7 @@ impl Render for NetworkMonitorView {
                 div()
                     .w(px(280.))
                     .flex_none()
-                    .child(Input::new(&self.filter_input).small().cleanable(true)),
+                    .child(crate::ui::theme::xp_input(Input::new(&self.filter_input), cx).small().cleanable(true)),
             )
             // 协议类型
             .child(

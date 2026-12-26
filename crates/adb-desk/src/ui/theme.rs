@@ -16,6 +16,7 @@ use gpui::{
     linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -86,6 +87,79 @@ pub fn xp_button(
                         .text_color(rgb(0x1A1A1A)),
                 )
                 .child(Label::new(label).text_xs().text_color(rgb(0x1A1A1A))),
+        )
+}
+
+/// XP 主题下统一美化输入框（内凹控件质感，D-061 视觉精修）：
+/// 深蓝灰边框 `#7F9DB9`、纯白底 `#FFFFFF`、2px 圆角、左右 8px 内边距、
+/// 高度下限 27px。非 XP 主题原样返回，不影响浅色/深色外观。
+pub fn xp_input(input: Input, cx: &App) -> Input {
+    xp_input_with(input, is_xp_active(cx))
+}
+
+/// 同 `xp_input`，但接收预先计算的 XP 激活状态——用于 AlertDialog 等
+/// 需要 `'static` 闭包的场景（闭包内无法再借用 `cx`）。
+pub fn xp_input_with(input: Input, xp: bool) -> Input {
+    if !xp {
+        return input;
+    }
+    input
+        .bg(rgb(0xFFFFFF))
+        .border_1()
+        .border_color(rgb(0x7F9DB9))
+        .rounded(px(2.))
+        .px(px(8.))
+        .min_h(px(27.))
+}
+
+/// XP 主题下可自定义前景色（如暗砖红危险文字）的普通按钮：
+/// 与 `xp_button` 同一套乳白微渐变 + `#003C74` 边框 + hover 琥珀橙描边，
+/// 仅图标/文字颜色由 `fg` 指定；支持禁用态与可选 tooltip。
+pub fn xp_tinted_button(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    fg: gpui::Rgba,
+    disabled: bool,
+    tooltip: Option<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(0x003C74))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(0xFFFFFF), 0.0),
+            linear_color_stop(rgb(0xE3DFCE), 1.0),
+        ))
+        .opacity(if disabled { 0.55 } else { 1.0 })
+        .when(!disabled, |this| {
+            this.hover(|s| {
+                s.border_color(rgb(0xF8B330)).bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xFFFDF5), 0.0),
+                    linear_color_stop(rgb(0xF3EDD8), 1.0),
+                ))
+            })
+            .cursor_pointer()
+            .on_click(on_click)
+        })
+        .when_some(tooltip, |this, tip| {
+            this.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+        })
+        .child(
+            gpui_kit::component::h_flex()
+                .gap_1()
+                .items_center()
+                .child(Icon::new(icon).small().text_color(fg))
+                .child(Label::new(label).text_xs().text_color(fg)),
         )
 }
 

@@ -82,14 +82,28 @@
       微渐变、hover `#F8B330` 琥珀橙描边、禁用态降透明度）。
 - [x] `ui/theme.rs`：新增 `is_xp_active(cx)` 与 `xp_button(...)`；全局圆角改为
       `radius=3`/`radius_lg=4`（同步更新 XP 配置单测断言）。
+- [x] 第三轮主工作区修复（2026-12-26 用户 5 项反馈）：
+      - `device_discovery.rs`：列表行常态 `#FCFBF7`/斑马纹 `#F3F1E6` + 边框
+        `#ACA899` + 主次文字 `#111111`/`#555555`，hover `#E8F1FC`，勾选选中
+        `#316AC5` 全文字反白；行内与批量「打开 ADB」「改 IP」「重启」XP 下
+        统一乳白微渐变按钮（「重启」暗砖红 `#B81D13` 文字/图标）；跳过提示
+        XP 改 `#9A5B00`。
+      - `theme.rs` + 全部页面 Input 调用点：新增 `xp_input`/`xp_input_with`，
+        XP 下统一纯白底、`#7F9DB9` 边框、2px 圆角、8px 左右内边距、27px 最小
+        高度（四边独立内凹色 GPUI 不支持）。
+      - `sidebar.rs`：XP 任务窗格菜单字号 13px、行高 30px、项间距 4px、图标
+        文字间距 8px，底部设置同步放大。
+      - `bottom_panel.rs`：XP 下自绘一体化 Tab，激活项 `#ECE9D8` + 顶部 2px
+        `#F8B330` 高亮条，未激活 `#D9D0B8`。
 - [x] 验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
       **295/295 通过**；`cargo clippy --offline --all-targets` 23 bin / 38 test
       与基线一致零新增；Windows/macOS/Linux release 界面回归待用户执行。
 - [ ] 待用户验收：标题栏 4 态循环与设置页下拉 + 重启持久化；XP 标题栏三段高光、
       立体窗口按钮与 macOS 原生红绿灯；XP 任务窗格侧栏（展开/折叠/模块切换/
-      设置入口）；设备信息卡片浮雕渐变与 4px 圆角、「刷新」「按内存」按钮 XP
-      质感与 hover 琥珀橙描边、工具栏双线分隔；切回浅色/深色/跟随系统无残留；
-      Tahoma 字体与中文回退。
+      设置入口/字号与间距）；设备信息卡片浮雕渐变与 4px 圆角、「刷新」「按内存」
+      按钮 XP 质感与 hover 琥珀橙描边、工具栏双线分隔；设备发现列表常态/悬停/
+      选中配色与按钮；全页面 XP 输入框；底部 Tab 激活高亮；切回浅色/深色/跟随
+      系统无残留；Tahoma 字体与中文回退。
 
 ## 第三阶段已完成任务
 
