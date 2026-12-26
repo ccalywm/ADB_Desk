@@ -2117,3 +2117,29 @@
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test（清理两处
   既有 `let _ =` unit 告警，低于原基线 23/38）。
+
+---
+
+## D-066 XP 任务窗格立体化、分栏立体边界与 GroupBox 画布（2026-12-26）
+
+1. **任务窗格标题条**（`sidebar.rs`）：`功能模块` 标题条改左深右亮横向渐变
+   `#0046C7 → #3A86FF`、顶角 5px、底部 1px 亮蓝高光分隔线 `#73ADFF`，
+   标题白色加粗 13px。
+2. **菜单选中态/悬停态/图标**（`sidebar.rs`）：
+   - 选中：垂直微渐变 `#3C81F0 → #2259B8`、`3px` 圆角、`1px #174596`
+     深蓝描边、顶部 1px `#6AA5FF` 内高光（inset shadow）、白字加粗；
+     设置/关于项同步。
+   - 未选中 hover：`rgba(255,255,255,0.55)` 透明白底 + `1px #7DA2CE`
+     浅蓝边框，文字保持深蓝高亮 `#0B3385`。
+   - 未选中 XP 菜单/设置图标统一经典钴蓝 `#1B4B9C`，选中统一纯白。
+3. **XP 分栏立体边界**（`title_bar.rs`、`root.rs`）：标题栏下沿为 1px
+   `#002D96` + 下方 1px 白色高光线；XP 下侧栏与右侧工作区之间新增 2px
+   垂直双线分隔（左 `#5A7EDC` + 右 `#FFFFFF`）。
+4. **GroupBox 画布**（`devices.rs`）：设备管理页设备卡片与顶部操作工具栏
+   容器在 XP 下统一 `4px` 圆角、`#C5C2B2` 边框、`#FCFBF7` 柔象牙白底、
+   顶部 1px 白色内高光（inset shadow），与 `#ECE9D8` 奶油画布形成浮雕层次。
+5. **底部面板内凹视口**（`bottom_panel.rs`）：XP 下输出区域增加 2px 圆角
+   视口与双 inset shadow 内凹边框（上/左 1px `#808080`、下/右 1px `#FFFFFF`）。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与上轮基线
+  一致零新增。

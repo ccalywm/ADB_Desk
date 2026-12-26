@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Subscription, Styled as _, Window, div,
+    Render, SharedString, Subscription, Styled as _, Window, div, px, rgb,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -1688,6 +1688,17 @@ impl Render for Root {
                     .min_h_0()
                     .items_stretch()
                     .child(nav)
+                    // XP 分栏立体边界：任务窗格与右侧工作区之间加 2px 垂直
+                    // 双线分隔（左 1px #5A7EDC + 右 1px #FFFFFF），消除硬拼接。
+                    .when(theme_mode.is_xp(), |this| {
+                        this.child(
+                            h_flex()
+                                .flex_none()
+                                .h_full()
+                                .child(div().w(px(1.)).h_full().bg(rgb(0x5A7EDC)))
+                                .child(div().w(px(1.)).h_full().bg(rgb(0xFFFFFF))),
+                        )
+                    })
                     .child(main_area),
             )
             .when_some(picker_overlay, |this, overlay| this.child(overlay))

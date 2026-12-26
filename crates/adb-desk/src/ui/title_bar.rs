@@ -523,7 +523,18 @@ pub fn render(
                 ));
         }
     }
-    bar
+    // XP 标题栏下沿：1px 深蓝边线（bar 自带 #002D96 border_b）+ 下方 1px
+    // 高光白线，与淡黄色主工作区拉开物理层次（D-066）。
+    if is_xp {
+        gpui_kit::component::v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(bar)
+            .child(div().w_full().h(px(1.)).bg(rgb(0xFFFFFF)))
+            .into_any_element()
+    } else {
+        bar.into_any_element()
+    }
 }
 
 /// XP 标题栏辅助按钮：白色图标、透明底、hover 白色半透明底（D-061）。

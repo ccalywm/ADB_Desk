@@ -3,9 +3,9 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, App, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    WeakEntity, div, img, linear_color_stop, linear_gradient, px, rgb,
+    AnyElement, App, BoxShadow, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    WeakEntity, div, hsla, img, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::label::Label;
@@ -198,7 +198,8 @@ fn render_xp(
     let about_active = active == ModulePage::About;
     let version_badge = format!("v{}", env!("CARGO_PKG_VERSION"));
 
-    // 功能模块分组卡片：白边 4px 圆角，标题条深蓝→亮蓝横向渐变，主体淡云蓝。
+    // 功能模块分组卡片：白边分组框，标题条改用更饱满的左深右亮横向渐变
+    // （#0046C7 → #3A86FF），顶角 5px，底部 1px 亮蓝高光分隔线 #73ADFF。
     let nav_items = ModulePage::nav_items()
         .into_iter()
         .enumerate()
@@ -209,9 +210,29 @@ fn render_xp(
                 .id(("xp-nav-item", idx))
                 .w_full()
                 .rounded(px(3.))
-                .when(is_active, |this| this.bg(rgb(0x316AC5)))
+                .border_1()
+                .border_color(if is_active {
+                    rgb(0x174596).into()
+                } else {
+                    hsla(0.0, 0.0, 1.0, 0.0)
+                })
+                // 选中态：垂直立体微渐变 + 1px 深蓝描边 + 顶部 1px 亮蓝高光。
+                .when(is_active, |this| {
+                    this.bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(0x3C81F0), 0.0),
+                        linear_color_stop(rgb(0x2259B8), 1.0),
+                    ))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(1.), rgb(0x6AA5FF).into()).inset(),
+                    ])
+                })
+                // 未选中 hover：透明白高亮 + 1px 浅蓝边框，文字保持深蓝高亮。
                 .when(!is_active, |this| {
-                    this.hover(|s| s.bg(rgb(0xB5C9F2)))
+                    this.hover(|s| {
+                        s.bg(hsla(0.0, 0.0, 1.0, 0.55))
+                            .border_color(rgb(0x7DA2CE))
+                    })
                 })
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
@@ -226,10 +247,15 @@ fn render_xp(
                         .items_center()
                         .when(collapsed, |this| this.justify_center())
                         .child(
+                            // XP 下未选中图标统一经典钴蓝 #1B4B9C，选中反白。
                             Icon::new(module.icon())
                                 .small()
                                 .flex_none()
-                                .text_color(module.icon_color()),
+                                .text_color(if is_active {
+                                    rgb(0xFFFFFF)
+                                } else {
+                                    rgb(0x1B4B9C)
+                                }),
                         )
                         .when(!collapsed, |this| {
                             this.child(
@@ -237,7 +263,7 @@ fn render_xp(
                                     .truncate()
                                     .text_size(px(13.))
                                     .when(is_active, |d| {
-                                        d.font_medium().text_color(rgb(0xFFFFFF))
+                                        d.font_semibold().text_color(rgb(0xFFFFFF))
                                     })
                                     .when(!is_active, |d| d.text_color(rgb(0x0B3385)))
                                     .child(module.title()),
@@ -248,26 +274,30 @@ fn render_xp(
 
     let nav_card = v_flex()
         .w_full()
-        .rounded(px(4.))
+        .rounded(px(5.))
         .border_1()
         .border_color(rgb(0xFFFFFF))
         .overflow_hidden()
         .child(
             h_flex()
                 .w_full()
-                .h(px(24.))
+                .h(px(26.))
                 .px(px(6.))
                 .items_center()
                 .when(collapsed, |this| this.justify_center())
+                .rounded_tl(px(5.))
+                .rounded_tr(px(5.))
                 .bg(linear_gradient(
                     90.0,
-                    linear_color_stop(rgb(0x0050D0), 0.0),
-                    linear_color_stop(rgb(0x2B72E8), 1.0),
+                    linear_color_stop(rgb(0x0046C7), 0.0),
+                    linear_color_stop(rgb(0x3A86FF), 1.0),
                 ))
+                .border_b_1()
+                .border_color(rgb(0x73ADFF))
                 .child(
                     Label::new(if collapsed { "模块" } else { "功能模块" })
                         .font_semibold()
-                        .text_xs()
+                        .text_size(px(13.))
                         .text_color(rgb(0xFFFFFF)),
                 ),
         )
@@ -285,9 +315,27 @@ fn render_xp(
         .id("sidebar-settings-item")
         .w_full()
         .rounded(px(3.))
-        .when(settings_active, |this| this.bg(rgb(0x316AC5)))
+        .border_1()
+        .border_color(if settings_active {
+            rgb(0x174596).into()
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.0)
+        })
+        .when(settings_active, |this| {
+            this.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x3C81F0), 0.0),
+                linear_color_stop(rgb(0x2259B8), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), rgb(0x6AA5FF).into()).inset(),
+            ])
+        })
         .when(!settings_active, |this| {
-            this.hover(|s| s.bg(rgb(0xB5C9F2)))
+            this.hover(|s| {
+                s.bg(hsla(0.0, 0.0, 1.0, 0.55))
+                    .border_color(rgb(0x7DA2CE))
+            })
         })
         .cursor_pointer()
         .on_click({
@@ -313,7 +361,7 @@ fn render_xp(
                         .text_color(if settings_active {
                             rgb(0xFFFFFF)
                         } else {
-                            rgb(0x0B3385)
+                            rgb(0x1B4B9C)
                         }),
                 )
                 .when(!collapsed, |this| {
@@ -322,7 +370,7 @@ fn render_xp(
                             .truncate()
                             .text_size(px(13.))
                             .when(settings_active, |d| {
-                                d.font_medium().text_color(rgb(0xFFFFFF))
+                                d.font_semibold().text_color(rgb(0xFFFFFF))
                             })
                             .when(!settings_active, |d| d.text_color(rgb(0x0B3385)))
                             .child("设置"),
@@ -336,9 +384,27 @@ fn render_xp(
         .id("sidebar-about-item")
         .w_full()
         .rounded(px(3.))
-        .when(about_active, |this| this.bg(rgb(0x316AC5)))
+        .border_1()
+        .border_color(if about_active {
+            rgb(0x174596).into()
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.0)
+        })
+        .when(about_active, |this| {
+            this.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x3C81F0), 0.0),
+                linear_color_stop(rgb(0x2259B8), 1.0),
+            ))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), rgb(0x6AA5FF).into()).inset(),
+            ])
+        })
         .when(!about_active, |this| {
-            this.hover(|s| s.bg(rgb(0xB5C9F2)))
+            this.hover(|s| {
+                s.bg(hsla(0.0, 0.0, 1.0, 0.55))
+                    .border_color(rgb(0x7DA2CE))
+            })
         })
         .cursor_pointer()
         .on_click({
@@ -369,7 +435,7 @@ fn render_xp(
                             .truncate()
                             .text_size(px(13.))
                             .when(about_active, |d| {
-                                d.font_medium().text_color(rgb(0xFFFFFF))
+                                d.font_semibold().text_color(rgb(0xFFFFFF))
                             })
                             .when(!about_active, |d| d.text_color(rgb(0x0B3385)))
                             .child("关于"),

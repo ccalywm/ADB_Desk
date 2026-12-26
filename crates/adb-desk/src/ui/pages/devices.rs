@@ -8,8 +8,8 @@
 // - 重启 ADB Server（AlertDialog 二次确认，约束 3.1-9）
 // - ADB 未配置 / 版本冲突（KI-002）的中文提示
 use gpui::{
-    AnyElement, App, AppContext as _, IntoElement as _, ParentElement as _, Styled as _, Window,
-    div, hsla, px,
+    AnyElement, App, AppContext as _, BoxShadow, IntoElement as _, ParentElement as _, Styled as _,
+    Window, div, hsla, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -51,7 +51,7 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
     let pair_ctx = ctx.clone();
     let restart_ctx = ctx.clone();
 
-    let toolbar = h_flex()
+    let toolbar_inner = h_flex()
         .w_full()
         .gap_2()
         .items_center()
@@ -151,6 +151,24 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                     confirm_restart_server(restart_ctx.clone(), window, cx);
                 }),
         );
+    // XP 经典 GroupBox 操作工具栏容器：4px 圆角、暖灰褐边框 #C5C2B2、
+    // 柔象牙白底 #FCFBF7、顶部 1px 白色内高光（inset shadow 不占布局）。
+    let toolbar: AnyElement = if xp {
+        v_flex()
+            .w_full()
+            .p_2()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(0xC5C2B2))
+            .bg(rgb(0xFCFBF7))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), rgb(0xFFFFFF).into()).inset(),
+            ])
+            .child(toolbar_inner)
+            .into_any_element()
+    } else {
+        toolbar_inner.into_any_element()
+    };
 
     // 设备列表 / 空状态
     let list_area: AnyElement = if devices.is_empty() {
@@ -178,7 +196,7 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
             .children(
                 devices
                     .iter()
-                    .map(|device| device_card(device, ctx, border, muted_fg, danger)),
+                    .map(|device| device_card(device, ctx, border, muted_fg, danger, xp)),
             )
             .into_any_element()
     };
@@ -256,6 +274,7 @@ fn device_card(
     border: gpui::Hsla,
     muted_fg: gpui::Hsla,
     danger: gpui::Hsla,
+    xp: bool,
 ) -> AnyElement {
     let (h, s, l) = device.state.color_hsl();
     let state_color = hsla(h, s, l, 1.0);
@@ -299,9 +318,17 @@ fn device_card(
         .w_full()
         .p_3()
         .gap_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(border)
+        // XP GroupBox：4px 圆角 + 暖灰褐边框 #C5C2B2 + 柔象牙白底 + 顶部 1px 白高光
+        .when(xp, |this| {
+            this.rounded(px(4.))
+                .border_1()
+                .border_color(rgb(0xC5C2B2))
+                .bg(rgb(0xFCFBF7))
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), rgb(0xFFFFFF).into()).inset(),
+                ])
+        })
+        .when(!xp, |this| this.rounded_lg().border_1().border_color(border))
         // 第一行：状态点 + 显示名 + 状态文字 + 收藏
         .child(
             h_flex()

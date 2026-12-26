@@ -4,9 +4,9 @@
 // 第五阶段整改：顶部拖拽条支持鼠标调整面板高度（gpui on_drag/on_drag_move，
 // 拖拽过程实时改高度，松手后由 Root 持久化）。
 use gpui::{
-    App, AppContext as _, Context, DragMoveEvent, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    div, px, rgb,
+    App, AppContext as _, BoxShadow, Context, DragMoveEvent, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, div, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -204,6 +204,37 @@ pub fn render(
             }
         });
 
+    // XP：底部输出区域加经典内凹视口边框（上/左 1px #808080、下/右 1px #FFFFFF，
+    // 圆角 2px；用两条 inset shadow 实现四边独立着色，不占布局）。
+    let body_viewport: gpui::AnyElement = if xp {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(2.))
+            .child(
+                div()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .rounded(px(2.))
+                    .bg(cx.theme().background)
+                    .shadow(vec![
+                        BoxShadow::new(px(1.), px(1.), rgb(0x808080).into()).inset(),
+                        BoxShadow::new(px(-1.), px(-1.), rgb(0xFFFFFF).into()).inset(),
+                    ])
+                    .child(body),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .child(body)
+            .into_any_element()
+    };
+
     v_flex()
         .w_full()
         .h(px(height))
@@ -213,7 +244,7 @@ pub fn render(
         .bg(cx.theme().background)
         .child(resize_bar)
         .child(tab_bar)
-        .child(div().flex_1().min_h_0().w_full().overflow_y_scrollbar().child(body))
+        .child(body_viewport)
 }
 
 /// 渲染传输任务列表（含进度条/取消/重试/清空）。
