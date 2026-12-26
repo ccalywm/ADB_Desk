@@ -2046,6 +2046,7 @@ impl Render for DeviceDiscoveryView {
         // ---------- 能力边界与风险提示（合规约束：常驻提示） ----------
         let boundary_banner = v_flex()
             .w_full()
+            .min_w_0()
             .gap_1()
             .px_3()
             .py_2()
@@ -2053,6 +2054,8 @@ impl Render for DeviceDiscoveryView {
             .bg(gpui::hsla(0.09, 0.85, 0.5, 0.12))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
                     .child(
@@ -2077,7 +2080,12 @@ impl Render for DeviceDiscoveryView {
                     "协议无鉴权、无校验位（同网段任何人都可下发同样指令，属 App 既有设计）；广播仅同子网可达，跨网段请填写已知 IP 单播发现；Windows 首次使用可能需在防火墙放行 UDP 16666 与 26666 入站。非 Android 设备（音频交换机、控制器、走廊屏等）会如实展示但不可操作。",
                 )
                 .text_xs()
-                .text_color(muted_fg),
+                .text_color(muted_fg)
+                // 第二段常驻提示同样需要显式收缩 + 换行，避免在窄容器
+                // 或 XP 主题多一层包裹时被横向裁剪隐藏
+                .w_full()
+                .min_w_0()
+                .whitespace_normal(),
             );
 
         // ---------- 状态行（发现/打开 ADB 中：转圈 + 主色文字；失败：危险色；其余：次要色） ----------

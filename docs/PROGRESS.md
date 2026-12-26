@@ -3586,3 +3586,11 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
     根因是 XP 标题栏设备选择器在 Button 外部重复 `.hover(...)`（gpui 0.3.0 div
     仅允许设置一次 hover）；已移除外层 `.hover`（保留白字白图标，hover 用 ghost
     的 accent 蓝），构建/295 单测/clippy 复核通过，待用户重新 `cargo run` 验证。
+
+- **D-069 Logcat 排查增强与换行修复（2026-12-26，待用户验证）：** 新增包名手动下拉
+  （复用设备包名列表，未输入即可选应用）、预设过滤方案（保存/应用/删除并持久化）、
+  默认崩溃关键词 `Exception/Fatal/Crash` 自动标红（可编辑）、一键抓取现场 `.zip`
+  （Logcat + 截图 + 网络抓包记录 + 设备信息，标准库 STORED ZIP 零新增运行时依赖）；
+  同时修复网络监控能力边界提示所有主题下不换行、设备发现提示 XP 主题下被裁剪隐藏。
+  `cargo build --offline` 零警告、`cargo test --offline` 301/301、`cargo clippy
+  --offline --all-targets` 22 bin / 37 test 与基线一致。界面与真机效果待用户验收。

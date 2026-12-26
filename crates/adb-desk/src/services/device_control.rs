@@ -118,9 +118,8 @@ impl DeviceControlService {
         Ok(())
     }
 
-    /// 一键截图保存到电脑图片目录（用户图片目录，回退桌面/临时目录）。
-    /// 路径由程序固定生成，不接收用户输入；PNG 字节经二进制通道传输。
-    pub async fn screenshot_to_host(&self, serial: &str) -> Result<PathBuf, ControlError> {
+    /// 抓取设备当前屏幕为 PNG 字节（校验 PNG 魔数；截图到电脑与现场包共用）。
+    pub async fn screenshot_png(&self, serial: &str) -> Result<Vec<u8>, ControlError> {
         let out = self
             .adb
             .run_bytes_for_device(
@@ -136,6 +135,13 @@ impl DeviceControlService {
                 raw: head.to_string(),
             });
         }
+        Ok(out.stdout)
+    }
+
+    /// 一键截图保存到电脑图片目录（用户图片目录，回退桌面/临时目录）。
+    /// 路径由程序固定生成，不接收用户输入；PNG 字节经二进制通道传输。
+    pub async fn screenshot_to_host(&self, serial: &str) -> Result<PathBuf, ControlError> {
+        let bytes = self.screenshot_png(serial).await?;
         let dir = host_picture_dir();
         std::fs::create_dir_all(&dir).map_err(|err| ControlError::OperationFailed {
             explain: format!("无法创建截图目录 {}", dir.display()),
@@ -146,7 +152,7 @@ impl DeviceControlService {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let path = dir.join(format!("adb_desk_{secs}.png"));
-        std::fs::write(&path, &out.stdout).map_err(|err| ControlError::OperationFailed {
+        std::fs::write(&path, &bytes).map_err(|err| ControlError::OperationFailed {
             explain: format!("写入截图文件失败 {}", path.display()),
             raw: err.to_string(),
         })?;

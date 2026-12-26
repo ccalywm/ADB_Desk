@@ -87,6 +87,43 @@ impl DeviceInfoService {
         Ok(output.stdout)
     }
 
+    /// 采集现场包用设备信息文本（固定命令逐项执行，单项失败保留中文说明，
+    /// 不因某一项失败中断整个现场包；D-069）。
+    pub async fn collect_report_text(&self, serial: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut out = format!(
+            "设备信息（序列号：{serial}）\n采集时间：{}\n\n",
+            crate::domain::file::format_unix_time(now)
+        );
+        let sections: [(&str, &str); 9] = [
+            ("系统属性（getprop）", "getprop"),
+            ("屏幕尺寸（wm size）", "wm size"),
+            ("屏幕密度（wm density）", "wm density"),
+            ("CPU 信息（/proc/cpuinfo）", "cat /proc/cpuinfo"),
+            ("内存信息（/proc/meminfo）", "cat /proc/meminfo"),
+            ("分区容量（df -k）", "df -k"),
+            ("电池状态（dumpsys battery）", "dumpsys battery"),
+            ("网络接口（ip -4 addr show）", "ip -4 addr show"),
+            ("开机时长（/proc/uptime）", "cat /proc/uptime"),
+        ];
+        for (title, command) in sections {
+            out.push_str("========== ");
+            out.push_str(title);
+            out.push_str(" ==========\n");
+            match self.shell(serial, command).await {
+                Ok(text) => out.push_str(text.trim_end()),
+                Err(err) => {
+                    out.push_str(&format!("读取失败：{err}"));
+                }
+            }
+            out.push_str("\n\n");
+        }
+        out
+    }
+
     /// 采集静态信息（进入页面/切设备时调用一次；页面缓存）。
     ///
     /// 并行发起 getprop 与其余查询（gpui 后台执行器上 join），

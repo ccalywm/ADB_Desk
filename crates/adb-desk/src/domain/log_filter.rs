@@ -56,6 +56,37 @@ impl MinLevel {
             Self::Fatal => 5,
         }
     }
+
+    /// 预设过滤方案持久化编码（与枚举顺序一致，越界回退 Verbose）。
+    pub fn to_code(self) -> u8 {
+        self.threshold()
+    }
+
+    /// 从预设过滤方案编码还原（未知值回退 Verbose，兼容手改配置）。
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Debug,
+            2 => Self::Info,
+            3 => Self::Warn,
+            4 => Self::Error,
+            5 => Self::Fatal,
+            _ => Self::Verbose,
+        }
+    }
+}
+
+#[cfg(test)]
+mod min_level_code_tests {
+    use super::MinLevel;
+
+    #[test]
+    fn 最低级别编码往返一致() {
+        for level in MinLevel::ALL {
+            assert_eq!(MinLevel::from_code(level.to_code()), level);
+        }
+        // 手改配置越界值回退 Verbose
+        assert_eq!(MinLevel::from_code(255), MinLevel::Verbose);
+    }
 }
 
 /// 过滤规则。全部条件为 AND 关系；未设置的维度不参与过滤。

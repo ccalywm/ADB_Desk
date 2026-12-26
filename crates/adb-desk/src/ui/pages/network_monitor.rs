@@ -920,7 +920,8 @@ impl Render for NetworkMonitorView {
                 .text_color(muted_fg)
                 .flex_1()
                 .min_w_0()
-                .truncate(),
+                // 能力边界是常驻合规提示，必须完整换行显示，不能单行截断
+                .whitespace_normal(),
             );
 
         // ---------- 过滤行 ----------

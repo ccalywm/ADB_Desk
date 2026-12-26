@@ -5,6 +5,7 @@ pub mod device_control;
 pub mod device_discovery;
 pub mod device_info_service;
 pub mod device_service;
+pub mod field_bundle;
 pub mod file_service;
 pub mod transfer;
 pub mod logcat_service;

@@ -1215,9 +1215,13 @@ impl Root {
                 let root = cx.weak_entity();
                 let cols = self.config.logcat_view.clone();
                 let export_dir = self.config.export_dir.clone();
+                // D-069：现场包需截图、设备信息与网络抓包记录
+                let control = self.device_control_service.clone();
+                let info = self.device_info_service.clone();
+                let monitor = self.network_monitor_service.clone();
                 let view = cx.new(|cx| {
                     crate::ui::pages::logcat::LogcatView::new(
-                        service, root, serial, cols, export_dir, window, cx,
+                        service, root, serial, cols, export_dir, control, info, monitor, window, cx,
                     )
                 });
                 self.logcat_view = Some(view);
@@ -1678,6 +1682,7 @@ impl Render for Root {
         let body_inner = h_flex()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .items_stretch()
             .child(nav)
             // XP 分栏立体边界：任务窗格与右侧工作区之间加 2px 垂直
@@ -1708,6 +1713,7 @@ impl Render for Root {
                     h_flex()
                         .flex_1()
                         .min_h_0()
+                        .min_w_0()
                         .w_full()
                         .bg(rgb(0x3D95FF))
                         .p(px(1.))
@@ -1716,6 +1722,7 @@ impl Render for Root {
                             h_flex()
                                 .flex_1()
                                 .min_h_0()
+                                .min_w_0()
                                 .w_full()
                                 .items_stretch()
                                 .child(body_inner),

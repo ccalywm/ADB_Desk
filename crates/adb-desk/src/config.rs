@@ -73,7 +73,36 @@ fn default_logcat_buffer_capacity() -> usize {
     100_000
 }
 
-/// Logcat 视图列显示设置（第四阶段返工：用户可自定义时间格式与各列开关）。
+/// Logcat 预设过滤方案（D-069）：保存一组常用过滤组合（名称 + 各过滤输入 +
+/// 最低级别 + 是否正则），一键应用；持久化到 config.toml [logcat_view]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogcatFilterPreset {
+    /// 预设名称（用户命名；同名保存时覆盖）
+    pub name: String,
+    /// PID 输入框内容
+    pub pid: String,
+    /// 包名/进程名输入框内容
+    pub process: String,
+    /// Tag 输入框内容
+    pub tag: String,
+    /// 关键词输入框内容
+    pub keyword: String,
+    /// 正则输入框内容
+    pub regex: String,
+    /// 是否启用正则
+    pub use_regex: bool,
+    /// 最低级别（MinLevel 枚举序号：0=Verbose … 5=Fatal）
+    pub min_level: u8,
+}
+
+/// 默认崩溃排查高亮关键词（自动标红，D-069）。
+fn default_logcat_highlight_keywords() -> Vec<String> {
+    vec!["Exception".to_string(), "Fatal".to_string(), "Crash".to_string()]
+}
+
+/// Logcat 视图显示设置（第四阶段返工：用户可自定义时间格式与各列开关；
+/// D-069 扩展预设过滤方案与高亮关键词）。
 /// time_format 复用 domain 层的 LogcatTimeFormat（serde snake_case）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,6 +119,11 @@ pub struct LogcatViewConfig {
     pub show_tag: bool,
     /// 消息自动换行（返工 R5：开=行高动态换行；关=单行+列表横向滚动）
     pub wrap_message: bool,
+    /// 预设过滤方案（D-069）
+    pub filter_presets: Vec<LogcatFilterPreset>,
+    /// 崩溃排查高亮关键词（不区分大小写自动标红；D-069 默认
+    /// Exception/Fatal/Crash；空数组 = 关闭预设高亮）
+    pub highlight_keywords: Vec<String>,
 }
 
 impl Default for LogcatViewConfig {
@@ -101,6 +135,8 @@ impl Default for LogcatViewConfig {
             show_level: true,
             show_tag: true,
             wrap_message: false,
+            filter_presets: Vec::new(),
+            highlight_keywords: default_logcat_highlight_keywords(),
         }
     }
 }

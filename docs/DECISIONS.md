@@ -2193,3 +2193,37 @@
    `#7DA2CE` 描边暂无法经组件库主题 API 表达（如实记录）。
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致。
+
+---
+
+## D-069 Logcat 排查增强、现场包与两处换行修复（2026-12-26）
+
+1. **包名手动下拉**（`logcat.rs`）：过滤工具栏进程名输入框右侧新增「应用」下拉按钮，
+   数据源复用 `LogcatService::packages()`（进入页面即拉取，`PackagesUpdated` 更新），
+   列表可滚动，选中后写回进程名输入框并立即应用过滤；原有输入即弹补全保留。
+2. **预设过滤方案 + 崩溃高亮**（`config.rs`、`logcat.rs`、`log_filter.rs`）：
+   - `LogcatViewConfig` 新增 `filter_presets: Vec<LogcatFilterPreset>`（名称/PID/包名/Tag/
+     关键词/正则/是否正则/最低级别编码）与 `highlight_keywords: Vec<String>`（默认
+     `Exception`、`Fatal`、`Crash`），`#[serde(default)]` 兼容旧配置；
+   - 工具栏「预设」下拉可一键应用、保存当前过滤（同名覆盖、持久化到 config.toml）；
+     管理面板支持保存/应用/删除预设与编辑高亮关键词（逗号/分号分隔，去重）；
+   - 消息渲染改用 `gpui::StyledText` + `HighlightStyle`：预设关键词自动标红加粗（选中行
+     改高对比色避免蓝底红字），过滤关键词仍琥珀底高亮，重叠时红色优先；换行/不换行与
+     续行堆栈均生效。
+3. **一键抓取现场（Bugreport 现场包）**（`logcat.rs`、`device_control.rs`、
+   `device_info_service.rs`、`services/field_bundle.rs`）：
+   - 工具栏「抓取现场」按钮（无设备/打包中禁用）：采集当前可见 Logcat（threadtime）、
+     屏幕截图 PNG（失败不阻断，摘要注明原因）、网络监控当前缓存记录（JSON Lines）、
+     设备信息文本（getprop/wm/cpuinfo/meminfo/df/battery/ip/uptime），打包
+     `bugreport_<序列号>_<时间戳>.zip` 写入默认导出目录（未设 = 下载/文档/桌面）；
+   - ZIP 写入零新增运行时依赖：`field_bundle.rs` 用标准库实现 STORED ZIP（CRC-32 +
+     本地头 + 中央目录 + EOCD），不引入 `zip` 运行时依赖；采集/写盘全部在后台执行器异步
+     执行，完成后中文通知给出完整路径。
+4. **两处换行修复**：
+   - `network_monitor.rs` 能力边界提示去掉 `.truncate()` 改为 `.whitespace_normal()`，
+     所有主题下完整换行显示；
+   - `device_discovery.rs` 能力边界第二条提示补 `.w_full().min_w_0().whitespace_normal()`，
+     首条所在 `h_flex` 与提示容器补 `w_full()/min_w_0()`，`root.rs` XP 蓝框嵌套行补
+     `min_w_0()`，修复 XP 主题下文本被横向裁剪隐藏。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline` 301/301；
+  `cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致零新增。
