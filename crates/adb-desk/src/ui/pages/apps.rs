@@ -1232,6 +1232,7 @@ impl Render for AppsView {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
@@ -1295,7 +1296,16 @@ impl Render for AppsView {
                 } else {
                     ("未运行".to_string(), muted_fg)
                 };
-                let name_color = if pkg.disabled { muted_fg } else { fg };
+                // XP 主题选中行为经典蓝底白字；默认主题 accent_foreground 与 accent 对比色一致
+                let name_color = if is_selected {
+                    accent_fg
+                } else if pkg.disabled {
+                    muted_fg
+                } else {
+                    fg
+                };
+                let sub_color = if is_selected { accent_fg } else { muted_fg };
+                let pid_text_color = if is_selected { accent_fg } else { pid_color };
 
                 h_flex()
                     .id(SharedString::from(format!("app-row-{name}")))
@@ -1362,21 +1372,21 @@ impl Render for AppsView {
                     .child(
                         Label::new(version)
                             .text_xs()
-                            .text_color(muted_fg)
+                            .text_color(sub_color)
                             .w(px(120.))
                             .flex_none(),
                     )
                     .child(
                         Label::new(uid_text)
                             .text_xs()
-                            .text_color(muted_fg)
+                            .text_color(sub_color)
                             .w(px(60.))
                             .flex_none(),
                     )
                     .child(
                         Label::new(pid_text)
                             .text_xs()
-                            .text_color(pid_color)
+                            .text_color(pid_text_color)
                             .w(px(70.))
                             .flex_none(),
                     )

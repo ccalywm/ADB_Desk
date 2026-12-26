@@ -16,14 +16,16 @@
 //     会先显式调 save_on_close（remove_window 不触发 on_should_close）。
 // 窗口装饰仍由 main.rs 的 TitleBar::window_options（appears_transparent）隐藏原生白条。
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, WindowControlArea, div, hsla, px,
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::config::ThemeModeChoice;
 use crate::domain::device::{ConnectionType, DeviceState};
@@ -111,15 +113,19 @@ pub fn render(
         })
         .collect();
 
-    // 主题按钮图标：深色显示太阳（点击切亮），浅色/跟随系统显示月亮。
+    let is_xp = theme_mode.is_xp();
+
+    // 主题按钮图标：深色显示太阳（点击切亮），XP 经典显示调色盘，其余显示月亮。
     let theme_icon = match theme_mode {
         ThemeModeChoice::Dark => IconName::Sun,
+        ThemeModeChoice::XpLuna => IconName::Palette,
         _ => IconName::Moon,
     };
     let theme_tip = match theme_mode {
         ThemeModeChoice::Light => "当前：浅色主题（点击切换）",
         ThemeModeChoice::Dark => "当前：深色主题（点击切换）",
         ThemeModeChoice::System => "当前：跟随系统（点击切换）",
+        ThemeModeChoice::XpLuna => "当前：XP 经典主题（点击切换）",
     };
 
     let sidebar_root = root.clone();
@@ -139,12 +145,24 @@ pub fn render(
 
     // 设备选择器：Button + dropdown_menu（PopupMenu 列出全部设备，当前设备打勾）。
     // 注意：dropdown_menu 闭包是 Fn（每次打开重新构建菜单），内部使用捕获变量必须 clone。
-    let device_selector = Button::new("device-selector")
-        .small()
-        .outline()
-        .icon(IconName::Smartphone)
-        .label(device_label)
-        .dropdown_caret(true)
+    // XP 主题：标题栏蓝底上改用 ghost + 白字/白图标/白半透明 hover（▾ 并入 label 保证白色）；
+    // 不改主题 token，避免污染全局按钮配色。
+    let mut device_selector = Button::new("device-selector").small();
+    if is_xp {
+        device_selector = device_selector
+            .ghost()
+            .icon(IconName::Smartphone)
+            .label(format!("{device_label} ▾"))
+            .text_color(rgb(0xFFFFFF))
+            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.18)));
+    } else {
+        device_selector = device_selector
+            .outline()
+            .icon(IconName::Smartphone)
+            .label(device_label)
+            .dropdown_caret(true);
+    }
+    let device_selector = device_selector
         .tooltip("切换当前设备（对文件管理、Logcat 等模块全局生效）")
         .dropdown_menu(move |menu: PopupMenu, _, _| {
             let mut menu = menu.min_w(px(320.));
@@ -207,45 +225,195 @@ pub fn render(
     //    红绿灯已覆盖全部窗口控制。
     const IS_MACOS: bool = cfg!(target_os = "macos");
     let left_pad = if IS_MACOS { px(80.) } else { px(8.) };
+    let sidebar_icon = if sidebar_collapsed {
+        IconName::PanelLeftOpen
+    } else {
+        IconName::PanelLeftClose
+    };
+    let sidebar_tip = if sidebar_collapsed {
+        "展开侧栏"
+    } else {
+        "折叠侧栏"
+    };
+    let panel_icon = if bottom_panel_open {
+        IconName::PanelBottomClose
+    } else {
+        IconName::PanelBottomOpen
+    };
+    let panel_tip = if bottom_panel_open {
+        "收起底部面板"
+    } else {
+        "展开底部面板"
+    };
+    let sep_bg = if is_xp {
+        hsla(0.0, 0.0, 1.0, 0.35)
+    } else {
+        border
+    };
+    let status_fg = if is_xp {
+        hsla(0.0, 0.0, 1.0, 0.9)
+    } else {
+        muted_fg
+    };
+
+    // 辅助控件：XP 下用白图标 + 白半透明 hover 的自绘按钮；其他主题保持原 Button。
+    let sidebar_btn: AnyElement = if is_xp {
+        let r = sidebar_root.clone();
+        xp_icon_button("toggle-sidebar", sidebar_icon, sidebar_tip, move |_, _, cx| {
+            let _ = r.update(cx, |r, cx| r.toggle_sidebar(cx));
+        })
+        .into_any_element()
+    } else {
+        Button::new("toggle-sidebar")
+            .small()
+            .ghost()
+            .icon(sidebar_icon)
+            .tooltip(sidebar_tip)
+            .on_click(move |_, _, cx| {
+                let _ = sidebar_root.update(cx, |r, cx| r.toggle_sidebar(cx));
+            })
+            .into_any_element()
+    };
+    let refresh_btn: AnyElement = if is_xp {
+        let r = refresh_root.clone();
+        let svc = refresh_service.clone();
+        xp_icon_button("refresh-devices", IconName::RefreshCw, "刷新设备列表", move |_, window, cx| {
+            let _ = r.update(cx, |_, cx| {
+                svc.update(cx, |service, cx| service.refresh_once(cx));
+            });
+            crate::services::operation_log::notify_info(window, cx, "正在刷新设备列表……");
+        })
+        .into_any_element()
+    } else {
+        Button::new("refresh-devices")
+            .small()
+            .ghost()
+            .icon(IconName::RefreshCw)
+            .tooltip("刷新设备列表")
+            .on_click(move |_, window, cx| {
+                let _ = refresh_root.update(cx, |_, cx| {
+                    refresh_service.update(cx, |service, cx| service.refresh_once(cx));
+                });
+                crate::services::operation_log::notify_info(window, cx, "正在刷新设备列表……");
+            })
+            .into_any_element()
+    };
+    let panel_btn: AnyElement = if is_xp {
+        let r = panel_root.clone();
+        xp_icon_button("toggle-bottom-panel", panel_icon, panel_tip, move |_, _, cx| {
+            let _ = r.update(cx, |r, cx| r.toggle_bottom_panel(cx));
+        })
+        .into_any_element()
+    } else {
+        Button::new("toggle-bottom-panel")
+            .small()
+            .ghost()
+            .icon(panel_icon)
+            .tooltip(panel_tip)
+            .on_click(move |_, _, cx| {
+                let _ = panel_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
+            })
+            .into_any_element()
+    };
+    let theme_btn: AnyElement = if is_xp {
+        let r = theme_root.clone();
+        xp_icon_button("toggle-theme", theme_icon, theme_tip, move |_, window, cx| {
+            let _ = r.update(cx, |root, cx| {
+                root.cycle_theme(window, cx);
+            });
+        })
+        .into_any_element()
+    } else {
+        Button::new("toggle-theme")
+            .small()
+            .ghost()
+            .icon(theme_icon)
+            .tooltip(theme_tip)
+            .mr_1()
+            .on_click(move |_, window, cx| {
+                let _ = theme_root.update(cx, |root, cx| {
+                    root.cycle_theme(window, cx);
+                });
+            })
+            .into_any_element()
+    };
+    // 应用名称：XP 下白色加粗 + 轻微深色投影（GPUI 无原生 text_shadow，
+    // 用绝对定位的深蓝偏移底层文字模拟，不占布局空间）。
+    let title_block: AnyElement = if is_xp {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .pl_1()
+            .child(Icon::new(IconName::Blocks).small().text_color(rgb(0xFFFFFF)))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .left(px(1.))
+                            .child(
+                                Label::new("ADB Desk")
+                                    .font_semibold()
+                                    .text_color(hsla(0.62, 0.8, 0.2, 0.75)),
+                            ),
+                    )
+                    .child(
+                        Label::new("ADB Desk")
+                            .font_semibold()
+                            .text_color(rgb(0xFFFFFF)),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .pl_1()
+            .child(Icon::new(IconName::Blocks).small())
+            .child(Label::new("ADB Desk").font_semibold())
+            .into_any_element()
+    };
+
+    // 自绘标题栏（返工 P1）：普通按钮在正常客户区可点击；空白间隔设 Drag 拖拽区；
+    // 右侧窗口控制按钮各自设对应 WindowControlArea（经 gpui NC 命中测试触发原生行为）。
+    //
+    // macOS（返工 M1）：红绿灯是系统原生按钮，appears_transparent 只隐藏标题
+    // 文字、红绿灯仍在左上角（gpui-component 定位在 (9,9)）。故：
+    // ① 左侧留出 80px 内边距（同 gpui-component TITLE_BAR_LEFT_PADDING）
+    //    避免红绿灯盖住「ADB Desk」标题；
+    // ② 不渲染自绘的 min/max/close（那是 Windows/Linux 的形态，macOS 上
+    //    多余且错位）——用 window_controls().minimize/maximize 门控，
+    //    红绿灯已覆盖全部窗口控制。
     let mut bar = h_flex()
         .w_full()
-        .h(px(38.))
         .flex_shrink_0()
-        .items_center()
-        .bg(title_bg)
-        .border_b_1()
-        .border_color(border)
+        .items_center();
+    if is_xp {
+        // XP Luna 标题栏：亮天蓝 → 宝石蓝垂直渐变 + 顶部 1px 浅蓝高光条（D-061）。
+        bar = bar
+            .h(px(30.))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x0997FF), 0.0),
+                linear_color_stop(rgb(0x0053EE), 1.0),
+            ))
+            .border_t_1()
+            .border_color(rgb(0xA6D2FF));
+    } else {
+        bar = bar
+            .h(px(38.))
+            .bg(title_bg)
+            .border_b_1()
+            .border_color(border);
+    }
+    let mut bar = bar
         // 侧栏折叠开关（macOS 下 left_pad 已为红绿灯留位，不再额外 pl）
-        .child(
-            div().pl(left_pad).child(
-                Button::new("toggle-sidebar")
-                    .small()
-                    .ghost()
-                    .icon(if sidebar_collapsed {
-                        IconName::PanelLeftOpen
-                    } else {
-                        IconName::PanelLeftClose
-                    })
-                    .tooltip(if sidebar_collapsed {
-                        "展开侧栏"
-                    } else {
-                        "折叠侧栏"
-                    })
-                    .on_click(move |_, _, cx| {
-                        let _ = sidebar_root.update(cx, |r, cx| r.toggle_sidebar(cx));
-                    }),
-            ),
-        )
+        .child(div().pl(left_pad).child(sidebar_btn))
         // 应用名称
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .pl_1()
-                .child(Icon::new(IconName::Blocks).small())
-                .child(Label::new("ADB Desk").font_semibold()),
-        )
-        .child(div().mx_2().w(px(1.)).h_5().bg(border))
+        .child(title_block)
+        .child(div().mx_2().w(px(1.)).h_5().bg(sep_bg))
         // 设备下拉选择器（全局设备切换）
         .child(device_selector)
         // 连接状态指示
@@ -259,7 +427,7 @@ pub fn render(
                 .child(
                     Label::new(status_label)
                         .text_xs()
-                        .text_color(muted_fg)
+                        .text_color(status_fg)
                         .truncate(),
                 ),
         )
@@ -281,85 +449,181 @@ pub fn render(
                 }),
         )
         // 刷新设备
-        .child(
-            Button::new("refresh-devices")
-                .small()
-                .ghost()
-                .icon(IconName::RefreshCw)
-                .tooltip("刷新设备列表")
-                .on_click(move |_, window, cx| {
-                    let _ = refresh_root.update(cx, |_, cx| {
-                        refresh_service.update(cx, |service, cx| service.refresh_once(cx));
-                    });
-                    crate::services::operation_log::notify_info(window, cx, "正在刷新设备列表……");
-                }),
-        )
+        .child(refresh_btn)
         // 底部面板开关
-        .child(
-            Button::new("toggle-bottom-panel")
-                .small()
-                .ghost()
-                .icon(if bottom_panel_open {
-                    IconName::PanelBottomClose
-                } else {
-                    IconName::PanelBottomOpen
-                })
-                .tooltip(if bottom_panel_open {
-                    "收起底部面板"
-                } else {
-                    "展开底部面板"
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = panel_root.update(cx, |r, cx| r.toggle_bottom_panel(cx));
-                }),
-        )
+        .child(panel_btn)
         // 主题切换（返工 P1：移除右侧「设置」按钮，与左下角侧栏设置入口重复）
-        .child(
-            Button::new("toggle-theme")
-                .small()
-                .ghost()
-                .icon(theme_icon)
-                .tooltip(theme_tip)
-                .mr_1()
-                .on_click(move |_, window, cx| {
-                    let _ = theme_root.update(cx, |root, cx| {
-                        root.cycle_theme(window, cx);
-                    });
-                }),
-        );
+        .child(theme_btn);
     // 窗口控制按钮（最小化/最大化/关闭）仅非 macOS 渲染（返工 M1）：
     // macOS 有系统原生红绿灯（左上角），无需也不应再画 Windows 式按钮。
     // 各自 window_control_area，点击经 gpui NC 命中测试触发原生行为
     // （关闭走 WM_CLOSE → 保存，KI-006）。
     if !IS_MACOS {
-        bar = bar
-            .child(div().mx_1().w(px(1.)).h_4().bg(border))
-            .child(window_button(
-                "win-minimize",
-                IconName::WindowMinimize,
-                WindowControlArea::Min,
-                false,
-                winbtn_root.clone(),
-                cx,
-            ))
-            .child(window_button(
-                "win-maximize",
-                IconName::WindowMaximize,
-                WindowControlArea::Max,
-                false,
-                winbtn_root.clone(),
-                cx,
-            ))
-            .child(window_button(
-                "win-close",
-                IconName::WindowClose,
-                WindowControlArea::Close,
-                true,
-                winbtn_root.clone(),
-                cx,
-            ));
+        if is_xp {
+            // XP 主题：自绘经典立体窗口按钮（蓝色最小化/最大化 + 砖红关闭按钮），
+            // 仍保留 WindowControlArea（Windows NC 命中）与 Linux on_click 兜底。
+            bar = bar
+                .child(div().mr_1())
+                .child(xp_window_button(
+                    "win-minimize",
+                    IconName::WindowMinimize,
+                    WindowControlArea::Min,
+                    false,
+                    winbtn_root.clone(),
+                ))
+                .child(xp_window_button(
+                    "win-maximize",
+                    IconName::WindowMaximize,
+                    WindowControlArea::Max,
+                    false,
+                    winbtn_root.clone(),
+                ))
+                .child(xp_window_button(
+                    "win-close",
+                    IconName::WindowClose,
+                    WindowControlArea::Close,
+                    true,
+                    winbtn_root.clone(),
+                ))
+                .child(div().w(px(3.)));
+        } else {
+            bar = bar
+                .child(div().mx_1().w(px(1.)).h_4().bg(border))
+                .child(window_button(
+                    "win-minimize",
+                    IconName::WindowMinimize,
+                    WindowControlArea::Min,
+                    false,
+                    winbtn_root.clone(),
+                    cx,
+                ))
+                .child(window_button(
+                    "win-maximize",
+                    IconName::WindowMaximize,
+                    WindowControlArea::Max,
+                    false,
+                    winbtn_root.clone(),
+                    cx,
+                ))
+                .child(window_button(
+                    "win-close",
+                    IconName::WindowClose,
+                    WindowControlArea::Close,
+                    true,
+                    winbtn_root.clone(),
+                    cx,
+                ));
+        }
     }
     bar
+}
+
+/// XP 标题栏辅助按钮：白色图标、透明底、hover 白色半透明底（D-061）。
+fn xp_icon_button(
+    id: &'static str,
+    icon: IconName,
+    tip: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let tip = SharedString::from(tip);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded(px(2.))
+        .cursor_pointer()
+        .text_color(rgb(0xFFFFFF))
+        .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.18)))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .on_click(on_click)
+        .child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
+}
+
+/// XP 风格窗口控制按钮（仅 Windows/Linux；macOS 保留原生红绿灯）。
+/// 蓝色立体方块（最小化/最大化）与砖红 `#E81123` 关闭按钮，白色图标；
+/// 交互兼容与 `window_button` 完全一致（WindowControlArea + on_click 兜底）。
+fn xp_window_button(
+    id: &'static str,
+    icon: IconName,
+    area: WindowControlArea,
+    danger: bool,
+    root: WeakEntity<Root>,
+) -> impl IntoElement {
+    let border_color = if danger {
+        rgb(0xFFC2C8)
+    } else {
+        rgb(0xB8D6FF)
+    };
+    div()
+        .id(id)
+        .w(px(21.))
+        .h(px(19.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(border_color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(danger, |this| {
+            this.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0xF06875), 0.0),
+                linear_color_stop(rgb(0xE81123), 1.0),
+            ))
+        })
+        .when(!danger, |this| {
+            this.bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb(0x7DB5FF), 0.0),
+                linear_color_stop(rgb(0x1E62D8), 1.0),
+            ))
+        })
+        .hover(move |s| {
+            if danger {
+                s.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xFF8792), 0.0),
+                    linear_color_stop(rgb(0xF2293B), 1.0),
+                ))
+            } else {
+                s.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xA6CCFF), 0.0),
+                    linear_color_stop(rgb(0x3278EE), 1.0),
+                ))
+            }
+        })
+        .active(move |s| {
+            if danger {
+                s.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xD43A48), 0.0),
+                    linear_color_stop(rgb(0xBF0D1B), 1.0),
+                ))
+            } else {
+                s.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0x4F8DEB), 0.0),
+                    linear_color_stop(rgb(0x124AB5), 1.0),
+                ))
+            }
+        })
+        .window_control_area(area)
+        .on_click(move |_, window, cx| match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => window.zoom_window(),
+            WindowControlArea::Close => {
+                let _ = root.update(cx, |root, cx| root.save_on_close(window, cx));
+                window.remove_window();
+            }
+            _ => {}
+        })
+        .child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
 }
 
 /// 设备显示名（返工 P2）：无线连接（serial 为 IP:端口）时在名称/别名后追加

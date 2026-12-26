@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// 主题模式选择。System 表示跟随系统外观（当前实现回退到浅色，见 KNOWN_ISSUES）。
+/// 主题模式选择。System 表示跟随系统外观（当前实现回退到浅色，见 KNOWN_ISSUES）；
+/// XpLuna 为 Windows XP Luna 经典主题（2026-12-26，D-061：基于浅色模式 +
+/// 自定义 ThemeConfig，不改变底层 gpui-kit 组件）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeModeChoice {
@@ -17,6 +19,34 @@ pub enum ThemeModeChoice {
     System,
     Light,
     Dark,
+    XpLuna,
+}
+
+impl ThemeModeChoice {
+    /// 中文显示名称（标题栏提示、设置页下拉、切换通知共用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+            Self::System => "跟随系统",
+            Self::XpLuna => "XP 经典",
+        }
+    }
+
+    /// 标题栏一键循环顺序：浅色 → 深色 → 跟随系统 → XP 经典 → 浅色。
+    pub fn next(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+            Self::System => Self::XpLuna,
+            Self::XpLuna => Self::Light,
+        }
+    }
+
+    /// 是否为 XP Luna 经典主题。
+    pub fn is_xp(self) -> bool {
+        matches!(self, Self::XpLuna)
+    }
 }
 
 /// 窗口位置与尺寸（序列化友好的纯数据类型）。
@@ -564,5 +594,32 @@ local_pane_width = 360.0
         assert!(!parsed.file_manager.show_local_pane);
         assert_eq!(parsed.file_manager.view_mode, FileViewMode::Grid);
         assert_eq!(parsed.file_manager.local_pane_width, 360.0);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 主题模式XP枚举与旧配置兼容() {
+        // 新值 snake_case：xp_luna
+        let parsed: AppConfig = toml::from_str(r#"theme_mode = "xp_luna""#).unwrap();
+        assert_eq!(parsed.theme_mode, ThemeModeChoice::XpLuna);
+        let text = toml::to_string(&AppConfig {
+            theme_mode: ThemeModeChoice::XpLuna,
+            ..AppConfig::default()
+        })
+        .unwrap();
+        assert!(text.contains("xp_luna"), "序列化应输出 xp_luna：{text}");
+        // 旧值仍兼容
+        for (raw, expected) in [
+            ("light", ThemeModeChoice::Light),
+            ("dark", ThemeModeChoice::Dark),
+            ("system", ThemeModeChoice::System),
+        ] {
+            let parsed: AppConfig = toml::from_str(&format!("theme_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.theme_mode, expected);
+        }
+        // 缺字段默认 System
+        let parsed: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(parsed.theme_mode, ThemeModeChoice::System);
+        assert_eq!(ThemeModeChoice::default(), ThemeModeChoice::System);
     }
 }

@@ -1920,3 +1920,48 @@
   292/292 通过（新增 macOS `.app` 配置目录与 Resources 工具定位单测）；
   `cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致零新增；
   Windows 图标/版本资源复核正常；macOS 脚本重新打包与双平台界面回归待用户实测。
+
+## D-061 Windows XP 经典主题（Luna 蓝）：A + B 方案
+
+- **日期：** 2026-12-26（用户确认 A+B 范围与全部视觉细节后实施）
+- **范围：** `ThemeConfig` 覆盖全局配色/圆角/边框 + XP 风格标题栏；不改底层
+  `gpui-kit`/`gpui-component` 源码，不做底层控件全量重绘，不新增依赖，
+  不内置版权字体与全套自绘图标。
+- **主题机制：**
+  - `ThemeModeChoice` 新增 `XpLuna`（serde `xp_luna`，旧配置 `light/dark/system`
+    与缺省 `System` 完全兼容）；新增 `label()`/`next()`/`is_xp()`。
+  - 内嵌 `crates/adb-desk/src/ui/themes/xp_luna.json`（`ThemeSet`/`ThemeConfig`，
+    `mode=light`，`radius=2`、`radius.lg=2`、`window.radius=0`）；Windows 运行时
+    设 `font.family = "Tahoma"`（中文缺字由 GPUI/系统回退），macOS/Linux 走
+    系统默认字体近似。
+  - `theme::apply_theme`：每次切换前先把 live `light_theme`/`dark_theme` 重置为
+    `ThemeRegistry` 默认配置，再 `Theme::change`；XP 走浅色 + `apply_config(&xp)`，
+    非 XP 走 `soften_dark_mode`。避免 XP 自定义 token 污染浅色/深色/跟随系统；
+    内嵌 JSON 解析失败记录日志并回退默认浅色（单测保证合法）。
+  - 启动前与窗口创建后均统一调用 `theme::apply_theme`；`Root::set_theme_mode`
+    作为标题栏循环与设置页下拉统一入口（应用/保存配置/通知）。
+- **Luna 暖调色板：** 主背景 `#ECE9D8`、卡片/弹窗/面板 `#F6F4EA`、边框
+  `#ACA899`（输入框边框 `#7F9DB9`）、列表/表格/输入 `#FCFBF7`、选中
+  `#316AC5` + 白字 `#FFFFFF`、侧栏 `#D6DFF7` + 深蓝字 `#0B3385` + 选中
+  `#316AC5` 白字；主色/按钮/链接/状态/滚动条等按 XP 蓝系与暖底协调派生。
+  自绘虚拟列表（应用管理/Logcat/文件管理/网络监控）选中行同步使用
+  `accent_foreground`/白字，保证 XP 蓝底可读（默认浅/深色主题的
+  `accent_foreground` 本为对比色，行为不变）。
+- **标题栏（三平台）：**
+  - XP 下高度 30px，背景 `linear_gradient(180°, #0997FF → #0053EE)` + 顶部
+    1px 高光条；标题白色加粗 + 双层偏移文字模拟轻微深色投影；
+  - 标题栏辅助按钮（侧栏折叠/刷新/底部面板/主题/设备选择器）改白色图标/文字
+    与白色半透明 hover；设备选择器 XP 下 ghost 透明风格，`▾` 并入白色 label；
+  - Windows/Linux：自绘 XP 立体窗口按钮（蓝色渐变 min/max + 砖红 `#E81123`
+    关闭配白叉，hover/active 变体），保留 `WindowControlArea` NC 命中、
+    Linux `on_click` 兜底与关闭前 `save_on_close`；
+  - macOS：保留系统原生红绿灯与左侧 80px 留白，不渲染自绘按钮，背景/白字同 XP。
+- **入口：** 标题栏主题按钮 4 态循环（浅色→深色→跟随系统→XP 经典→浅色，
+  XP 图标 `Palette`）；设置页「外观主题」`Button + DropdownMenu` 四项当前项打勾；
+  两者均走 `Root::set_theme_mode` 并持久化 `theme_mode = "xp_luna"`。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  295/295 通过（新增 config serde、XP JSON 色值/圆角、模式映射/循环、Resources
+  与配置目录等单测）；`cargo clippy --offline --all-targets` 23 bin / 38 test
+  与基线一致零新增；界面与双平台 release 回归待用户实测。
+- **边界：** 不复刻经典滚动条箭头、组件 3D 倒角、彩色经典图标集；Windows 字体
+  依赖 Tahoma/系统回退；GPUI 无原生文字投影采用双层文字模拟（见 KI-037）。

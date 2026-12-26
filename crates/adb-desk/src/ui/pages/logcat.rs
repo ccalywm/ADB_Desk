@@ -876,6 +876,7 @@ impl Render for LogcatView {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
+        let accent_fg = cx.theme().accent_foreground;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
@@ -953,6 +954,10 @@ impl Render for LogcatView {
             };
             let is_selected = selected == Some(ix);
             let color = level_color(entry.level, cx);
+            // XP 主题选中行为经典蓝底白字；默认主题 accent_foreground 与 accent 对比色一致
+            let row_color = if is_selected { accent_fg } else { color };
+            let row_muted = if is_selected { accent_fg } else { muted_fg };
+            let row_tag = if is_selected { accent_fg } else { tag_color };
             let click_weak = weak_rows.clone();
 
             let base = h_flex()
@@ -993,7 +998,13 @@ impl Render for LogcatView {
             if entry.is_continuation {
                 // 续行（多行消息/堆栈）：左侧留白对齐消息列；Caused by 用危险色。
                 // 高亮分段在续行上意义不大（堆栈行），直接整行着色。
-                let cont_color = if entry.is_caused_by { danger } else { color };
+                let cont_color = if is_selected {
+                    accent_fg
+                } else if entry.is_caused_by {
+                    danger
+                } else {
+                    color
+                };
                 base.child(div().w(px(indent)).flex_none())
                     .child(
                         Label::new(entry.message.clone())
@@ -1012,7 +1023,7 @@ impl Render for LogcatView {
                 // （多分段 Label 在 h_flex 里不会跨段换行，只能单元素承载）
                 let message_el: gpui::AnyElement = if wrap {
                     let mut label =
-                        Label::new(entry.message.clone()).text_xs().text_color(color);
+                        Label::new(entry.message.clone()).text_xs().text_color(row_color);
                     if !highlight_keyword.is_empty() {
                         label = label.highlights(highlight_keyword.clone());
                     }
@@ -1022,7 +1033,7 @@ impl Render for LogcatView {
                         split_highlight(&entry.message, &highlight_keyword)
                             .into_iter()
                             .map(|(seg, hit)| {
-                                let mut label = Label::new(seg).text_xs().text_color(color);
+                                let mut label = Label::new(seg).text_xs().text_color(row_color);
                                 if hit {
                                     label = label.bg(highlight_bg);
                                 }
@@ -1045,7 +1056,7 @@ impl Render for LogcatView {
                 base.child(
                     Label::new(time_text)
                         .text_xs()
-                        .text_color(muted_fg)
+                        .text_color(row_muted)
                         .w(px(time_width))
                         .flex_none()
                         .truncate(),
@@ -1054,7 +1065,7 @@ impl Render for LogcatView {
                     this.child(
                         Label::new(entry.pid.to_string())
                             .text_xs()
-                            .text_color(muted_fg)
+                            .text_color(row_muted)
                             .w(px(48.))
                             .flex_none()
                             .truncate(),
@@ -1064,7 +1075,7 @@ impl Render for LogcatView {
                     this.child(
                         Label::new(entry.tid.to_string())
                             .text_xs()
-                            .text_color(muted_fg)
+                            .text_color(row_muted)
                             .w(px(48.))
                             .flex_none()
                             .truncate(),
@@ -1074,7 +1085,7 @@ impl Render for LogcatView {
                     this.child(
                         Label::new(entry.level.to_char().to_string())
                             .text_xs()
-                            .text_color(color)
+                            .text_color(row_color)
                             .w(px(14.))
                             .flex_none()
                             .when(matches!(entry.level, LogLevel::Fatal), |l| {
@@ -1086,7 +1097,7 @@ impl Render for LogcatView {
                     this.child(
                         Label::new(entry.tag.clone())
                             .text_xs()
-                            .text_color(tag_color)
+                            .text_color(row_tag)
                             .w(px(150.))
                             .flex_none()
                             .truncate(),

@@ -1086,7 +1086,9 @@ impl Render for NetworkMonitorView {
             };
             let seq = *seq;
             let muted = cx.theme().muted_foreground;
+            let accent_fg = cx.theme().accent_foreground;
             let is_selected = selected_seq == Some(seq);
+            let row_muted = if is_selected { accent_fg } else { muted };
             let weak_click = weak_row.clone();
 
             let (icon, icon_color, col1, col2, col3, col4) = record_row_cells(record, cx);
@@ -1109,10 +1111,20 @@ impl Render for NetworkMonitorView {
                 .on_click(move |_, _, cx| {
                     let _ = weak_click.update(cx, |view, cx| view.row_click(seq, cx));
                 })
-                .child(Icon::new(icon).small().text_color(icon_color).flex_none())
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .text_color(if is_selected { accent_fg } else { icon_color })
+                        .flex_none(),
+                )
                 .child(
                     Label::new(col1)
                         .text_xs()
+                        .text_color(if is_selected {
+                            accent_fg
+                        } else {
+                            cx.theme().foreground
+                        })
                         .w(px(cw.method))
                         .flex_none()
                         .truncate(),
@@ -1120,7 +1132,7 @@ impl Render for NetworkMonitorView {
                 .child(
                     Label::new(col2)
                         .text_xs()
-                        .text_color(muted)
+                        .text_color(row_muted)
                         .flex_1()
                         .min_w(px(80.))
                         .truncate(),
@@ -1128,7 +1140,7 @@ impl Render for NetworkMonitorView {
                 .child(
                     Label::new(col3)
                         .text_xs()
-                        .text_color(muted)
+                        .text_color(row_muted)
                         .w(px(cw.duration))
                         .flex_none()
                         .truncate(),
@@ -1136,7 +1148,7 @@ impl Render for NetworkMonitorView {
                 .child(
                     Label::new(col4)
                         .text_xs()
-                        .text_color(muted)
+                        .text_color(row_muted)
                         .w(px(cw.size))
                         .flex_none()
                         .truncate(),

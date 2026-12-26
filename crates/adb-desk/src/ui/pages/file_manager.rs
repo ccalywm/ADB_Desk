@@ -2096,6 +2096,9 @@ impl Render for FileBrowser {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
+        let fg = cx.theme().foreground;
+        // XP 主题选中行为经典蓝底白字；默认主题 accent_foreground 与 accent 对比色一致
+        let accent_fg = cx.theme().accent_foreground;
         let danger = cx.theme().danger;
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
@@ -2282,11 +2285,12 @@ impl Render for FileBrowser {
                                 .child(
                                     Icon::new(kind_icon(entry.kind))
                                         .size(px(28.))
-                                        .text_color(icon_color),
+                                        .text_color(if selected { accent_fg } else { icon_color }),
                                 )
                                 .child(
                                     Label::new(name)
                                         .text_xs()
+                                        .text_color(if selected { accent_fg } else { fg })
                                         .w_full()
                                         .text_center()
                                         .truncate(),
@@ -2295,7 +2299,7 @@ impl Render for FileBrowser {
                                     Label::new(size_text)
                                         .text_xs()
                                         .text_center()
-                                        .text_color(muted_fg),
+                                        .text_color(if selected { accent_fg } else { muted_fg }),
                                 ),
                         );
                     }
@@ -2369,19 +2373,28 @@ impl Render for FileBrowser {
                             drag_payload,
                             move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
                         )
-                        .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
+                        .child(
+                            Icon::new(kind_icon(entry.kind))
+                                .small()
+                                .text_color(if selected { accent_fg } else { icon_color }),
+                        )
                         .child(
                             Label::new(name)
                                 .text_sm()
+                                .text_color(if selected { accent_fg } else { fg })
                                 .flex_1()
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .child(Label::new(size_text).text_xs().text_color(muted_fg))
+                        .child(
+                            Label::new(size_text)
+                                .text_xs()
+                                .text_color(if selected { accent_fg } else { muted_fg }),
+                        )
                         .child(
                             Label::new(modified)
                                 .text_xs()
-                                .text_color(muted_fg)
+                                .text_color(if selected { accent_fg } else { muted_fg })
                                 .w(px(120.)),
                         )
                         .into_any_element()
@@ -2788,11 +2801,12 @@ impl Render for FileBrowser {
                                 .child(
                                     Icon::new(kind_icon(entry.kind))
                                         .size(px(28.))
-                                        .text_color(icon_color),
+                                        .text_color(if selected { accent_fg } else { icon_color }),
                                 )
                                 .child(
                                     Label::new(name)
                                         .text_xs()
+                                        .text_color(if selected { accent_fg } else { fg })
                                         .w_full()
                                         .text_center()
                                         .truncate(),
@@ -2801,7 +2815,7 @@ impl Render for FileBrowser {
                                     Label::new(size_text)
                                         .text_xs()
                                         .text_center()
-                                        .text_color(muted_fg),
+                                        .text_color(if selected { accent_fg } else { muted_fg }),
                                 ),
                         );
                     }
@@ -2872,19 +2886,28 @@ impl Render for FileBrowser {
                             drag_payload,
                             move |payload, _point, _window, cx| cx.new(|_| payload.clone()),
                         )
-                        .child(Icon::new(kind_icon(entry.kind)).small().text_color(icon_color))
+                        .child(
+                            Icon::new(kind_icon(entry.kind))
+                                .small()
+                                .text_color(if selected { accent_fg } else { icon_color }),
+                        )
                         .child(
                             Label::new(name)
                                 .text_sm()
+                                .text_color(if selected { accent_fg } else { fg })
                                 .flex_1()
                                 .min_w_0()
                                 .truncate(),
                         )
-                        .child(Label::new(size_text).text_xs().text_color(muted_fg))
+                        .child(
+                            Label::new(size_text)
+                                .text_xs()
+                                .text_color(if selected { accent_fg } else { muted_fg }),
+                        )
                         .child(
                             Label::new(modified)
                                 .text_xs()
-                                .text_color(muted_fg)
+                                .text_color(if selected { accent_fg } else { muted_fg })
                                 .w(px(120.)),
                         )
                         .into_any_element()

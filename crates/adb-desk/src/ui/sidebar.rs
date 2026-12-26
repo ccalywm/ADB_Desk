@@ -122,7 +122,7 @@ pub fn render(
             this.child(
                 Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
                     .text_xs()
-                    .text_color(theme.muted_foreground),
+                    .text_color(theme.sidebar_foreground.opacity(0.72)),
             )
         });
 

@@ -10,12 +10,11 @@ mod infra;
 mod services;
 mod ui;
 
-use config::{AppConfig, ThemeModeChoice};
+use config::AppConfig;
 use gpui::{
     actions, AppContext as _, Bounds, Menu, MenuItem, OsAction, TaskExt as _, WindowBounds,
     WindowOptions, point, px, size,
 };
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use ui::root::Root;
 
 // macOS 应用菜单所需的标准动作（返工 M4：gpui_kit 不设默认菜单，
@@ -92,11 +91,9 @@ fn main() {
             // 启动时加载配置并恢复主题（System 模式无窗口上下文，先按浅色显示，
             // 窗口创建后外观会自动跟随系统）。
             let config = AppConfig::load();
-            let mode = match config.theme_mode {
-                ThemeModeChoice::Dark => ThemeMode::Dark,
-                _ => ThemeMode::Light,
-            };
-            Theme::change(mode, None, cx);
+            // D-061：统一走 ui::theme::apply_theme（支持 XP 经典自定义 ThemeConfig）；
+            // System 无窗口上下文回退浅色，窗口创建后由 Root 渲染前再次应用。
+            ui::theme::apply_theme(config.theme_mode, None, cx);
 
             // 主窗口：优先使用上次保存的位置尺寸，否则居中 1280x800。
             let bounds = config

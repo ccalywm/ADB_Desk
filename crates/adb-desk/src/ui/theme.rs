@@ -1,5 +1,5 @@
 // 主题切换封装：把配置中的 ThemeModeChoice 应用到 gpui-component 的全局 Theme，
-// 并叠加 ADB Desk 自己的视觉调整（返工 G3：夜间柔化，不引入第三方主题库）。
+// 并叠加 ADB Desk 自己的视觉调整（返工 G3：夜间柔化；D-061：XP Luna 自定义主题）。
 //
 // 标题栏说明（返工 G3 实测结论）：Windows 原生标题栏不跟随应用内主题
 // （gpui 的 App::set_window_appearance 在非 macOS 是 no-op；DWM 的
@@ -8,17 +8,23 @@
 // （appears_transparent=true）隐藏原生标题栏，工具栏由组件库 TitleBar
 // 自绘（title_bar.rs 包装），深浅色自然跟随主题，窗口控制按钮/拖拽/
 // 边缘缩放由组件与 gpui 内建处理。
+use std::rc::Rc;
+
 use gpui::{App, Window, hsla};
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
 
 use crate::config::ThemeModeChoice;
 
+/// 内嵌的 Windows XP Luna 主题配置（gpui-component ThemeSet JSON，D-061）。
+const XP_LUNA_THEME_JSON: &str = include_str!("themes/xp_luna.json");
+
 /// 把配置枚举转换为组件库主题模式。
 /// System 模式跟随窗口外观；无窗口上下文（如启动阶段）时回退为浅色。
+/// XP Luna 主题基于浅色模式 + 自定义 ThemeConfig 实现，故映射为 Light。
 pub fn to_theme_mode(choice: ThemeModeChoice, window: Option<&Window>) -> ThemeMode {
     match choice {
         ThemeModeChoice::Dark => ThemeMode::Dark,
-        ThemeModeChoice::Light => ThemeMode::Light,
+        ThemeModeChoice::Light | ThemeModeChoice::XpLuna => ThemeMode::Light,
         ThemeModeChoice::System => match window {
             Some(w) => ThemeMode::from(w.appearance()),
             None => ThemeMode::Light,
@@ -26,13 +32,57 @@ pub fn to_theme_mode(choice: ThemeModeChoice, window: Option<&Window>) -> ThemeM
     }
 }
 
+/// 解析内嵌 XP 主题配置；解析失败返回中文错误（启动/切换时记录日志并退回默认浅色）。
+fn xp_luna_theme_config() -> Result<Rc<ThemeConfig>, String> {
+    let set: ThemeSet = serde_json::from_str(XP_LUNA_THEME_JSON)
+        .map_err(|err| format!("内置 XP 主题配置解析失败：{err}"))?;
+    let mut config = set
+        .themes
+        .into_iter()
+        .next()
+        .ok_or_else(|| "内置 XP 主题配置缺少主题条目".to_string())?;
+    // Windows 优先使用 XP 经典 Tahoma 字体（缺失时由 GPUI/系统回退中文宋体）；
+    // macOS/Linux 不设，走系统默认字体近似（不内置版权字体，D-061）。
+    #[cfg(target_os = "windows")]
+    {
+        config.font_family = Some("Tahoma".into());
+    }
+    Ok(Rc::new(config))
+}
+
 /// 应用主题。window 传 None 时按浅色处理（仅启动阶段使用）。
+///
+/// D-061 状态还原：`Theme::apply_config` 会把 XP 配置写入 `theme.light_theme`，
+/// 所以每次切换前先把 live 的 `light_theme`/`dark_theme` 重置为注册表默认值，
+/// 再执行 `Theme::change`，避免 XP 的自定义 token 污染浅色/深色/跟随系统。
 pub fn apply_theme(choice: ThemeModeChoice, window: Option<&mut Window>, cx: &mut App) {
+    let xp_config = if choice.is_xp() {
+        match xp_luna_theme_config() {
+            Ok(config) => Some(config),
+            Err(err) => {
+                tracing::error!("{err}，已回退默认浅色主题");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let default_light = ThemeRegistry::global(cx).default_light_theme().clone();
+    let default_dark = ThemeRegistry::global(cx).default_dark_theme().clone();
+    Theme::update(cx, |theme| {
+        theme.light_theme = default_light;
+        theme.dark_theme = default_dark;
+    });
+
     let mode = to_theme_mode(choice, window.as_deref());
+    // Theme::change 会用注册主题覆盖全部颜色/圆角/字体，自定义编辑必须在其后单独 update。
     Theme::change(mode, window, cx);
-    // Theme::change 会用注册主题覆盖全部颜色，柔化必须在其后单独 update
-    // （组件库文档明确要求分两步编辑）。
-    soften_dark_mode(cx);
+    match xp_config {
+        Some(config) => {
+            Theme::update(cx, |theme| theme.apply_config(&config));
+        }
+        None => soften_dark_mode(cx),
+    }
 }
 
 /// 夜间模式柔化（返工 G3：用户反馈"黑底白字亮瞎眼"）。
@@ -42,7 +92,7 @@ pub fn apply_theme(choice: ThemeModeChoice, window: Option<&mut Window>, cx: &mu
 /// 的做法：底色抬到深灰（#1b1d21，带一点冷色调避免死黑）、正文降到
 /// 柔和灰白（#d6dae0）、次级文字与边框相应调亮，把对比度收敛到
 /// 舒适区间（正文约 11:1，仍远高于 WCAG AA 的 4.5:1，可读性无损）。
-/// 浅色模式不动（用户未反馈刺眼，改白底反而影响观感）。
+/// 浅色/XP 模式不动。
 fn soften_dark_mode(cx: &mut App) {
     let is_dark = Theme::global(cx).mode.is_dark();
     if !is_dark {
@@ -85,4 +135,57 @@ fn soften_dark_mode(cx: &mut App) {
         c.accent = hsla(0.6, 0.05, 0.2, 1.0);
         c.accent_foreground = c.foreground;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn XP主题配置可解析且关键色值与圆角符合规范() {
+        let config = xp_luna_theme_config().expect("内置 XP 主题 JSON 必须可解析");
+        assert_eq!(config.name.as_ref(), "XP 经典");
+        assert_eq!(config.mode, ThemeMode::Light);
+        assert_eq!(config.radius, Some(2));
+        assert_eq!(config.radius_lg, Some(2));
+        assert_eq!(config.window_radius, Some(0));
+        let c = &config.colors;
+        assert_eq!(c.background.as_deref(), Some("#ECE9D8"));
+        assert_eq!(c.popover.as_deref(), Some("#F6F4EA"));
+        assert_eq!(c.border.as_deref(), Some("#ACA899"));
+        assert_eq!(c.input.as_deref(), Some("#7F9DB9"));
+        assert_eq!(c.list.as_deref(), Some("#FCFBF7"));
+        assert_eq!(c.table.as_deref(), Some("#FCFBF7"));
+        assert_eq!(c.list_active.as_deref(), Some("#316AC5"));
+        assert_eq!(c.table_active.as_deref(), Some("#316AC5"));
+        assert_eq!(c.accent.as_deref(), Some("#316AC5"));
+        assert_eq!(c.accent_foreground.as_deref(), Some("#FFFFFF"));
+        assert_eq!(c.sidebar.as_deref(), Some("#D6DFF7"));
+        assert_eq!(c.sidebar_foreground.as_deref(), Some("#0B3385"));
+        assert_eq!(c.sidebar_accent.as_deref(), Some("#316AC5"));
+        assert_eq!(c.sidebar_accent_foreground.as_deref(), Some("#FFFFFF"));
+        assert_eq!(c.selection.as_deref(), Some("#316AC5"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 主题模式映射与XP循环顺序() {
+        assert_eq!(
+            to_theme_mode(ThemeModeChoice::XpLuna, None),
+            ThemeMode::Light
+        );
+        assert_eq!(to_theme_mode(ThemeModeChoice::Dark, None), ThemeMode::Dark);
+        assert_eq!(to_theme_mode(ThemeModeChoice::Light, None), ThemeMode::Light);
+        assert_eq!(
+            to_theme_mode(ThemeModeChoice::System, None),
+            ThemeMode::Light
+        );
+        assert_eq!(ThemeModeChoice::Light.next(), ThemeModeChoice::Dark);
+        assert_eq!(ThemeModeChoice::Dark.next(), ThemeModeChoice::System);
+        assert_eq!(ThemeModeChoice::System.next(), ThemeModeChoice::XpLuna);
+        assert_eq!(ThemeModeChoice::XpLuna.next(), ThemeModeChoice::Light);
+        assert_eq!(ThemeModeChoice::XpLuna.label(), "XP 经典");
+        assert!(ThemeModeChoice::XpLuna.is_xp());
+    }
 }

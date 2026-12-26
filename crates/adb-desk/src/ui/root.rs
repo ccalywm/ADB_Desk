@@ -1499,22 +1499,32 @@ impl Root {
         cx.notify();
     }
 
-    /// 循环切换主题：浅色 → 深色 → 跟随系统 → 浅色，并持久化到配置文件。
-    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.theme_mode = match self.config.theme_mode {
-            ThemeModeChoice::Light => ThemeModeChoice::Dark,
-            ThemeModeChoice::Dark => ThemeModeChoice::System,
-            ThemeModeChoice::System => ThemeModeChoice::Light,
-        };
-        theme::apply_theme(self.config.theme_mode, Some(window), cx);
+    /// 主题选择统一入口（标题栏循环与设置页下拉共用，D-061）：
+    /// 应用主题、持久化配置并通知。选择与当前一致时不做无意义重绘/通知。
+    pub fn set_theme_mode(
+        &mut self,
+        choice: ThemeModeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.theme_mode == choice {
+            return;
+        }
+        self.config.theme_mode = choice;
+        theme::apply_theme(choice, Some(window), cx);
         self.config.save();
-        let name = match self.config.theme_mode {
-            ThemeModeChoice::Light => "浅色",
-            ThemeModeChoice::Dark => "深色",
-            ThemeModeChoice::System => "跟随系统",
-        };
-        crate::services::operation_log::notify_info(window, cx, format!("主题已切换为：{name}"));
+        crate::services::operation_log::notify_info(
+            window,
+            cx,
+            format!("主题已切换为：{}", choice.label()),
+        );
         cx.notify();
+    }
+
+    /// 循环切换主题：浅色 → 深色 → 跟随系统 → XP 经典 → 浅色，并持久化到配置文件。
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.config.theme_mode.next();
+        self.set_theme_mode(next, window, cx);
     }
 
     /// 演示后台任务：后台执行器上等待 3 秒后回投 UI 更新状态。
@@ -1558,6 +1568,7 @@ impl Render for Root {
                 demo_state: self.demo_state.clone(),
                 selected_device: self.selected_device_serial(cx),
                 export_dir: self.config.export_dir.clone(),
+                theme_mode: self.config.theme_mode,
             },
             devices_ip_input: self.devices_ip_input.clone(),
             devices_port_input: self.devices_port_input.clone(),

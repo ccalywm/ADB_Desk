@@ -49,6 +49,7 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
     let demo_state = ctx.snapshot.demo_state.to_string();
 
     let theme_ctx = ctx.clone();
+    let theme_base = ctx.snapshot.theme_mode;
     let demo_ctx = ctx.clone();
     let border = cx.theme().border;
     let muted_fg = cx.theme().muted_foreground;
@@ -59,23 +60,46 @@ pub fn render(ctx: &PageContext, window: &mut Window, cx: &mut App) -> AnyElemen
         .gap_4()
         .overflow_y_scrollbar()
         .child(Label::new("设置").text_xl().font_semibold())
-        // 外观设置：主题循环切换
+        // 外观设置：外观主题下拉选择（D-061：双入口之一，标题栏仍保留 4 态循环）
         .child(section(
             "外观",
             border,
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(Label::new("主题模式：").text_sm())
+                .child(Label::new("外观主题：").text_sm())
                 .child(
-                    Button::new("cycle-theme")
+                    Button::new("theme-mode-dropdown")
                         .small()
                         .outline()
                         .icon(IconName::SunMoon)
-                        .label("切换主题")
-                        .tooltip("浅色 → 深色 → 跟随系统 循环切换")
-                        .on_click(move |_, window, cx| {
-                            let _ = theme_ctx.root.update(cx, |r, cx| r.cycle_theme(window, cx));
+                        .label(theme_base.label())
+                        .dropdown_caret(true)
+                        .tooltip("选择界面外观主题（浅色 / 深色 / 跟随系统 / XP 经典）")
+                        .dropdown_menu(move |menu: PopupMenu, _, _| {
+                            let mut menu = menu.min_w(px(140.));
+                            for option in [
+                                crate::config::ThemeModeChoice::Light,
+                                crate::config::ThemeModeChoice::Dark,
+                                crate::config::ThemeModeChoice::System,
+                                crate::config::ThemeModeChoice::XpLuna,
+                            ] {
+                                let is_current = option == theme_base;
+                                let item_ctx = theme_ctx.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "{}{}",
+                                        if is_current { "✓ " } else { "" },
+                                        option.label()
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = item_ctx.root.update(cx, |r, cx| {
+                                            r.set_theme_mode(option, window, cx)
+                                        });
+                                    }),
+                                );
+                            }
+                            menu
                         }),
                 ),
         ))
