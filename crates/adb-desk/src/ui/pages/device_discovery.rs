@@ -2058,7 +2058,11 @@ impl Render for DeviceDiscoveryView {
                         Label::new(
                             "ITC 专用协议，非通用能力：仅适用于设备内 ITC 医护 App（com.itc.medicalcare 等）正在运行并监听 UDP 16666（普通系统）/ 26666（养老系统）的设备；App 未运行或设备关机时无法发现与救援。",
                         )
-                        .text_xs(),
+                        .text_xs()
+                        // h_flex 子项需显式可收缩 + 允许换行，否则长文案会横向溢出
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal(),
                     ),
             )
             .child(

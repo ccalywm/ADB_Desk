@@ -9,8 +9,9 @@
   D-053 跨段网关放宽）、N3 重启设备、D-054 三项体验修复、D-055 网络监控列宽拖拽
   修复与 D-056 三项体验增强均已通过用户真机验证（2026-12-25）；D-057 macOS
   闪退修复验收通过（Windows release 待复验）；D-058 设置候选点击选择验收通过，
-  侧栏品牌行已按反馈改为非交互弱化样式待复验，应用图标与 macOS/Windows 打包
-  脚本待验证；N4 下发平台信息默认不做（待用户明确要求）**
+  侧栏品牌行已改为非交互弱化样式，应用图标与打包脚本待验证；D-059 已修复
+  macOS 打包「文件已损坏」（签名流程/校验与 quarantine 提示）与设备发现提示
+  首行不换行，待用户复验；N4 下发平台信息默认不做（待用户明确要求）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -3224,6 +3225,20 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --offline
   --all-targets` 23 bin / 38 test 与基线一致零新增。**用户 2026-12-25 验证
   通过：投屏无闪烁、投屏设备地址展示、设置页提示换行均通过**。
+
+## macOS 打包签名修复与设备发现提示换行（2026-12-25，D-059）
+
+- **macOS 打包「文件已损坏」**：`scripts/package_macos.sh` 原来的 codesign
+  失败被 `|| true` 静默吞掉，且 `--deep` 对 `Contents/MacOS/tools` 下嵌套
+  `adb`/`scrcpy` 可能漏签；现改为先清 xattr、逐个签名 tools 内所有 Mach-O、
+  再签主程序与 bundle（失败不吞错）、`codesign --verify --deep --strict`
+  校验失败即退出，并补充 `PkgInfo` 与跨机 quarantine 处理提示
+  （`xattr -dr com.apple.quarantine "/Applications/ADB Desk.app"`）。
+- **设备发现黄色提示首行不换行**：`device_discovery.rs` 中位于 `h_flex` 内的
+  第一条 `Label` 补齐 `.flex_1().min_w_0().whitespace_normal()`，长文案可正常
+  换行，不再横向溢出。
+- **验证**：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290；clippy 23/38 零新增。macOS 脚本与界面换行待用户复验。
 
 ## 侧栏品牌行非交互样式修正（2026-12-25，D-058 追加）
 

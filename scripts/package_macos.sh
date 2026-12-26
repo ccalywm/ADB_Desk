@@ -53,6 +53,9 @@ else
   echo "警告：未找到 $ICON_SRC，跳过 AppIcon.icns 生成"
 fi
 
+# 标准 APPL 应用包标记文件
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
 # 标准 APPL 应用包 Info.plist（不设置 LSUIElement，保留 Dock 与菜单栏）
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -89,13 +92,40 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# ad-hoc 签名（本机分发与 Apple Silicon 需要；有开发者证书可替换身份）
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# ---- 代码签名（修复「文件已损坏」） ----
+# 先清除扩展属性（quarantine 等）再签名，避免签完后再改文件属性。
+xattr -cr "$APP" 2>/dev/null || true
+
+# 1) 逐个 ad-hoc 签名内置 tools 中所有 Mach-O（adb / scrcpy 等）：
+#    `codesign --deep` 对 Contents/MacOS/tools 这类非标准嵌套目录可能漏签，
+#    导致整包校验失败，macOS 提示「文件已损坏」。
+if [ -d "$APP/Contents/MacOS/tools" ]; then
+  while IFS= read -r -d '' f; do
+    if file "$f" 2>/dev/null | grep -q "Mach-O"; then
+      codesign --force --sign - --timestamp=none "$f" >/dev/null
+    fi
+  done < <(find "$APP/Contents/MacOS/tools" -type f -print0)
 fi
 
-# 清理可能从网络下载附带的 quarantine 属性
-xattr -cr "$APP" 2>/dev/null || true
+# 2) 主程序与整个 bundle 签名；不再静默吞掉失败
+codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/$BIN_NAME"
+if ! codesign --force --deep --sign - --timestamp=none "$APP"; then
+  echo "警告：codesign --deep 失败，尝试对主包单独重签..."
+  codesign --force --sign - --timestamp=none "$APP"
+fi
+
+# 3) 严格校验签名；失败立即报错退出（不产出看似正常但会被判损坏的包）
+if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
+  echo "错误：代码签名校验失败，请把以上 codesign 报错内容反馈给开发者。"
+  exit 1
+fi
+
+# 4) 再次清除 quarantine（只清隔离属性，不动签名相关扩展属性）
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 
 echo "已生成：$APP"
 echo "请用 Finder 双击 .app 或执行：open \"$APP\"（不要直接运行 Contents/MacOS/$BIN_NAME）"
+echo "说明：本包为本地 ad-hoc 签名（未做 Apple 公证）。"
+echo "      若把 .app 压缩/通过网络传到其他 Mac 后首次打开提示「已损坏」或「无法验证开发者」，"
+echo "      在本机终端执行：xattr -dr com.apple.quarantine \"/Applications/ADB Desk.app\""
+echo "      （或右键 .app → 打开；不要删除应用）。"

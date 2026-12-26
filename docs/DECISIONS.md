@@ -1829,3 +1829,32 @@
   `pt_1`）：上方仅「设置」保留可点击/hover，下方品牌行无 `id`/无点击/hover、
   仅图标 + 小号弱化文字（`text_xs` + `muted_foreground`），与设置项留出间距。
   同时回填 D-057 macOS 闪退修复验收通过（Windows release 仍待复验）。
+
+## D-059 macOS 打包「文件已损坏」修复与设备发现提示首行换行修正
+
+- **日期：** 2026-12-25（用户反馈 D-058 验收中的两个问题）
+- **1. `scripts/package_macos.sh` 打包后提示「文件已损坏」：**
+  - 原脚本 `codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true`
+    会**静默吞掉签名失败**；且 `Contents/MacOS/tools` 属于非标准嵌套目录，
+    `--deep` 可能漏签 `adb`/`scrcpy` 等 Mach-O，导致整包校验失败，macOS
+    Gatekeeper 报「文件已损坏」，或包被压缩/网络传输带上 quarantine 后同样报
+    此错误（本地 ad-hoc 签名未公证）。
+  - 修正：
+    1. 增加 `Contents/PkgInfo`（`APPL????`）；
+    2. **先** `xattr -cr "$APP"` 清理扩展属性，再签名；
+    3. 遍历 `Contents/MacOS/tools`，对所有 `file` 判定为 `Mach-O` 的文件逐个
+       `codesign --force --sign - --timestamp=none`；主二进制单独签名；
+    4. bundle 签名不再吞错：优先 `--deep`，失败回退单独重签主包；
+    5. `codesign --verify --deep --strict --verbose=2` 严格校验，失败立即退出
+       并输出 codesign 报错（不产出看似正常但会被判损坏的包）；
+    6. 签名后只清 `com.apple.quarantine`；脚本输出提示：跨机传输后首次打开若
+       提示「已损坏/无法验证开发者」，执行
+       `xattr -dr com.apple.quarantine "/Applications/ADB Desk.app"` 或右键打开。
+- **2. 设备发现黄色提示首行不换行：**
+  - `ui/pages/device_discovery.rs` 能力边界提示第一条 `Label` 位于
+    `h_flex`（左图标 + 右文字）内，未设置可收缩/换行，长文案横向溢出；
+  - 为 `Label` 补 `.flex_1().min_w_0().whitespace_normal()`（与设置页提示行
+    同一修法）；下方第二条 `Label` 直接放在 `v_flex` 内本就正常换行。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  290/290；clippy 23/38 与基线一致。macOS 打包脚本需用户在 Mac 上重新执行
+  验证（若仍失败请把脚本中 codesign 报错输出发回）；提示换行由用户界面复验。
