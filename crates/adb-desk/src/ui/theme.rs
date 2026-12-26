@@ -30,6 +30,28 @@ const XP_LUNA_THEME_JSON: &str = include_str!("themes/xp_luna.json");
 /// XP 主题名称（与 xp_luna.json 的 ThemeConfig.name 保持一致）。
 const XP_THEME_NAME: &str = "XP 经典";
 
+/// 应用主窗口四角圆角：优先采用组件库 `window_corner_radii`（客户端装饰且
+/// 平铺/最大化时自动归零）；若平台返回服务端装饰（四角均为 0）且窗口未最大化，
+/// 回退到主题 `window_radius`（6px），保证 Windows 自绘标题栏同样具备温润圆角。
+pub fn app_corner_radii(window: &Window, cx: &App) -> gpui::Corners<gpui::Pixels> {
+    let radii = gpui_kit::component::window_corner_radii(window, cx);
+    let all_zero = radii.top_left == px(0.)
+        && radii.top_right == px(0.)
+        && radii.bottom_left == px(0.)
+        && radii.bottom_right == px(0.);
+    if all_zero && !window.is_maximized() {
+        let r = Theme::global(cx).window_radius;
+        gpui::Corners {
+            top_left: r,
+            top_right: r,
+            bottom_left: r,
+            bottom_right: r,
+        }
+    } else {
+        radii
+    }
+}
+
 /// 当前生效的是否为 XP 经典主题（页面局部 XP 皮肤用，如卡片/工具栏）。
 pub fn is_xp_active(cx: &App) -> bool {
     Theme::global(cx).light_theme.name.as_ref() == XP_THEME_NAME
@@ -163,6 +185,56 @@ pub fn xp_tinted_button(
         )
 }
 
+/// 同 `xp_tinted_button`，但为常规尺寸（32px 高、text_sm），用于快捷操作页
+/// 与默认尺寸 `Button` 并排的按钮，保持行内高度一致。
+pub fn xp_tinted_button_md(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    fg: gpui::Rgba,
+    disabled: bool,
+    tooltip: Option<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(0x003C74))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(0xFFFFFF), 0.0),
+            linear_color_stop(rgb(0xE3DFCE), 1.0),
+        ))
+        .opacity(if disabled { 0.55 } else { 1.0 })
+        .when(!disabled, |this| {
+            this.hover(|s| {
+                s.border_color(rgb(0xF8B330)).bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xFFFDF5), 0.0),
+                    linear_color_stop(rgb(0xF3EDD8), 1.0),
+                ))
+            })
+            .cursor_pointer()
+            .on_click(on_click)
+        })
+        .when_some(tooltip, |this, tip| {
+            this.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+        })
+        .child(
+            gpui_kit::component::h_flex()
+                .gap_1()
+                .items_center()
+                .child(Icon::new(icon).small().text_color(fg))
+                .child(Label::new(label).text_sm().text_color(fg)),
+        )
+}
+
 /// 把配置枚举转换为组件库主题模式。
 /// System 模式跟随窗口外观；无窗口上下文（如启动阶段）时回退为浅色。
 /// XP Luna 主题基于浅色模式 + 自定义 ThemeConfig 实现，故映射为 Light。
@@ -228,6 +300,9 @@ pub fn apply_theme(choice: ThemeModeChoice, window: Option<&mut Window>, cx: &mu
         }
         None => soften_dark_mode(cx),
     }
+    // 主窗口外框圆角（用户 2026-12-26 反馈：硬直角过于生硬）：所有主题统一
+    // 6px 圆角，配合 Root 与自绘标题栏顶角裁切，既有复古内芯又保留温润轮廓。
+    Theme::update(cx, |theme| theme.window_radius = px(6.));
 }
 
 /// 夜间模式柔化（返工 G3：用户反馈"黑底白字亮瞎眼"）。
@@ -294,7 +369,7 @@ mod tests {
         assert_eq!(config.mode, ThemeMode::Light);
         assert_eq!(config.radius, Some(3));
         assert_eq!(config.radius_lg, Some(4));
-        assert_eq!(config.window_radius, Some(0));
+        assert_eq!(config.window_radius, Some(6));
         let c = &config.colors;
         assert_eq!(c.background.as_deref(), Some("#ECE9D8"));
         assert_eq!(c.popover.as_deref(), Some("#F6F4EA"));

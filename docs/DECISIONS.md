@@ -2042,3 +2042,30 @@
 - **验证：** `cargo build --offline` 零警告；`cargo test --offline` 296/296
   （新增环境信息单测 1 项）；`cargo clippy --offline --all-targets` 23 bin /
   38 test 与基线一致。
+
+---
+
+## D-063 主工作区 4 项视觉一致性与窗口圆角修复（2026-12-26）
+
+1. **快捷操作蓝底黑字**（`quick_actions.rs`）：四个分组卡片移除误用的
+   `accent` 蓝底；XP 下统一 `#F6F4EA` 象牙奶黄底 + `#ACA899` 边框 + 4px
+   圆角，正文 `#111111` / 次要 `#555555`；「关闭前台应用」「关闭」「重启设备」
+   「关机」XP 下改用 `xp_tinted_button(_md)` 乳白微渐变按钮 + 暗砖红 `#B81D13`
+   图标/文字。
+2. **设备发现筛选 Tab**（`device_discovery.rs`）：XP 下自绘分段立体按钮——
+   未选中 `#FFFFFF → #E3DFCE` 微渐变 + `#ACA899` 边框 + 3px 圆角 + `#222222`
+   文字 + hover `#F8B330`；选中 `#316AC5` 蓝底白字加粗 + 顶部 2px `#F8B330`
+   高亮条；其他主题仍用 `TabBar`。
+3. **卡片表面层级统一**：排查全部页面，修复 `device_discovery.rs` IP 表单
+   卡片误用 `accent` 蓝底（XP 改 `#F6F4EA` + `#ACA899` + 4px 圆角）；XP 主题
+   全局正文/次要文字 token 调整为 `#111111` / `#555555`，`group_box` 前景
+   `#111111`。全仓库已无非选中卡片/分组框引用蓝色主题色作背景（选中行与
+   拖拽指示条除外）。
+4. **主窗口外框圆角恢复**（`xp_luna.json`、`theme.rs`、`root.rs`、
+   `title_bar.rs`）：`window.radius` 0→6；`apply_theme` 对所有主题统一
+   `window_radius = 6px`；新增 `theme::app_corner_radii`（优先组件库
+   `window_corner_radii`，服务端装饰且未最大化时回退主题圆角），Root 外层
+   与自绘标题栏顶角同步裁切，最大化/平铺时自动归零；XP 标题栏高光层在
+   圆角内裁切。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。

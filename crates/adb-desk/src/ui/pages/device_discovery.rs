@@ -71,7 +71,8 @@ use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -1919,7 +1920,6 @@ impl Render for DeviceDiscoveryView {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
-        let accent_bg = cx.theme().accent;
         let accent_fg = cx.theme().accent_foreground;
         let list_bg = cx.theme().colors.list;
         let list_even = cx.theme().colors.list_even;
@@ -2117,27 +2117,96 @@ impl Render for DeviceDiscoveryView {
             );
 
         // ---------- 分组 Tab + 过滤输入（设备非空时显示；第一个 Tab「全部」默认） ----------
+        // 分组筛选 Tab：XP 下采用经典分段立体按钮（未选米白微渐变 + 暖灰边 +
+        // hover 琥珀橙描边；选中 XP 蓝底白字加粗 + 顶部 2px 琥珀橙高亮条）；
+        // 其他主题保持组件库 TabBar。
+        let tabs_element: gpui::AnyElement = if xp {
+            h_flex()
+                .gap(px(4.))
+                .items_center()
+                .flex_wrap()
+                .children(group_tabs.iter().enumerate().map(|(ix, (group, _))| {
+                    let weak_tab = weak.clone();
+                    let group = *group;
+                    let label = tab_labels[ix].clone();
+                    let selected = ix == selected_tab;
+                    div()
+                        .id(("discovery-xp-tab", ix))
+                        .relative()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .overflow_hidden()
+                        .border_color(if selected {
+                            rgb(0x316AC5)
+                        } else {
+                            rgb(0xACA899)
+                        })
+                        .when(selected, |this| this.bg(rgb(0x316AC5)))
+                        .when(!selected, |this| {
+                            this.bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(rgb(0xFFFFFF), 0.0),
+                                linear_color_stop(rgb(0xE3DFCE), 1.0),
+                            ))
+                            .hover(|s| {
+                                s.border_color(rgb(0xF8B330)).bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(rgb(0xFFFDF5), 0.0),
+                                    linear_color_stop(rgb(0xF3EDD8), 1.0),
+                                ))
+                            })
+                        })
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_tab.update(cx, |view, cx| {
+                                view.active_group = group;
+                                cx.notify();
+                            });
+                        })
+                        .when(selected, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(rgb(0xF8B330)),
+                            )
+                        })
+                        .child(
+                            Label::new(label)
+                                .text_xs()
+                                .when(selected, |l| {
+                                    l.font_semibold().text_color(rgb(0xFFFFFF))
+                                })
+                                .when(!selected, |l| l.text_color(rgb(0x222222))),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            TabBar::new("discovery-group-tabs")
+                .selected_index(selected_tab)
+                .children(group_tabs.iter().enumerate().map(|(ix, (group, _))| {
+                    let weak_tab = weak.clone();
+                    let group = *group;
+                    let label = tab_labels[ix].clone();
+                    Tab::new().label(label).on_click(move |_, _, cx| {
+                        let _ = weak_tab.update(cx, |view, cx| {
+                            view.active_group = group;
+                            cx.notify();
+                        });
+                    })
+                }))
+                .into_any_element()
+        };
         let filter_bar = h_flex()
             .w_full()
             .gap_2()
             .items_center()
-            .child(
-                div().flex_1().min_w_0().child(
-                    TabBar::new("discovery-group-tabs")
-                        .selected_index(selected_tab)
-                        .children(group_tabs.iter().enumerate().map(|(ix, (group, _))| {
-                            let weak_tab = weak.clone();
-                            let group = *group;
-                            let label = tab_labels[ix].clone();
-                            Tab::new().label(label).on_click(move |_, _, cx| {
-                                let _ = weak_tab.update(cx, |view, cx| {
-                                    view.active_group = group;
-                                    cx.notify();
-                                });
-                            })
-                        })),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(tabs_element))
             .child(
                 div()
                     .w(px(280.))
@@ -2376,14 +2445,27 @@ impl Render for DeviceDiscoveryView {
             let weak_form_cancel = weak.clone();
             let weak_form_next = weak.clone();
             let danger_color = danger;
+            // IP 表单卡片：XP 下统一表面层级（象牙奶黄 #F6F4EA + 暖灰边框
+            // #ACA899 + 4px 圆角），修复非选中卡片误用蓝色主题色背景。
+            let form_card_bg: gpui::Hsla = if xp {
+                rgb(0xF6F4EA).into()
+            } else {
+                cx.theme().group_box
+            };
+            let form_card_border: gpui::Hsla = if xp {
+                rgb(0xACA899).into()
+            } else {
+                warning
+            };
             v_flex()
                 .w_full()
                 .gap_2()
                 .p_3()
-                .rounded_lg()
+                .when(xp, |this| this.rounded(px(4.)))
+                .when(!xp, |this| this.rounded_lg())
                 .border_1()
-                .border_color(warning)
-                .bg(accent_bg)
+                .border_color(form_card_border)
+                .bg(form_card_bg)
                 .child(
                     h_flex()
                         .w_full()

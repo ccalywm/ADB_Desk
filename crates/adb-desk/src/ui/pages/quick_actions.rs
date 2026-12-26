@@ -16,8 +16,8 @@
 // update_in（spawn 上下文有效，KI-029）。
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -39,6 +39,7 @@ use crate::domain::device_control::{keyevent, AudioStream, StreamVolume};
 use crate::services::app_service::ApkManagerService;
 use crate::services::device_control::{BrightnessState, DeviceControlService};
 use crate::ui::root::Root;
+use crate::ui::theme;
 
 /// 亮度步进值（0~255 量程，10% 一档手感适中）。
 const BRIGHTNESS_STEP: u8 = 25;
@@ -597,11 +598,30 @@ impl QuickActionsView {
 
 impl Render for QuickActionsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let xp = theme::is_xp_active(cx);
         let theme_bg = cx.theme().background;
-        let border = cx.theme().border;
-        let muted_fg = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
-        let accent_bg = cx.theme().accent;
+        // XP 主题统一表面层级：一级分组卡片象牙奶黄 #F6F4EA、暖灰边框
+        // #ACA899、正文 #111111 / 次要 #555555（修复蓝底黑字/红字，D-061）。
+        let border: gpui::Hsla = if xp {
+            rgb(0xACA899).into()
+        } else {
+            cx.theme().border
+        };
+        let muted_fg: gpui::Hsla = if xp {
+            rgb(0x555555).into()
+        } else {
+            cx.theme().muted_foreground
+        };
+        let foreground: gpui::Hsla = if xp {
+            rgb(0x111111).into()
+        } else {
+            cx.theme().foreground
+        };
+        let card_bg: gpui::Hsla = if xp {
+            rgb(0xF6F4EA).into()
+        } else {
+            cx.theme().group_box
+        };
 
         let weak = cx.weak_entity();
         let no_device = self.serial.is_none();
@@ -634,16 +654,22 @@ impl Render for QuickActionsView {
                 .w_full()
                 .p_3()
                 .gap_2()
-                .rounded_lg()
+                .when(xp, |this| this.rounded(px(4.)))
+                .when(!xp, |this| this.rounded_lg())
                 .border_1()
                 .border_color(border)
-                .bg(accent_bg)
+                .bg(card_bg)
                 .child(
                     h_flex()
                         .gap_1p5()
                         .items_center()
                         .child(Icon::new(icon).small().text_color(muted_fg))
-                        .child(Label::new(title).text_sm().font_semibold()),
+                        .child(
+                            Label::new(title)
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(foreground),
+                        ),
                 )
                 .child(content)
         };
@@ -706,7 +732,24 @@ impl Render for QuickActionsView {
                                     });
                                 }),
                         )
-                        .child(
+                        .child(if xp {
+                            theme::xp_tinted_button_md(
+                                "qa-stop-fg",
+                                IconName::CircleX,
+                                "关闭前台应用",
+                                rgb(0xB81D13),
+                                no_device,
+                                Some(SharedString::from(
+                                    "查询当前前台应用并 am force-stop（桌面前台时拒绝执行）",
+                                )),
+                                move |_, window, cx| {
+                                    let _ = weak_fg.update(cx, |view, cx| {
+                                        view.stop_foreground_app(window, cx)
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        } else {
                             Button::new("qa-stop-fg")
                                 .outline()
                                 .danger()
@@ -718,8 +761,9 @@ impl Render for QuickActionsView {
                                     let _ = weak_fg.update(cx, |view, cx| {
                                         view.stop_foreground_app(window, cx)
                                     });
-                                }),
-                        ),
+                                })
+                                .into_any_element()
+                        }),
                 )
                 .into_any_element(),
         );
@@ -874,7 +918,24 @@ impl Render for QuickActionsView {
                                     });
                                 }),
                         )
-                        .child(
+                        .child(if xp {
+                            theme::xp_tinted_button(
+                                "qa-stop-app",
+                                IconName::Square,
+                                "关闭",
+                                rgb(0xB81D13),
+                                no_device,
+                                Some(SharedString::from(
+                                    "am force-stop（不删数据；卸载请到应用管理页）",
+                                )),
+                                move |_, window, cx| {
+                                    let _ = weak_stop_app.update(cx, |view, cx| {
+                                        view.stop_input_app(window, cx)
+                                    });
+                                },
+                            )
+                            .into_any_element()
+                        } else {
                             Button::new("qa-stop-app")
                                 .outline()
                                 .small()
@@ -887,8 +948,9 @@ impl Render for QuickActionsView {
                                     let _ = weak_stop_app.update(cx, |view, cx| {
                                         view.stop_input_app(window, cx)
                                     });
-                                }),
-                        ),
+                                })
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     Label::new("下拉默认列出第三方应用；系统应用可直接输入包名。")
@@ -906,7 +968,22 @@ impl Render for QuickActionsView {
             IconName::Power,
             h_flex()
                 .gap_2()
-                .child(
+                .child(if xp {
+                    theme::xp_tinted_button_md(
+                        "qa-reboot",
+                        IconName::RotateCw,
+                        "重启设备",
+                        rgb(0xB81D13),
+                        no_device,
+                        None,
+                        move |_, window, cx| {
+                            let _ = weak_reboot.update(cx, |view, cx| {
+                                view.confirm_reboot(window, cx)
+                            });
+                        },
+                    )
+                    .into_any_element()
+                } else {
                     Button::new("qa-reboot")
                         .outline()
                         .danger()
@@ -917,9 +994,25 @@ impl Render for QuickActionsView {
                             let _ = weak_reboot.update(cx, |view, cx| {
                                 view.confirm_reboot(window, cx)
                             });
-                        }),
-                )
-                .child(
+                        })
+                        .into_any_element()
+                })
+                .child(if xp {
+                    theme::xp_tinted_button_md(
+                        "qa-shutdown",
+                        IconName::Power,
+                        "关机",
+                        rgb(0xB81D13),
+                        no_device,
+                        None,
+                        move |_, window, cx| {
+                            let _ = weak_shutdown.update(cx, |view, cx| {
+                                view.confirm_shutdown(window, cx)
+                            });
+                        },
+                    )
+                    .into_any_element()
+                } else {
                     Button::new("qa-shutdown")
                         .outline()
                         .danger()
@@ -930,8 +1023,9 @@ impl Render for QuickActionsView {
                             let _ = weak_shutdown.update(cx, |view, cx| {
                                 view.confirm_shutdown(window, cx)
                             });
-                        }),
-                )
+                        })
+                        .into_any_element()
+                })
                 .into_any_element(),
         );
 

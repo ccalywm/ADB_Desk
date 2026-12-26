@@ -18,7 +18,7 @@
 use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
+    Window, WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -38,9 +38,12 @@ pub fn render(
     theme_mode: ThemeModeChoice,
     sidebar_collapsed: bool,
     bottom_panel_open: bool,
+    window: &Window,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let root = ctx.root.clone();
+    // 窗口态顶角圆角（与主窗口外框一致；最大化/平铺时为 0）。
+    let corner_radii = crate::ui::theme::app_corner_radii(window, cx);
 
     // 从 DeviceService 读取实时设备状态（只读，事件到达时 Root 会收到 notify 重渲染）。
     let service = ctx.device_service.read(cx);
@@ -392,7 +395,10 @@ pub fn render(
     let mut bar = h_flex()
         .w_full()
         .flex_shrink_0()
-        .items_center();
+        .items_center()
+        .rounded_tl(corner_radii.top_left)
+        .rounded_tr(corner_radii.top_right)
+        .overflow_hidden();
     if is_xp {
         // XP Luna 标题栏（精修版）：顶部 2px 亮天蓝高光 → 主体亮蓝 → 底部深宝蓝
         // → 最底边 1px 深蓝边线；GPUI 渐变仅两段，高光条用绝对定位子层叠加。
