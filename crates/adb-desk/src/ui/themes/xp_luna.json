@@ -8,7 +8,7 @@
       "is_default": false,
       "radius": 3,
       "radius.lg": 4,
-      "window.radius": 6,
+      "window.radius": 0,
       "shadow": true,
       "colors": {
         "accent.background": "#316AC5",

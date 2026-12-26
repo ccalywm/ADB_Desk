@@ -39,6 +39,7 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
     let muted_fg = theme.muted_foreground;
     let danger = theme.danger;
     let online_color = hsla(0.38, 0.72, 0.45, 1.0);
+    let xp = crate::ui::theme::is_xp_active(cx);
 
     // 顶部操作栏（返工 R6：IP 与端口拆成两个输入框——端口默认 5555，
     // 免去每次手输 ":5555"。输入框是 Root 长驻实体：跨模块切换保留内容，
@@ -54,7 +55,21 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
         .w_full()
         .gap_2()
         .items_center()
-        .child(
+        .child(if xp {
+            crate::ui::theme::xp_button(
+                "refresh-devices-page",
+                IconName::RefreshCw,
+                "刷新",
+                "立即执行一次 adb devices 刷新列表（后台已自动监听设备变化）",
+                false,
+                move |_, _, cx| {
+                    refresh_ctx
+                        .device_service
+                        .update(cx, |service, cx| service.refresh_once(cx));
+                },
+            )
+            .into_any_element()
+        } else {
             Button::new("refresh-devices-page")
                 .small()
                 .outline()
@@ -62,11 +77,12 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                 .label("刷新")
                 .tooltip("立即执行一次 adb devices 刷新列表（后台已自动监听设备变化）")
                 .on_click(move |_, _, cx| {
-                    let _ = refresh_ctx
+                    refresh_ctx
                         .device_service
                         .update(cx, |service, cx| service.refresh_once(cx));
-                }),
-        )
+                })
+                .into_any_element()
+        })
         .child(div().w(px(190.)).flex_none().child(crate::ui::theme::xp_input(Input::new(&ip_input), cx).small().cleanable(true)))
         .child(div().w(px(80.)).flex_none().child(crate::ui::theme::xp_input(Input::new(&port_input), cx).small()))
         .child(
@@ -84,7 +100,19 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                     });
                 }),
         )
-        .child(
+        .child(if xp {
+            crate::ui::theme::xp_button(
+                "wireless-pair",
+                IconName::KeyRound,
+                "无线配对",
+                "Android 11+ 无线调试配对（adb pair）",
+                false,
+                move |_, window, cx| {
+                    open_pair_dialog(pair_ctx.clone(), window, cx);
+                },
+            )
+            .into_any_element()
+        } else {
             Button::new("wireless-pair")
                 .small()
                 .outline()
@@ -93,8 +121,9 @@ pub fn render(ctx: &PageContext, _window: &mut Window, cx: &mut App) -> AnyEleme
                 .tooltip("Android 11+ 无线调试配对（adb pair）")
                 .on_click(move |_, window, cx| {
                     open_pair_dialog(pair_ctx.clone(), window, cx);
-                }),
-        )
+                })
+                .into_any_element()
+        })
         .child(div().flex_1())
         .child(
             h_flex()

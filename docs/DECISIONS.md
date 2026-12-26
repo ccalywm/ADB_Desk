@@ -2090,3 +2090,30 @@
    面板形成清晰层级；非 XP 保持原布局。
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。
+
+---
+
+## D-065 消除圆角露白、XP 控件质感与标题栏设备胶囊（2026-12-26）
+
+1. **移除自绘圆角/裁剪**（`title_bar.rs`、`root.rs`、`theme.rs`、`xp_luna.json`）：
+   Windows 原生窗口已有平滑圆角；`window.radius` 恢复 0，删除
+   `app_corner_radii` 与全局 `window_radius=6`，自绘标题栏与根容器不再加
+   `rounded_t/rounded_bl/overflow_hidden`，矩形铺满交由系统统一裁剪，消除
+   左上/右上露白与角部凸起，同时修复根容器 `overflow_hidden` 造成的底部文字
+   半行截断。
+2. **XP 输入框与常规按钮质感**（`theme.rs`、`devices.rs`）：
+   - `xp_input_with`：保留 `#7F9DB9` 1px 边框、纯白底、2px 圆角、px 8、最小高
+     27px，并新增 GPUI `BoxShadow` inset 内阴影（顶/左偏移 1px + 模糊 1.5px）
+     模拟经典文本框下陷感；所有页面经 `xp_input` 自动生效。
+   - `xp_button` / `xp_tinted_button(_md)`：新增底部 1px `#ACA899` inset 阴影
+     描边（`BoxShadow` 负 Y inset），正文 `#111111`，保持 `#003C74` 边框、
+     `#FFFFFF → #E3DFCE` 微渐变与 hover `#F8B330` 琥珀橙描边。
+   - 设备管理顶部「刷新」「无线配对」在 XP 下改用 `xp_button` 自绘 XP 按钮；
+     非 XP 仍用组件库 `Button`。
+3. **标题栏设备胶囊**（`title_bar.rs`）：XP 下设备切换器改为半透明深蓝胶囊
+   `hsla(222°, 100%, 18.6%, 0.35)`（等价 rgba(0,28,95,0.35)）+ 1px 浅蓝微光
+   描边 + `rounded_full` + 白字；仍保留 Button 的 `dropdown_menu` 设备菜单。
+4. **应用图标**：用户最新导入的 `icon.jpg` 已单独提交（commit `7a427f4`）。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test（清理两处
+  既有 `let _ =` unit 告警，低于原基线 23/38）。

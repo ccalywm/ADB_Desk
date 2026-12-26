@@ -1581,7 +1581,6 @@ impl Render for Root {
             theme_mode,
             self.sidebar_collapsed,
             self.bottom_panel_open,
-            window,
             cx,
         );
 
@@ -1675,17 +1674,11 @@ impl Render for Root {
             .as_ref()
             .map(|picker| picker.clone().into_any_element());
 
-        // 主窗口外框圆角（D-061 第 4 轮修复）：与 gpui-component 窗口边框共用
-        // window_corner_radii，最大化/平铺时自动归零，窗口态为 6px。
-        let radii = theme::app_corner_radii(window, cx);
+        // 根容器不手动加圆角/裁剪：交由 Windows 原生窗口边框统一平滑裁剪，
+        // 同时移除 overflow_hidden 避免底部面板/文字被裁切半行（D-061 第 5 轮）。
         v_flex()
             .size_full()
             .relative()
-            .rounded_tl(radii.top_left)
-            .rounded_tr(radii.top_right)
-            .rounded_bl(radii.bottom_left)
-            .rounded_br(radii.bottom_right)
-            .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)

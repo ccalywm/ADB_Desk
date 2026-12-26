@@ -112,9 +112,15 @@
       重绘为 21×21 立体圆角方块（白半透明描边、蓝渐变/砖红渐变、自绘加粗白
       图标与 `×`、关闭 hover 珊瑚红）；文件管理 XP 下目录图标统一 `#D99B26`、
       普通文件 `#4A6B82`，顶部工具栏放入 `#F5F3E6` 包裹容器。
+- [x] XP 第 5 轮修复（D-065）：移除标题栏/根容器手动圆角与 overflow_hidden
+      （消除左上/右上露白凸起与底部文字半行截断，window.radius 归 0 交系统
+      原生裁剪）；xp_input 增加顶/左 inset 内阴影；xp_button 增加底部 1px
+      `#ACA899` 阴影描边，设备管理「刷新」「无线配对」XP 下改用自绘 XP 按钮；
+      标题栏设备切换器改半透明深蓝胶囊 + 浅蓝微光描边；用户新 `icon.jpg` 已提交。
 - [x] 验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
-      **296/296 通过**；`cargo clippy --offline --all-targets` 23 bin / 38 test
-      与基线一致零新增；Windows/macOS/Linux release 界面回归待用户执行。
+      **296/296 通过**；`cargo clippy --offline --all-targets` 22 bin / 37 test
+      （较原基线 23/38 减少 2 处既有告警）；Windows/macOS/Linux release 界面
+      回归待用户执行。
 - [ ] 待用户验收：标题栏 4 态循环与设置页下拉 + 重启持久化；XP 标题栏三段高光、
       立体窗口按钮与 macOS 原生红绿灯；XP 任务窗格侧栏（展开/折叠/模块切换/
       设置入口/字号与间距）；设备信息卡片浮雕渐变与 4px 圆角、「刷新」「按内存」

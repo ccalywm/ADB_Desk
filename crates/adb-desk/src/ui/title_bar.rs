@@ -18,7 +18,7 @@
 use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
+    WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -38,12 +38,9 @@ pub fn render(
     theme_mode: ThemeModeChoice,
     sidebar_collapsed: bool,
     bottom_panel_open: bool,
-    window: &Window,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
     let root = ctx.root.clone();
-    // 窗口态顶角圆角（与主窗口外框一致；最大化/平铺时为 0）。
-    let corner_radii = crate::ui::theme::app_corner_radii(window, cx);
 
     // 从 DeviceService 读取实时设备状态（只读，事件到达时 Root 会收到 notify 重渲染）。
     let service = ctx.device_service.read(cx);
@@ -160,7 +157,14 @@ pub fn render(
             .ghost()
             .icon(IconName::Smartphone)
             .label(format!("{device_label} ▾"))
-            .text_color(rgb(0xFFFFFF));
+            .text_color(rgb(0xFFFFFF))
+            // 半透明深蓝内凹胶囊（rgba(0,28,95,0.35)）+ 1px 浅蓝微光描边，
+            // 避免纯白方块破坏蓝天标题栏整体性（D-061 第 5 轮）。
+            .bg(hsla(0.617, 1.0, 0.186, 0.35))
+            .border_1()
+            .border_color(hsla(0.58, 1.0, 0.78, 0.55))
+            .rounded_full()
+            .px(px(10.));
     } else {
         device_selector = device_selector
             .outline()
@@ -392,13 +396,9 @@ pub fn render(
     // ② 不渲染自绘的 min/max/close（那是 Windows/Linux 的形态，macOS 上
     //    多余且错位）——用 window_controls().minimize/maximize 门控，
     //    红绿灯已覆盖全部窗口控制。
-    let mut bar = h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .items_center()
-        .rounded_tl(corner_radii.top_left)
-        .rounded_tr(corner_radii.top_right)
-        .overflow_hidden();
+    // 不手动裁切顶角：Windows 系统窗口自带原生圆角/边框裁剪，自绘标题栏与
+    // 根容器保持 0px 圆角铺满矩形区域，避免露白与角部凸起穿帮（D-061 第 5 轮）。
+    let mut bar = h_flex().w_full().flex_shrink_0().items_center();
     if is_xp {
         // XP Luna 标题栏（纯净两段平滑渐变，D-061 第 4 轮）：移除顶部 2px 高光层
         // 与多段细条纹，避免 Windows DPI 缩放下出现色阶断层/颗粒噪点；
