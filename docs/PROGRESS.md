@@ -131,6 +131,10 @@
       13px 加粗、卡片 `#F9F8F3`/`#D0D0BF`/顶部 1px 白高光；新增「屏幕与系统」
       分组 6 项功能（点亮屏幕、熄屏锁屏、切换横竖屏、打开系统设置、打开开发者
       选项、一键截图到电脑图片目录）。
+- [x] XP 第 8 轮微调（D-068）：侧栏「功能模块」未选中图标恢复各模块经典彩色
+      （选中仍纯白）；滚动条配置为 `#EAE8DC` 轨道 + `#A6C4F5` 天蓝滑块 +
+      `#7AA6EC` 悬停/拖拽，XP 下常驻显示、轨道 14px/滑块 10px、圆角 2px；
+      滑块 1px `#7DA2CE` 描边受组件库 ScrollbarThumbStyle 无 border 字段限制未实现。
 - [x] 验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
       **296/296 通过**；`cargo clippy --offline --all-targets` 22 bin / 37 test
       与上轮基线一致零新增；Windows/macOS/Linux release 界面与真机回归待用户执行。

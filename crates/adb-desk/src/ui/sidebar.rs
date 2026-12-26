@@ -247,14 +247,14 @@ fn render_xp(
                         .items_center()
                         .when(collapsed, |this| this.justify_center())
                         .child(
-                            // XP 下未选中图标统一经典钴蓝 #1B4B9C，选中反白。
+                            // 恢复各模块经典彩色图标（未选中）；选中统一反白。
                             Icon::new(module.icon())
                                 .small()
                                 .flex_none()
                                 .text_color(if is_active {
-                                    rgb(0xFFFFFF)
+                                    rgb(0xFFFFFF).into()
                                 } else {
-                                    rgb(0x1B4B9C)
+                                    module.icon_color()
                                 }),
                         )
                         .when(!collapsed, |this| {
@@ -361,7 +361,7 @@ fn render_xp(
                         .text_color(if settings_active {
                             rgb(0xFFFFFF)
                         } else {
-                            rgb(0x1B4B9C)
+                            rgb(0x0B3385)
                         }),
                 )
                 .when(!collapsed, |this| {

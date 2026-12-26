@@ -2172,3 +2172,24 @@
    全部经 `DeviceControlService` 固定参数数组执行、异步无轮询、无设备禁用按钮。
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致。
+
+---
+
+## D-068 恢复彩色功能图标与 XP 天蓝立体滚动条（2026-12-26）
+
+1. **侧栏图标恢复彩色**（`sidebar.rs`）：XP 任务窗格「功能模块」未选中项
+   恢复各模块自带的经典彩色图标（`ModulePage::icon_color()`）；选中态仍纯白。
+   「设置」未选中恢复深蓝 `#0B3385`，选中纯白；「关于」保留应用图标。
+2. **XP 滚动条配色（ThemeConfig 可支持字段已核对）**（`xp_luna.json`）：
+   `ThemeConfigColors` 仅支持 `scrollbar`（轨道）、`scrollbar_thumb`、
+   `scrollbar_thumb_hover` 三个颜色字段；配置为 `#EAE8DC`（浅象牙米灰轨道）、
+   `#A6C4F5`（天蓝滑块）、`#7AA6EC`（晴空蓝悬停/拖拽），主题单测同步断言。
+3. **XP 滚动条宽度/圆角/常驻显示**（`theme.rs`）：
+   `ScrollbarMode::Always` + `gpui-base::Theme` 滚动条样式覆盖（轨道宽 14px、
+   滑块宽 10px、inset 2px、圆角 2px，三种状态一致），还原扎实宽滚动条并避免
+   自动隐藏为细线；切回其他主题时 `Theme::sync_scrollbar_appearance` 还原平台
+   默认模式且 `sync_base` 清掉 XP 尺寸覆盖。因 `ScrollbarThumbStyle` 仅有
+   background/width/inset/radius/min_length，无 border 字段，滑块外圈 1px
+   `#7DA2CE` 描边暂无法经组件库主题 API 表达（如实记录）。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致。

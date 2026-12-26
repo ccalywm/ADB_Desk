@@ -287,9 +287,37 @@ pub fn apply_theme(choice: ThemeModeChoice, window: Option<&mut Window>, cx: &mu
     match xp_config {
         Some(config) => {
             Theme::update(cx, |theme| theme.apply_config(&config));
+            // XP 经典天蓝立体滚动条：常驻显示（不做 Windows 自动隐藏），
+            // 宽度 14px（轨道）/ 10px（滑块）+ inset 2px，圆角 2px。
+            Theme::set_scrollbar_mode(gpui_kit::base::ScrollbarMode::Always, cx);
+            apply_xp_scrollbar_metrics(cx);
         }
-        None => soften_dark_mode(cx),
+        None => {
+            soften_dark_mode(cx);
+            // 还原平台默认滚动条模式（避免 XP 常驻设置污染其他主题）。
+            Theme::sync_scrollbar_appearance(cx);
+        }
     }
+}
+
+/// XP 滚动条尺寸/圆角微调（ThemeConfig 仅支持 scrollbar 三种颜色，宽度/圆角/
+/// 常驻显示需写入 Base 主题滚动条样式；须在 Theme::set_scrollbar_mode 之后调用，
+/// 因为组件库 sync_base 会用 Theme 字段重建 Base 投影）。
+fn apply_xp_scrollbar_metrics(cx: &mut App) {
+    let styles = gpui_kit::base::Theme::global(cx)
+        .scrollbar
+        .styles()
+        .clone()
+        .track(|s| s.width(px(14.)))
+        .track_hover(|s| s.width(px(14.)))
+        .track_active(|s| s.width(px(14.)))
+        .thumb(|s| s.width(px(10.)).inset(px(2.)).radius(px(2.)))
+        .thumb_hover(|s| s.width(px(10.)).inset(px(2.)).radius(px(2.)))
+        .thumb_active(|s| s.width(px(10.)).inset(px(2.)).radius(px(2.)));
+    let scrollbar = gpui_kit::base::ScrollbarTheme::new()
+        .with_mode(gpui_kit::base::ScrollbarMode::Always)
+        .with_styles(styles);
+    gpui_kit::base::Theme::global_mut(cx).scrollbar = scrollbar;
 }
 
 /// 夜间模式柔化（返工 G3：用户反馈"黑底白字亮瞎眼"）。
@@ -373,6 +401,9 @@ mod tests {
         assert_eq!(c.sidebar_accent.as_deref(), Some("#316AC5"));
         assert_eq!(c.sidebar_accent_foreground.as_deref(), Some("#FFFFFF"));
         assert_eq!(c.selection.as_deref(), Some("#316AC5"));
+        assert_eq!(c.scrollbar.as_deref(), Some("#EAE8DC"));
+        assert_eq!(c.scrollbar_thumb.as_deref(), Some("#A6C4F5"));
+        assert_eq!(c.scrollbar_thumb_hover.as_deref(), Some("#7AA6EC"));
     }
 
     #[test]
