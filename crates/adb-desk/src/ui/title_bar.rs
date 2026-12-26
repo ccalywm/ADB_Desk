@@ -149,12 +149,15 @@ pub fn render(
     // 不改主题 token，避免污染全局按钮配色。
     let mut device_selector = Button::new("device-selector").small();
     if is_xp {
+        // 注意（2026-12-26 闪退修复）：gpui 0.3.0 的 div 只允许设置一次 hover 样式，
+        // Button 内部已设置 hover；外部再 `.hover(...)` 会在渲染期 panic
+        // "hover style already set"。故这里只覆盖文字/图标为白色，hover 背景沿用
+        // ghost 按钮的 accent 色（XP 主题下为 #316AC5 蓝底白字）。
         device_selector = device_selector
             .ghost()
             .icon(IconName::Smartphone)
             .label(format!("{device_label} ▾"))
-            .text_color(rgb(0xFFFFFF))
-            .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.18)));
+            .text_color(rgb(0xFFFFFF));
     } else {
         device_selector = device_selector
             .outline()

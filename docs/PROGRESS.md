@@ -3510,3 +3510,9 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
 设备端进程只删自建（D-035 pidfile）。macOS 跨平台验证（第八/九/十阶段
 遗留）待用户具备条件后合并执行。串行执行，未经用户确认不得跳过/合并阶段。
 
+
+  - **闪退修复（2026-12-26）：** 用户 Windows 切换 XP 主题闪退且重启持续闪退，
+    日志 `panicked at gpui-0.3.0/src/elements/div.rs:866: hover style already set`。
+    根因是 XP 标题栏设备选择器在 Button 外部重复 `.hover(...)`（gpui 0.3.0 div
+    仅允许设置一次 hover）；已移除外层 `.hover`（保留白字白图标，hover 用 ghost
+    的 accent 蓝），构建/295 单测/clippy 复核通过，待用户重新 `cargo run` 验证。

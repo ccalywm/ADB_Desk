@@ -1965,3 +1965,12 @@
   与基线一致零新增；界面与双平台 release 回归待用户实测。
 - **边界：** 不复刻经典滚动条箭头、组件 3D 倒角、彩色经典图标集；Windows 字体
   依赖 Tahoma/系统回退；GPUI 无原生文字投影采用双层文字模拟（见 KI-037）。
+
+  - **修复记录（2026-12-26 用户 Windows 调试运行反馈）：** 切换到 XP 主题后
+    渲染期 panic `hover style already set`（gpui-0.3.0 `div.rs:866`），且因配置
+    已持久化 `theme_mode = "xp_luna"` 导致重启持续闪退。根因：XP 标题栏设备
+    选择器在 `Button` 外部再次调用 `.hover(...)`，而 gpui 0.3.0 的 div 只允许
+    设置一次 hover 样式，Button 内部已经设置过。修复：去掉该外部 `.hover`，
+    仅保留白字/白图标；hover 背景沿用 ghost 按钮的 XP accent（`#316AC5` 蓝底
+    白字）。其它 XP 自绘按钮（`xp_icon_button`/`xp_window_button`）各自仅调用
+    一次 `.hover`，无冲突。修复后 295/295 单测通过、clippy 基线不变。
