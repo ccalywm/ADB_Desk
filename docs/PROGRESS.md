@@ -3594,3 +3594,9 @@ KI-033（use_keyed_state 输入框被渲染期同步块逐键抹除）为返工 
   同时修复网络监控能力边界提示所有主题下不换行、设备发现提示 XP 主题下被裁剪隐藏。
   `cargo build --offline` 零警告、`cargo test --offline` 301/301、`cargo clippy
   --offline --all-targets` 22 bin / 37 test 与基线一致。界面与真机效果待用户验收。
+
+- **D-070 快捷操作精简与设备卡片操作行合并（2026-12-26，待用户验证）：** 快捷操作
+  页移除一键截图到电脑、媒体音量与屏幕亮度面板（设备信息页相关能力保留）；设备管理
+  卡片把重命名与断开并入桌面/投屏/关闭前台/重启/关机同一操作行，节省卡片高度。
+  `cargo build --offline` 零警告、`cargo test --offline` 301/301、`cargo clippy
+  --offline --all-targets` 22 bin / 37 test 与基线一致。

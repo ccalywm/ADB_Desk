@@ -3,10 +3,9 @@
 // 形态与 Logcat/设备信息一致（D-014）：实体页面，Root 在 set_module 事件
 // 上下文懒创建（KI-012）。自有设计语言（总指令 2.3）：大按钮分区面板。
 //
-// 功能分区：
+// 功能分区（D-070：移除媒体音量/屏幕亮度面板与一键截图到电脑）：
 // - 导航与前台：返回桌面（HOME）/ 返回上一级（BACK）/ 关闭前台应用；
-// - 媒体音量与屏幕亮度：当前值展示 + 步进调节（数据来自 dumpsys audio /
-//   settings get，调节走 DeviceControlService）；
+// - 屏幕与系统：点亮/熄屏/切换横竖屏/打开系统设置/打开开发者选项；
 // - 启动/关闭应用：第三方包名下拉搜索（同 Logcat 补全形态）+ 启动/关闭；
 // - 电源：重启设备/关机——AlertDialog Danger 二次确认（约束 3.5-2），
 //   确认后经服务执行；无设备时全部按钮禁用。
@@ -35,16 +34,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::domain::apk::{ForegroundApp, PackageScope};
-use crate::domain::device_control::{keyevent, AudioStream, StreamVolume};
+use crate::domain::device_control::keyevent;
 use crate::services::app_service::ApkManagerService;
-use crate::services::device_control::{BrightnessState, DeviceControlService};
+use crate::services::device_control::DeviceControlService;
 use crate::ui::root::Root;
 use crate::ui::theme;
-
-/// 亮度步进值（0~255 量程，10% 一档手感适中）。
-const BRIGHTNESS_STEP: u8 = 25;
-/// 音量步进（媒体流实测 max=15，±1 与实体键一致）。
-const VOLUME_STEP: i16 = 1;
 
 /// 包名选择 delegate（第三方包名列表；空查询列全部，输入子串过滤——
 /// 与 Logcat 进程名补全同形态，返工 R5 B1 数据源模式）。
@@ -158,10 +152,6 @@ pub struct QuickActionsView {
     /// 目标设备（跟随全局选择）
     serial: Option<String>,
 
-    /// 当前亮度状态（进页/操作后刷新）
-    brightness: Option<BrightnessState>,
-    /// 五路音量（进页/操作后刷新）
-    volumes: Vec<StreamVolume>,
     /// 当前前台应用
     foreground: Option<ForegroundApp>,
     /// 状态查询进行中
@@ -201,8 +191,6 @@ impl QuickActionsView {
             app_service,
             root,
             serial,
-            brightness: None,
-            volumes: Vec::new(),
             foreground: None,
             loading: false,
             package_input,
@@ -221,8 +209,6 @@ impl QuickActionsView {
             return;
         }
         self.serial = serial;
-        self.brightness = None;
-        self.volumes.clear();
         self.foreground = None;
         self.refresh_state(cx);
         self.load_packages(cx);
@@ -230,30 +216,20 @@ impl QuickActionsView {
 
     // ---- 状态查询（按需：进页/切设备/操作后；无轮询，约束 3.4-6） ----
 
-    /// 刷新亮度/音量/前台应用（三项并发，单项失败不阻塞其它）。
+    /// 刷新当前前台应用（按需查询，无轮询）。
     fn refresh_state(&mut self, cx: &mut Context<Self>) {
         let Some(serial) = self.serial.clone() else {
             self.loading = false;
             cx.notify();
             return;
         };
-        let control = self.control.clone();
         let app_service = self.app_service.clone();
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (brightness, volumes, foreground) = futures::join!(
-                control.get_brightness(&serial),
-                control.get_volumes(&serial),
-                app_service.foreground_activity(&serial),
-            );
+            let foreground = app_service.foreground_activity(&serial).await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
-                view.brightness = Some(brightness);
-                view.volumes = volumes.unwrap_or_else(|err| {
-                    tracing::warn!("读取设备音量失败：{err}");
-                    Vec::new()
-                });
                 view.foreground = foreground;
                 cx.notify();
             });
@@ -314,62 +290,6 @@ impl QuickActionsView {
                         cx,
                         format!("{what}失败：{err}"),
                     ),
-                }
-                view.refresh_state(cx);
-            });
-        })
-        .detach();
-    }
-
-    /// 媒体音量步进（+/-；当前值从缓存读取展示，调节经设备端钳制）。
-    fn adjust_music_volume(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let Some(serial) = self.require_serial(cx) else {
-            return;
-        };
-        let control = self.control.clone();
-        cx.spawn(async move |this, cx| {
-            let result = control.adjust_volume(&serial, AudioStream::Music, delta).await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                match result {
-                    Ok(value) => {
-                        tracing::info!("媒体音量已调节：{value}（{serial}）");
-                    }
-                    Err(err) => crate::services::operation_log::notify_error(
-                        window,
-                        cx,
-                        format!("调节媒体音量失败：{err}"),
-                    ),
-                }
-                view.refresh_state(cx);
-            });
-        })
-        .detach();
-    }
-
-    /// 屏幕亮度步进（+/-，0~255 钳制；自动亮度开启时服务先切手动）。
-    fn adjust_brightness(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let Some(serial) = self.require_serial(cx) else {
-            return;
-        };
-        let Some(current) = self.brightness.and_then(|b| b.value) else {
-            // 当前值未知（读取失败/首次加载未完成）：不盲调
-            return;
-        };
-        let target =
-            ((current as i16 + delta).clamp(0, 255)) as u8;
-        if target == current {
-            return;
-        }
-        let control = self.control.clone();
-        cx.spawn(async move |this, cx| {
-            let result = control.set_brightness(&serial, target).await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if let Err(err) = result {
-                    crate::services::operation_log::notify_error(
-                        window,
-                        cx,
-                        format!("调节亮度失败：{err}"),
-                    );
                 }
                 view.refresh_state(cx);
             });
@@ -701,28 +621,6 @@ impl QuickActionsView {
         .detach();
     }
 
-    /// 一键截图到电脑图片目录。
-    fn screenshot_to_host(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(serial) = self.require_serial(cx) else {
-            return;
-        };
-        let control = self.control.clone();
-        cx.spawn(async move |this, cx| {
-            let result = control.screenshot_to_host(&serial).await;
-            let _ = this.update_in(cx, |_view, window, cx| match result {
-                Ok(path) => {
-                    let msg: SharedString =
-                        format!("截图已保存到电脑：{}", path.display()).into();
-                    crate::services::operation_log::notify_success(window, cx, msg);
-                }
-                Err(err) => {
-                    Self::notify_action_result(window, cx, Err(format!("截图失败：{err}")))
-                }
-            });
-        })
-        .detach();
-    }
-
     /// 取当前设备（异步操作入口；无设备时弹警告并返回 None）。
     fn require_serial(&mut self, _cx: &mut Context<Self>) -> Option<String> {
         self.serial.clone()
@@ -808,12 +706,6 @@ impl Render for QuickActionsView {
         let serial_text = self.serial.clone().unwrap_or_else(|| "无设备".to_string());
 
         // 状态快照（渲染期只读自身字段）
-        let brightness = self.brightness;
-        let music_vol = self
-            .volumes
-            .iter()
-            .find(|v| v.stream == AudioStream::Music)
-            .copied();
         let fg_package = self
             .foreground
             .as_ref()
@@ -953,7 +845,7 @@ impl Render for QuickActionsView {
                 .into_any_element(),
         );
 
-        // ---- 屏幕与系统快捷操作区（D-067：点亮/熄屏/横竖屏/系统设置/开发者/截图） ----
+        // ---- 屏幕与系统快捷操作区（D-067：点亮/熄屏/横竖屏/系统设置/开发者；D-070 移除截图） ----
         let screen_section = section(
             "屏幕与系统",
             IconName::Smartphone,
@@ -1016,130 +908,7 @@ impl Render for QuickActionsView {
                             no_device,
                             weak.clone(),
                             QuickActionsView::open_developer_options,
-                        ))
-                        .child(quick_action_button(
-                            "qa-screenshot",
-                            IconName::Camera,
-                            "一键截图到电脑",
-                            "exec-out screencap -p 并保存到电脑图片目录",
-                            xp,
-                            no_device,
-                            weak.clone(),
-                            QuickActionsView::screenshot_to_host,
                         )),
-                )
-                .into_any_element(),
-        );
-
-        // ---- 音量与亮度区 ----
-        let weak_vol_d = weak.clone();
-        let weak_vol_u = weak.clone();
-        let weak_bri_d = weak.clone();
-        let weak_bri_u = weak.clone();
-        let vol_text = match music_vol {
-            Some(v) => format!("{} / {}", v.current, v.max),
-            None => "—".to_string(),
-        };
-        let bri_text = match brightness {
-            Some(b) => match b.value {
-                Some(v) => {
-                    if b.auto {
-                        format!("{v} / 255（自动亮度）")
-                    } else {
-                        format!("{v} / 255")
-                    }
-                }
-                None => "—".to_string(),
-            },
-            None => "—".to_string(),
-        };
-        let av_section = section(
-            "媒体音量与亮度",
-            IconName::SlidersHorizontal,
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(IconName::Volume2).small().text_color(muted_fg).flex_none())
-                        .child(Label::new("媒体音量").text_xs().flex_none())
-                        .child(
-                            Label::new(vol_text)
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .w(px(70.))
-                                .flex_none(),
-                        )
-                        .child(
-                            Button::new("qa-vol-down")
-                                .outline()
-                                .small()
-                                .icon(IconName::Minus)
-                                .disabled(no_device || music_vol.is_none())
-                                .tooltip("媒体音量 -1")
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_vol_d.update(cx, |view, cx| {
-                                        view.adjust_music_volume(-VOLUME_STEP, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("qa-vol-up")
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .disabled(no_device || music_vol.is_none())
-                                .tooltip("媒体音量 +1")
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_vol_u.update(cx, |view, cx| {
-                                        view.adjust_music_volume(VOLUME_STEP, cx)
-                                    });
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(IconName::Sun).small().text_color(muted_fg).flex_none())
-                        .child(Label::new("屏幕亮度").text_xs().flex_none())
-                        .child(
-                            Label::new(bri_text)
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .w(px(120.))
-                                .flex_none(),
-                        )
-                        .child(
-                            Button::new("qa-bri-down")
-                                .outline()
-                                .small()
-                                .icon(IconName::Minus)
-                                .disabled(no_device)
-                                .tooltip(format!("亮度 -{BRIGHTNESS_STEP}（自动亮度开启时先切手动）"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_bri_d.update(cx, |view, cx| {
-                                        view.adjust_brightness(-(BRIGHTNESS_STEP as i16), cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("qa-bri-up")
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .disabled(no_device)
-                                .tooltip(format!("亮度 +{BRIGHTNESS_STEP}（自动亮度开启时先切手动）"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_bri_u.update(cx, |view, cx| {
-                                        view.adjust_brightness(BRIGHTNESS_STEP as i16, cx)
-                                    });
-                                }),
-                        ),
                 )
                 .into_any_element(),
         );
@@ -1316,7 +1085,7 @@ impl Render for QuickActionsView {
                     .icon(IconName::RefreshCw)
                     .label("刷新状态")
                     .disabled(no_device)
-                    .tooltip("重新读取亮度/音量/前台应用（按需查询，无后台轮询）")
+                    .tooltip("重新读取当前前台应用（按需查询，无后台轮询）")
                     .on_click(move |_, _, cx| {
                         let _ = weak_refresh.update(cx, |view, cx| view.refresh_state(cx));
                     }),
@@ -1358,7 +1127,6 @@ impl Render for QuickActionsView {
                             .gap_3()
                             .child(nav_section)
                             .child(screen_section)
-                            .child(av_section)
                             .child(app_section)
                             .child(power_section),
                     ),

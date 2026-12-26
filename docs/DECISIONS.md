@@ -2227,3 +2227,19 @@
      `min_w_0()`，修复 XP 主题下文本被横向裁剪隐藏。
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline` 301/301；
   `cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致零新增。
+
+---
+
+## D-070 快捷操作精简与设备卡片操作行合并（2026-12-26）
+
+1. **快捷操作移除一键截图到电脑**（`quick_actions.rs`、`device_control.rs`）：
+   移除「屏幕与系统」分组中的截图按钮、页面截图方法与 `screenshot_to_host`/
+   `host_picture_dir` 服务代码；`screenshot_png` 保留供 D-069 现场包复用。
+2. **快捷操作移除媒体音量与屏幕亮度**（`quick_actions.rs`）：删除音量/亮度面板、
+   状态字段与步进调节方法，进入页面/切设备/刷新仅查询当前前台应用（减少 ADB
+   往返）；设备信息页内音量/亮度卡片保留（服务层方法未删除）。
+3. **设备卡片重命名与断开并入快捷操作行**（`devices.rs`）：`device_quick_actions`
+   扩展为统一操作行——在线时显示桌面/投屏/关闭前台/重启/关机，始终显示重命名，
+   无线设备显示断开；移除原独立第五行，卡片高度减少一行，窄宽度下允许换行兜底。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline` 301/301；
+  `cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致零新增。

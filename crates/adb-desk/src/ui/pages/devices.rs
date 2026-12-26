@@ -281,14 +281,10 @@ fn device_card(
     let display_name = device.display_name().to_string();
 
     let serial = device.serial.clone();
-    let alias_ctx = ctx.clone();
     let fav_ctx = ctx.clone();
-    let disconnect_ctx = ctx.clone();
-    let serial_for_alias = serial.clone();
     let alias_for_dialog = device.alias.clone().unwrap_or_default();
     let serial_for_fav = serial.clone();
-    let serial_for_disconnect = serial.clone();
-    // 快捷操作按钮组用（返工 R6）
+    // 快捷操作按钮组用（返工 R6；D-070 合并重命名/断开到同一行）
     let device_serial_for_actions = serial.clone();
     // 无线设备才有「断开」按钮（USB 设备拔线即断，返工 R5）
     let is_wireless = matches!(device.connection, ConnectionType::Wireless);
@@ -380,61 +376,15 @@ fn device_card(
                     .child(Label::new(hint).text_xs().text_color(danger)),
             )
         })
-        // 第四行：设备快捷操作（返工 R6：彩色图标按钮，危险操作二次确认）
-        .when(is_online, |this| {
-            this.child(device_quick_actions(device_serial_for_actions, ctx, danger))
-        })
-        // 第五行：重命名 + 断开（无线设备专属，返工 R5）
-        .child(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(
-                    Button::new(format!("alias-{serial}"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Pencil)
-                        .label("重命名")
-                        .on_click(move |_, window, cx| {
-                            open_alias_dialog(
-                                alias_ctx.clone(),
-                                serial_for_alias.clone(),
-                                alias_for_dialog.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                )
-                .when(is_wireless, |this| {
-                    this.child(
-                        Button::new(format!("disconnect-{serial}"))
-                            .ghost()
-                            .small()
-                            .danger()
-                            .icon(IconName::WifiOff)
-                            .label("断开")
-                            .tooltip("adb disconnect（仅断开本机连接，不影响设备；列表随监听自动移除）")
-                            .on_click(move |_, window, cx| {
-                                let task = disconnect_ctx.device_service.update(
-                                    cx,
-                                    |service, cx| {
-                                        service.disconnect_wireless(serial_for_disconnect.clone(), cx)
-                                    },
-                                );
-                                let result_text = format!("断开无线设备 {serial_for_disconnect}");
-                                cx.spawn(async move |_| {
-                                    let _ = task.await;
-                                })
-                                .detach();
-                                crate::services::operation_log::notify_info(
-                                    window,
-                                    cx,
-                                    result_text,
-                                );
-                            }),
-                    )
-                }),
-        )
+        // 第四行：设备快捷操作 + 重命名 + 断开（D-070 合并为同一行，节省卡片高度）
+        .child(device_quick_actions(
+            device_serial_for_actions,
+            ctx,
+            danger,
+            is_online,
+            is_wireless,
+            alias_for_dialog,
+        ))
         .into_any_element()
 }
 
@@ -458,13 +408,21 @@ mod quick_colors {
     pub const SHUTDOWN: Hsla = hsla(0.02, 0.68, 0.52, 1.0);
 }
 
-/// 设备卡片的快捷操作按钮行（返工 R6，第 8 点）：
-/// 返回桌面 / 投屏 / 关闭当前应用 / 重启 / 关机。
+/// 设备卡片的操作按钮行（返工 R6，第 8 点；D-070 合并重命名与断开到同一行）：
+/// 在线时显示 返回桌面 / 投屏 / 关闭当前应用 / 重启 / 关机，
+/// 始终显示重命名，无线设备显示断开，单行排列节省卡片高度。
 ///
 /// 纪律：重启与关机是危险操作，AlertDialog Danger 二次确认（约束 3.5-2，
 /// 对话框在同步事件回调中打开，KI-019）；服务经 ctx.root.update 取用
 /// （KI-011：事件回调中 update Root 合法，渲染期禁止）。
-fn device_quick_actions(serial: String, ctx: &PageContext, danger: gpui::Hsla) -> AnyElement {
+fn device_quick_actions(
+    serial: String,
+    ctx: &PageContext,
+    danger: gpui::Hsla,
+    online: bool,
+    is_wireless: bool,
+    current_alias: String,
+) -> AnyElement {
     // 返回桌面（HOME）
     let home_ctx = ctx.clone();
     let home_serial = serial.clone();
@@ -552,16 +510,66 @@ fn device_quick_actions(serial: String, ctx: &PageContext, danger: gpui::Hsla) -
             );
         });
 
+    // 重命名（始终可用；无线/在线均可设置本地别名）
+    let alias_ctx = ctx.clone();
+    let alias_serial = serial.clone();
+    let rename_btn = Button::new(format!("alias-{serial}"))
+        .ghost()
+        .small()
+        .icon(IconName::Pencil)
+        .label("重命名")
+        .tooltip("设置设备本地别名")
+        .on_click(move |_, window, cx| {
+            open_alias_dialog(
+                alias_ctx.clone(),
+                alias_serial.clone(),
+                current_alias.clone(),
+                window,
+                cx,
+            );
+        });
+
+    // 断开无线连接（无线设备专属）
+    let disconnect_ctx = ctx.clone();
+    let disconnect_serial = serial.clone();
+    let disconnect_btn = Button::new(format!("disconnect-{serial}"))
+        .ghost()
+        .small()
+        .danger()
+        .icon(IconName::WifiOff)
+        .label("断开")
+        .tooltip("adb disconnect（仅断开本机连接，不影响设备；列表随监听自动移除）")
+        .on_click(move |_, window, cx| {
+            let task = disconnect_ctx
+                .device_service
+                .update(cx, |service, cx| {
+                    service.disconnect_wireless(disconnect_serial.clone(), cx)
+                });
+            let result_text = format!("断开无线设备 {disconnect_serial}");
+            cx.spawn(async move |_| {
+                let _ = task.await;
+            })
+            .detach();
+            crate::services::operation_log::notify_info(window, cx, result_text);
+        });
+
     h_flex()
         .w_full()
         .gap_1()
         .items_center()
-        .child(home_btn)
-        .child(mirror_btn)
-        .child(stop_btn)
-        .child(div().w(px(1.)).h(px(16.)).bg(gpui::hsla(0.0, 0.0, 0.5, 0.25)))
-        .child(reboot_btn)
-        .child(shutdown_btn)
+        .flex_wrap()
+        // 在线快捷操作（离线设备不显示这些远程操作）
+        .when(online, |this| {
+            this.child(home_btn)
+                .child(mirror_btn)
+                .child(stop_btn)
+                .child(div().w(px(1.)).h(px(16.)).bg(gpui::hsla(0.0, 0.0, 0.5, 0.25)))
+                .child(reboot_btn)
+                .child(shutdown_btn)
+                .child(div().w(px(1.)).h(px(16.)).bg(gpui::hsla(0.0, 0.0, 0.5, 0.25)))
+        })
+        .child(rename_btn)
+        .when(is_wireless, |this| this.child(disconnect_btn))
         .into_any_element()
 }
 

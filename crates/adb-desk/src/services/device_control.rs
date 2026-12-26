@@ -14,7 +14,6 @@
 // 全部为一次性命令，无长驻进程、无轮询（约束 3.4-6）。
 // 无状态可 Clone（同 DeviceInfoService/ApkManagerService 形态）。
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -136,28 +135,6 @@ impl DeviceControlService {
             });
         }
         Ok(out.stdout)
-    }
-
-    /// 一键截图保存到电脑图片目录（用户图片目录，回退桌面/临时目录）。
-    /// 路径由程序固定生成，不接收用户输入；PNG 字节经二进制通道传输。
-    pub async fn screenshot_to_host(&self, serial: &str) -> Result<PathBuf, ControlError> {
-        let bytes = self.screenshot_png(serial).await?;
-        let dir = host_picture_dir();
-        std::fs::create_dir_all(&dir).map_err(|err| ControlError::OperationFailed {
-            explain: format!("无法创建截图目录 {}", dir.display()),
-            raw: err.to_string(),
-        })?;
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("adb_desk_{secs}.png"));
-        std::fs::write(&path, &bytes).map_err(|err| ControlError::OperationFailed {
-            explain: format!("写入截图文件失败 {}", path.display()),
-            raw: err.to_string(),
-        })?;
-        tracing::info!("截图已保存到电脑：{}（{serial}）", path.display());
-        Ok(path)
     }
 
     // ---- 亮度 ----
@@ -291,19 +268,6 @@ impl DeviceControlService {
         tracing::info!("已关闭前台应用：{}（{serial}）", fg.package);
         Ok(fg.package)
     }
-}
-
-/// 截图保存目录：优先用户图片目录，其次桌面，最后临时目录。
-fn host_picture_dir() -> PathBuf {
-    if let Some(dirs) = directories::UserDirs::new() {
-        if let Some(pic) = dirs.picture_dir() {
-            return pic.to_path_buf();
-        }
-        if let Some(desktop) = dirs.desktop_dir() {
-            return desktop.to_path_buf();
-        }
-    }
-    std::env::temp_dir()
 }
 
 /// 常见 Launcher 包名特征（停止桌面无意义且体验破坏，快捷操作拒绝执行）。
