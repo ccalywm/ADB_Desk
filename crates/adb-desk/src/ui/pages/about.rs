@@ -55,12 +55,12 @@ fn environment_info() -> String {
 /// 核心开源组件与致谢清单：(组件名, 说明与许可)。
 const CREDITS: [(&str, &str); 7] = [
     (
-        "GPUI / gpui-component / gpui-kit",
-        "桌面界面渲染与组件库 —— Zed Industries、Longbridge 开源社区（Apache-2.0）",
-    ),
-    (
         "Rust",
         "编程语言与标准库 —— Rust Foundation（MIT / Apache-2.0）",
+    ),
+    (
+        "GPUI / gpui-component / gpui-kit",
+        "桌面界面渲染与组件库 —— Zed Industries、Longbridge 开源社区（Apache-2.0）",
     ),
     (
         "scrcpy",

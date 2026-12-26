@@ -1919,7 +1919,7 @@
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   292/292 通过（新增 macOS `.app` 配置目录与 Resources 工具定位单测）；
   `cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致零新增；
-  Windows 图标/版本资源复核正常；macOS 脚本重新打包与双平台界面回归待用户实测。
+  Windows 图标/版本资源复核正常；**2026-12-26 用户 macOS 实测打包通过（已验收）**。
 
 ## D-061 Windows XP 经典主题（Luna 蓝）：A + B 方案
 
