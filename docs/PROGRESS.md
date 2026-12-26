@@ -124,9 +124,16 @@
       2px 双线竖分隔；设备管理设备卡片/操作工具栏改 XP GroupBox（4px 圆角、
       `#C5C2B2` 边框、`#FCFBF7` 底、顶部 1px 白高光）；底部面板输出区加
       XP 内凹视口边框（上左 `#808080`、下右 `#FFFFFF`、2px 圆角）。
+- [x] XP 第 7 轮升级（D-067）：工作区加 3px `#0054E3` XP 蓝窗外框 + 1px
+      `#3D95FF` 内高光；Win11 经 DwmSetWindowAttribute 显式启用原生圆角；
+      标题栏窗口按钮重绘为 21×21 白描边立体按钮（蓝 `#3D95FF→#1862D6` /
+      红 `#F05A4F→#C92A1D`，2px 粗纯白符号）；快捷操作分组标题改 `#0046D5`
+      13px 加粗、卡片 `#F9F8F3`/`#D0D0BF`/顶部 1px 白高光；新增「屏幕与系统」
+      分组 6 项功能（点亮屏幕、熄屏锁屏、切换横竖屏、打开系统设置、打开开发者
+      选项、一键截图到电脑图片目录）。
 - [x] 验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
       **296/296 通过**；`cargo clippy --offline --all-targets` 22 bin / 37 test
-      与上轮基线一致零新增；Windows/macOS/Linux release 界面回归待用户执行。
+      与上轮基线一致零新增；Windows/macOS/Linux release 界面与真机回归待用户执行。
 - [ ] 待用户验收：标题栏 4 态循环与设置页下拉 + 重启持久化；XP 标题栏三段高光、
       立体窗口按钮与 macOS 原生红绿灯；XP 任务窗格侧栏（展开/折叠/模块切换/
       设置入口/字号与间距）；设备信息卡片浮雕渐变与 4px 圆角、「刷新」「按内存」

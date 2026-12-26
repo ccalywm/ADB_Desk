@@ -16,8 +16,8 @@
 // update_in（spawn 上下文有效，KI-029）。
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px, rgb,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -579,6 +579,150 @@ impl QuickActionsView {
         .detach();
     }
 
+    // ---- 屏幕与系统快捷操作（D-067） ----
+
+    fn notify_action_result(
+        window: &mut Window,
+        cx: &mut App,
+        result: Result<&str, String>,
+    ) {
+        match result {
+            Ok(msg) => crate::services::operation_log::notify_success(window, cx, msg),
+            Err(err) => crate::services::operation_log::notify_error(window, cx, err),
+        }
+    }
+
+    /// 点亮屏幕（KEYCODE_WAKEUP）。
+    fn wake_screen(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.wake_screen(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| {
+                match result {
+                    Ok(()) => Self::notify_action_result(window, cx, Ok("已点亮屏幕")),
+                    Err(err) => {
+                        Self::notify_action_result(window, cx, Err(format!("点亮屏幕失败：{err}")))
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 熄屏锁屏（KEYCODE_SLEEP）。
+    fn sleep_screen(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.sleep_screen(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| {
+                match result {
+                    Ok(()) => Self::notify_action_result(window, cx, Ok("已熄屏锁屏")),
+                    Err(err) => {
+                        Self::notify_action_result(window, cx, Err(format!("熄屏锁屏失败：{err}")))
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 切换横竖屏（关闭自动旋转后竖/横互换）。
+    fn toggle_orientation(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.toggle_orientation(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| match result {
+                Ok(landscape) => {
+                    let msg = if landscape {
+                        "已切换为横屏"
+                    } else {
+                        "已切换为竖屏"
+                    };
+                    Self::notify_action_result(window, cx, Ok(msg));
+                }
+                Err(err) => {
+                    Self::notify_action_result(window, cx, Err(format!("切换横竖屏失败：{err}")))
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 打开系统设置。
+    fn open_system_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.open_system_settings(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| {
+                match result {
+                    Ok(()) => Self::notify_action_result(window, cx, Ok("已打开系统设置")),
+                    Err(err) => Self::notify_action_result(
+                        window,
+                        cx,
+                        Err(format!("打开系统设置失败：{err}")),
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 打开开发者选项。
+    fn open_developer_options(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.open_developer_options(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| {
+                match result {
+                    Ok(()) => Self::notify_action_result(window, cx, Ok("已打开开发者选项")),
+                    Err(err) => Self::notify_action_result(
+                        window,
+                        cx,
+                        Err(format!("打开开发者选项失败：{err}")),
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 一键截图到电脑图片目录。
+    fn screenshot_to_host(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(serial) = self.require_serial(cx) else {
+            return;
+        };
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let result = control.screenshot_to_host(&serial).await;
+            let _ = this.update_in(cx, |_view, window, cx| match result {
+                Ok(path) => {
+                    let msg: SharedString =
+                        format!("截图已保存到电脑：{}", path.display()).into();
+                    crate::services::operation_log::notify_success(window, cx, msg);
+                }
+                Err(err) => {
+                    Self::notify_action_result(window, cx, Err(format!("截图失败：{err}")))
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 取当前设备（异步操作入口；无设备时弹警告并返回 None）。
     fn require_serial(&mut self, _cx: &mut Context<Self>) -> Option<String> {
         self.serial.clone()
@@ -596,6 +740,37 @@ impl QuickActionsView {
     }
 }
 
+/// 屏幕与系统快捷按钮构造（XP 用自绘 XP 立体按钮，其他主题用组件库 outline 按钮）。
+#[allow(clippy::too_many_arguments)]
+fn quick_action_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    tip: &'static str,
+    xp: bool,
+    disabled: bool,
+    weak: WeakEntity<QuickActionsView>,
+    action: fn(&mut QuickActionsView, &mut Window, &mut Context<QuickActionsView>),
+) -> AnyElement {
+    if xp {
+        theme::xp_button(id, icon, label, tip, disabled, move |_, window, cx| {
+            let _ = weak.update(cx, |view, cx| action(view, window, cx));
+        })
+        .into_any_element()
+    } else {
+        Button::new(id)
+            .outline()
+            .icon(icon)
+            .label(label)
+            .disabled(disabled)
+            .tooltip(tip)
+            .on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| action(view, window, cx));
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for QuickActionsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let xp = theme::is_xp_active(cx);
@@ -603,7 +778,7 @@ impl Render for QuickActionsView {
         // XP 主题统一表面层级：一级分组卡片象牙奶黄 #F6F4EA、暖灰边框
         // #ACA899、正文 #111111 / 次要 #555555（修复蓝底黑字/红字，D-061）。
         let border: gpui::Hsla = if xp {
-            rgb(0xACA899).into()
+            rgb(0xD0D0BF).into()
         } else {
             cx.theme().border
         };
@@ -618,9 +793,14 @@ impl Render for QuickActionsView {
             cx.theme().foreground
         };
         let card_bg: gpui::Hsla = if xp {
-            rgb(0xF6F4EA).into()
+            rgb(0xF9F8F3).into()
         } else {
             cx.theme().group_box
+        };
+        let title_color: gpui::Hsla = if xp {
+            rgb(0x0046D5).into()
+        } else {
+            foreground
         };
 
         let weak = cx.weak_entity();
@@ -654,7 +834,11 @@ impl Render for QuickActionsView {
                 .w_full()
                 .p_3()
                 .gap_2()
-                .when(xp, |this| this.rounded(px(4.)))
+                .when(xp, |this| {
+                    this.rounded(px(4.)).shadow(vec![
+                        BoxShadow::new(px(0.), px(1.), rgb(0xFFFFFF).into()).inset(),
+                    ])
+                })
                 .when(!xp, |this| this.rounded_lg())
                 .border_1()
                 .border_color(border)
@@ -663,12 +847,13 @@ impl Render for QuickActionsView {
                     h_flex()
                         .gap_1p5()
                         .items_center()
-                        .child(Icon::new(icon).small().text_color(muted_fg))
+                        .child(Icon::new(icon).small().text_color(title_color))
                         .child(
                             Label::new(title)
-                                .text_sm()
+                                .when(xp, |l| l.text_size(px(13.)))
+                                .when(!xp, |l| l.text_sm())
                                 .font_semibold()
-                                .text_color(foreground),
+                                .text_color(title_color),
                         ),
                 )
                 .child(content)
@@ -764,6 +949,84 @@ impl Render for QuickActionsView {
                                 })
                                 .into_any_element()
                         }),
+                )
+                .into_any_element(),
+        );
+
+        // ---- 屏幕与系统快捷操作区（D-067：点亮/熄屏/横竖屏/系统设置/开发者/截图） ----
+        let screen_section = section(
+            "屏幕与系统",
+            IconName::Smartphone,
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(quick_action_button(
+                            "qa-wake",
+                            IconName::Sun,
+                            "点亮屏幕",
+                            "发送 KEYCODE_WAKEUP 点亮屏幕",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::wake_screen,
+                        ))
+                        .child(quick_action_button(
+                            "qa-sleep",
+                            IconName::Moon,
+                            "熄屏锁屏",
+                            "发送 KEYCODE_SLEEP 熄屏锁屏",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::sleep_screen,
+                        ))
+                        .child(quick_action_button(
+                            "qa-orientation",
+                            IconName::RotateCw,
+                            "切换横竖屏",
+                            "关闭自动旋转并在竖屏/横屏间切换",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::toggle_orientation,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(quick_action_button(
+                            "qa-open-settings",
+                            IconName::Settings,
+                            "打开系统设置",
+                            "am start -a android.settings.SETTINGS",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::open_system_settings,
+                        ))
+                        .child(quick_action_button(
+                            "qa-open-dev",
+                            IconName::Code,
+                            "打开开发者选项",
+                            "am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::open_developer_options,
+                        ))
+                        .child(quick_action_button(
+                            "qa-screenshot",
+                            IconName::Camera,
+                            "一键截图到电脑",
+                            "exec-out screencap -p 并保存到电脑图片目录",
+                            xp,
+                            no_device,
+                            weak.clone(),
+                            QuickActionsView::screenshot_to_host,
+                        )),
                 )
                 .into_any_element(),
         );
@@ -1094,6 +1357,7 @@ impl Render for QuickActionsView {
                             .w_full()
                             .gap_3()
                             .child(nav_section)
+                            .child(screen_section)
                             .child(av_section)
                             .child(app_section)
                             .child(power_section),

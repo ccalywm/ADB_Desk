@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Subscription, Styled as _, Window, div, px, rgb,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Subscription, Styled as _, Window, div, px, rgb,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -1674,33 +1674,66 @@ impl Render for Root {
             .as_ref()
             .map(|picker| picker.clone().into_any_element());
 
-        // 根容器不手动加圆角/裁剪：交由 Windows 原生窗口边框统一平滑裁剪，
-        // 同时移除 overflow_hidden 避免底部面板/文字被裁切半行（D-061 第 5 轮）。
+        // 工作区主体（侧栏 + 2px 分栏双线 + 主内容列）。
+        let body_inner = h_flex()
+            .flex_1()
+            .min_h_0()
+            .items_stretch()
+            .child(nav)
+            // XP 分栏立体边界：任务窗格与右侧工作区之间加 2px 垂直
+            // 双线分隔（左 1px #5A7EDC + 右 1px #FFFFFF），消除硬拼接。
+            .when(theme_mode.is_xp(), |this| {
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .h_full()
+                        .child(div().w(px(1.)).h_full().bg(rgb(0x5A7EDC)))
+                        .child(div().w(px(1.)).h_full().bg(rgb(0xFFFFFF))),
+                )
+            })
+            .child(main_area);
+
+        // XP 经典蓝色窗口外框（D-067）：标题栏向下延伸环绕左/右/下三边 3px
+        // #0054E3，内侧 1px #3D95FF 高光，把左右分栏工作区完整包裹。
+        let body: AnyElement = if theme_mode.is_xp() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(rgb(0x0054E3))
+                .pl(px(3.))
+                .pr(px(3.))
+                .pb(px(3.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(rgb(0x3D95FF))
+                        .p(px(1.))
+                        .items_stretch()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .items_stretch()
+                                .child(body_inner),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            body_inner.into_any_element()
+        };
+
+        // 根容器不手动加圆角/裁剪：交由 Windows 原生窗口边框统一平滑裁剪。
         v_flex()
             .size_full()
             .relative()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(title_bar)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_stretch()
-                    .child(nav)
-                    // XP 分栏立体边界：任务窗格与右侧工作区之间加 2px 垂直
-                    // 双线分隔（左 1px #5A7EDC + 右 1px #FFFFFF），消除硬拼接。
-                    .when(theme_mode.is_xp(), |this| {
-                        this.child(
-                            h_flex()
-                                .flex_none()
-                                .h_full()
-                                .child(div().w(px(1.)).h_full().bg(rgb(0x5A7EDC)))
-                                .child(div().w(px(1.)).h_full().bg(rgb(0xFFFFFF))),
-                        )
-                    })
-                    .child(main_area),
-            )
+            .child(body)
             .when_some(picker_overlay, |this, overlay| this.child(overlay))
     }
 }

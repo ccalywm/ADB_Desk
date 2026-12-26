@@ -47,6 +47,45 @@ fn app_menus() -> Vec<Menu> {
     ]
 }
 
+/// Windows 11：明确请求 DWM 为顶层窗口启用原生圆角（DWMWA_WINDOW_CORNER_PREFERENCE
+/// = 33, DWMWCP_ROUND = 2）。gpui 本身未设置该属性，Win11 默认对带 WS_THICKFRAME
+/// 的窗口圆角裁切，但 DirectComposition 无重定向位图下需显式声明以确保平滑圆角；
+/// Win10 及以下忽略该属性无副作用。不引入 windows 依赖，直接 FFI 调 dwmapi。
+#[cfg(target_os = "windows")]
+fn enable_dwm_rounded_corners(window: &gpui::Window) {
+    use raw_window_handle::RawWindowHandle;
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            pv: *const core::ffi::c_void,
+            cb: u32,
+        ) -> i32;
+    }
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+        let hwnd = win32.hwnd.get();
+        let preference: u32 = 2; // DWMWCP_ROUND
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                (&preference as *const u32).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if result != 0 {
+            tracing::debug!("设置 DWM 窗口圆角失败（系统可能低于 Win11）：HRESULT={result}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_dwm_rounded_corners(_window: &gpui::Window) {}
+
 fn main() {
     // 初始化 tracing：日志输出到 stderr（Debug 构建控制台可见），
     // 后续阶段按需接入文件日志。
@@ -115,6 +154,8 @@ fn main() {
             // 主题模式先拷出（ThemeModeChoice 是 Copy），config 整体 move 进闭包
             let startup_theme = config.theme_mode;
             gpui_kit::open_window(options, cx, move |window, cx| {
+                // 窗口已创建：请求系统原生圆角裁切（Win11）后再挂 Root。
+                enable_dwm_rounded_corners(window);
                 let root = cx.new(|cx| Root::new(config, window, cx));
                 // 窗口已创建：应用主题（含夜间柔化 + 原生标题栏深浅色同步）。
                 // 启动前的 Theme::change 在 HWND 创建前调用，柔化能生效但

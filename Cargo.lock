@@ -177,6 +177,7 @@ dependencies = [
  "gpui-kit",
  "httparse",
  "percent-encoding",
+ "raw-window-handle",
  "rcgen",
  "regex",
  "rustls",

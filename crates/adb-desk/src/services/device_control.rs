@@ -14,6 +14,7 @@
 // 全部为一次性命令，无长驻进程、无轮询（约束 3.4-6）。
 // 无状态可 Clone（同 DeviceInfoService/ApkManagerService 形态）。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -72,6 +73,85 @@ impl DeviceControlService {
     pub async fn keyevent(&self, serial: &str, code: u8) -> Result<(), ControlError> {
         self.shell(serial, &format!("input keyevent {code}")).await?;
         Ok(())
+    }
+
+    // ---- 屏幕与系统（快捷操作，D-067） ----
+
+    /// 点亮屏幕（KEYCODE_WAKEUP = 224）。
+    pub async fn wake_screen(&self, serial: &str) -> Result<(), ControlError> {
+        self.keyevent(serial, 224).await
+    }
+
+    /// 熄屏锁屏（KEYCODE_SLEEP = 223；API 19+，旧设备可能无效由命令报错如实反馈）。
+    pub async fn sleep_screen(&self, serial: &str) -> Result<(), ControlError> {
+        self.keyevent(serial, 223).await
+    }
+
+    /// 切换横竖屏：关闭自动旋转后按 0（竖屏）/1（横屏）互切，返回切换后是否横屏。
+    pub async fn toggle_orientation(&self, serial: &str) -> Result<bool, ControlError> {
+        let raw = self
+            .shell(serial, "settings get system user_rotation")
+            .await?;
+        let current = raw.trim().parse::<i32>().unwrap_or(0);
+        let next = if current == 1 || current == 3 { 0 } else { 1 };
+        self.shell(serial, "settings put system accelerometer_rotation 0")
+            .await?;
+        self.shell(serial, &format!("settings put system user_rotation {next}"))
+            .await?;
+        Ok(next == 1 || next == 3)
+    }
+
+    /// 打开系统设置首页。
+    pub async fn open_system_settings(&self, serial: &str) -> Result<(), ControlError> {
+        self.shell(serial, "am start -a android.settings.SETTINGS")
+            .await?;
+        Ok(())
+    }
+
+    /// 打开开发者选项界面。
+    pub async fn open_developer_options(&self, serial: &str) -> Result<(), ControlError> {
+        self.shell(
+            serial,
+            "am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 一键截图保存到电脑图片目录（用户图片目录，回退桌面/临时目录）。
+    /// 路径由程序固定生成，不接收用户输入；PNG 字节经二进制通道传输。
+    pub async fn screenshot_to_host(&self, serial: &str) -> Result<PathBuf, ControlError> {
+        let out = self
+            .adb
+            .run_bytes_for_device(
+                serial,
+                &["exec-out", "screencap", "-p"],
+                Duration::from_secs(20),
+            )
+            .await?;
+        if out.stdout.len() < 8 || &out.stdout[..8] != b"\x89PNG\r\n\x1a\n" {
+            let head = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(120)]);
+            return Err(ControlError::OperationFailed {
+                explain: "截图失败：设备端输出不是有效的 PNG 图片".to_string(),
+                raw: head.to_string(),
+            });
+        }
+        let dir = host_picture_dir();
+        std::fs::create_dir_all(&dir).map_err(|err| ControlError::OperationFailed {
+            explain: format!("无法创建截图目录 {}", dir.display()),
+            raw: err.to_string(),
+        })?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("adb_desk_{secs}.png"));
+        std::fs::write(&path, &out.stdout).map_err(|err| ControlError::OperationFailed {
+            explain: format!("写入截图文件失败 {}", path.display()),
+            raw: err.to_string(),
+        })?;
+        tracing::info!("截图已保存到电脑：{}（{serial}）", path.display());
+        Ok(path)
     }
 
     // ---- 亮度 ----
@@ -205,6 +285,19 @@ impl DeviceControlService {
         tracing::info!("已关闭前台应用：{}（{serial}）", fg.package);
         Ok(fg.package)
     }
+}
+
+/// 截图保存目录：优先用户图片目录，其次桌面，最后临时目录。
+fn host_picture_dir() -> PathBuf {
+    if let Some(dirs) = directories::UserDirs::new() {
+        if let Some(pic) = dirs.picture_dir() {
+            return pic.to_path_buf();
+        }
+        if let Some(desktop) = dirs.desktop_dir() {
+            return desktop.to_path_buf();
+        }
+    }
+    std::env::temp_dir()
 }
 
 /// 常见 Launcher 包名特征（停止桌面无意义且体验破坏，快捷操作拒绝执行）。

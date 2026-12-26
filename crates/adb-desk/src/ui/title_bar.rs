@@ -16,7 +16,7 @@
 //     会先显式调 save_on_close（remove_window 不触发 on_should_close）。
 // 窗口装饰仍由 main.rs 的 TitleBar::window_options（appears_transparent）隐藏原生白条。
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, BoxShadow, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
     WindowControlArea, div, hsla, linear_color_stop, linear_gradient, px, rgb,
 };
@@ -563,24 +563,22 @@ fn xp_icon_button(
 }
 
 /// XP 经典立体圆角方块窗口控制按钮（仅 Windows/Linux；macOS 保留原生红绿灯）。
-/// 尺寸 21×21、圆角 3px、按钮间距 3px；1px 半透明白描边（rgba 255,255,255,0.75）；
-/// 最小化/最大化亮天蓝 `#3D95FF → #0053EE`，关闭按钮砖红 `#F25022 → #C42B1C`
-/// （hover 珊瑚红 `#FF6A45`）；图标/叉号均为加粗纯白自绘形状，不再使用细线图标。
+/// 尺寸 21×21、圆角 3px、按钮间距 3px；1px 纯白描边 + 内部顶部高光；
+/// 最小化/最大化亮天蓝 `#3D95FF → #1862D6`，关闭按钮亮砖红 `#F05A4F → #C92A1D`
+/// （hover 珊瑚红）；图标/叉号均为 2px 粗度纯白自绘形状。
 fn xp_window_button(
     id: &'static str,
     area: WindowControlArea,
     danger: bool,
     root: WeakEntity<Root>,
 ) -> impl IntoElement {
-    // 白色半透明描边（rgba(255,255,255,0.75)）
-    let outline = hsla(0.0, 0.0, 1.0, 0.75);
     div()
         .id(id)
         .size(px(21.))
         .mr(px(3.))
         .rounded(px(3.))
         .border_1()
-        .border_color(outline)
+        .border_color(rgb(0xFFFFFF))
         .flex()
         .items_center()
         .justify_center()
@@ -588,24 +586,30 @@ fn xp_window_button(
         .when(danger, |this| {
             this.bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgb(0xF25022), 0.0),
-                linear_color_stop(rgb(0xC42B1C), 1.0),
+                linear_color_stop(rgb(0xF05A4F), 0.0),
+                linear_color_stop(rgb(0xC92A1D), 1.0),
             ))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), hsla(0.0, 0.0, 1.0, 0.45)).inset(),
+            ])
         })
         .when(!danger, |this| {
             this.bg(linear_gradient(
                 180.0,
                 linear_color_stop(rgb(0x3D95FF), 0.0),
-                linear_color_stop(rgb(0x0053EE), 1.0),
+                linear_color_stop(rgb(0x1862D6), 1.0),
             ))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), hsla(0.0, 0.0, 1.0, 0.55)).inset(),
+            ])
         })
         .hover(move |s| {
             if danger {
                 // 悬停：更亮的珊瑚红
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0xFF8A66), 0.0),
-                    linear_color_stop(rgb(0xFF6A45), 1.0),
+                    linear_color_stop(rgb(0xFF7A66), 0.0),
+                    linear_color_stop(rgb(0xFF5A45), 1.0),
                 ))
             } else {
                 // 悬停：内部提亮
@@ -642,10 +646,10 @@ fn xp_window_button(
             _ => {}
         })
         .child(if danger {
-            // 关闭：纯白加粗「×」（U+00D7，Tahoma 字形稳定，不使用细线图标）
+            // 关闭：纯白加粗「×」（U+00D7，Tahoma 粗体约 2px 粗度）
             Label::new("×")
                 .font_bold()
-                .text_size(px(19.))
+                .text_size(px(20.))
                 .text_color(rgb(0xFFFFFF))
                 .into_any_element()
         } else if area == WindowControlArea::Min {

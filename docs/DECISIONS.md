@@ -2143,3 +2143,32 @@
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与上轮基线
   一致零新增。
+
+---
+
+## D-067 XP 经典蓝色窗口外框、窗口按钮重绘与快捷操作扩容（2026-12-26）
+
+1. **XP 蓝色窗口外框**（`root.rs`）：XP 主题下标题栏下方的工作区包裹 3px
+   `#0054E3` 外框（左/右/下三边）+ 内侧 1px `#3D95FF` 高光，将侧栏与主工作区
+   完整包入蓝色窗口框；非 XP 保持原布局。
+2. **Windows 原生圆角**（`main.rs`、`Cargo.toml`、`Cargo.lock`）：窗口创建后
+   经 `raw-window-handle` 获取 HWND，FFI 调 `DwmSetWindowAttribute(
+   DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWCP_ROUND=2)` 显式请求 Win11 原生
+   圆角（失败仅 debug 日志；Win10 及以下忽略无副作用）。`raw-window-handle`
+   已在依赖树中由 gpui 传递引入，显式声明零新增编译量（记录于依赖纪律）。
+3. **窗口控制按钮重绘**（`title_bar.rs`）：保持 21×21、圆角 3px、间距 3px；
+   1px 纯白描边 + 内部顶部高光；最小化/最大化 `#3D95FF → #1862D6`，关闭
+   `#F05A4F → #C92A1D`；符号为 2px 粗度纯白自绘横条/方框/加粗 `×`。
+4. **快捷操作 GroupBox 升级**（`quick_actions.rs`）：分组标题改 XP 宝蓝
+   `#0046D5` 13px 加粗；卡片底色 `#F9F8F3`、边框 `#D0D0BF`、内侧顶部 1px
+   白色高光（inset shadow）；外层画布保持 `#ECE9D8`。
+5. **快捷操作新增「屏幕与系统」分组**（`device_control.rs`、`quick_actions.rs`）：
+   - 点亮屏幕（keyevent 224）/ 熄屏锁屏（keyevent 223）；
+   - 切换横竖屏（读取 `user_rotation` → 关闭 `accelerometer_rotation` → 0/1 互切）；
+   - 打开系统设置（`am start -a android.settings.SETTINGS`）；
+   - 打开开发者选项（`am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS`）；
+   - 一键截图到电脑（`exec-out screencap -p` 二进制通道 + PNG 魔数校验，保存到
+     用户图片目录，回退桌面/临时目录，命名 `adb_desk_<epoch>.png`，通知给出路径）。
+   全部经 `DeviceControlService` 固定参数数组执行、异步无轮询、无设备禁用按钮。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 22 bin / 37 test 与基线一致。
