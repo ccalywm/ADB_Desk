@@ -394,16 +394,27 @@ pub fn render(
         .flex_shrink_0()
         .items_center();
     if is_xp {
-        // XP Luna 标题栏：亮天蓝 → 宝石蓝垂直渐变 + 顶部 1px 浅蓝高光条（D-061）。
+        // XP Luna 标题栏（精修版）：顶部 2px 亮天蓝高光 → 主体亮蓝 → 底部深宝蓝
+        // → 最底边 1px 深蓝边线；GPUI 渐变仅两段，高光条用绝对定位子层叠加。
         bar = bar
+            .relative()
             .h(px(30.))
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgb(0x0997FF), 0.0),
-                linear_color_stop(rgb(0x0053EE), 1.0),
+                linear_color_stop(rgb(0x0066EE), 0.0),
+                linear_color_stop(rgb(0x0046C7), 1.0),
             ))
-            .border_t_1()
-            .border_color(rgb(0xA6D2FF));
+            .border_b_1()
+            .border_color(rgb(0x002D96))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(rgb(0x3D95FF)),
+            );
     } else {
         bar = bar
             .h(px(38.))
@@ -535,7 +546,7 @@ fn xp_icon_button(
         .items_center()
         .justify_center()
         .size(px(24.))
-        .rounded(px(2.))
+        .rounded(px(3.))
         .cursor_pointer()
         .text_color(rgb(0xFFFFFF))
         .hover(|s| s.bg(hsla(0.0, 0.0, 1.0, 0.18)))
@@ -547,8 +558,9 @@ fn xp_icon_button(
 }
 
 /// XP 风格窗口控制按钮（仅 Windows/Linux；macOS 保留原生红绿灯）。
-/// 蓝色立体方块（最小化/最大化）与砖红 `#E81123` 关闭按钮，白色图标；
-/// 交互兼容与 `window_button` 完全一致（WindowControlArea + on_click 兜底）。
+/// 精修版：1px 纯白圆角描边（3px）+ 内部微渐变；关闭按钮亮红 `#F25022`
+/// → 深砖红 `#C42B1C` 渐变 + 白色粗体叉号；交互兼容与 `window_button` 一致
+/// （WindowControlArea + Linux on_click 兜底）。
 fn xp_window_button(
     id: &'static str,
     icon: IconName,
@@ -556,18 +568,13 @@ fn xp_window_button(
     danger: bool,
     root: WeakEntity<Root>,
 ) -> impl IntoElement {
-    let border_color = if danger {
-        rgb(0xFFC2C8)
-    } else {
-        rgb(0xB8D6FF)
-    };
     div()
         .id(id)
-        .w(px(21.))
-        .h(px(19.))
-        .rounded(px(2.))
+        .w(px(22.))
+        .h(px(20.))
+        .rounded(px(3.))
         .border_1()
-        .border_color(border_color)
+        .border_color(rgb(0xFFFFFF))
         .flex()
         .items_center()
         .justify_center()
@@ -575,8 +582,8 @@ fn xp_window_button(
         .when(danger, |this| {
             this.bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgb(0xF06875), 0.0),
-                linear_color_stop(rgb(0xE81123), 1.0),
+                linear_color_stop(rgb(0xF25022), 0.0),
+                linear_color_stop(rgb(0xC42B1C), 1.0),
             ))
         })
         .when(!danger, |this| {
@@ -590,8 +597,8 @@ fn xp_window_button(
             if danger {
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0xFF8792), 0.0),
-                    linear_color_stop(rgb(0xF2293B), 1.0),
+                    linear_color_stop(rgb(0xFF7A52), 0.0),
+                    linear_color_stop(rgb(0xD93B2A), 1.0),
                 ))
             } else {
                 s.bg(linear_gradient(
@@ -605,8 +612,8 @@ fn xp_window_button(
             if danger {
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0xD43A48), 0.0),
-                    linear_color_stop(rgb(0xBF0D1B), 1.0),
+                    linear_color_stop(rgb(0xC42B1C), 0.0),
+                    linear_color_stop(rgb(0x9E1F13), 1.0),
                 ))
             } else {
                 s.bg(linear_gradient(
@@ -626,7 +633,16 @@ fn xp_window_button(
             }
             _ => {}
         })
-        .child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
+        .when(danger, |this| {
+            this.child(
+                Label::new("✕")
+                    .font_bold()
+                    .text_color(rgb(0xFFFFFF)),
+            )
+        })
+        .when(!danger, |this| {
+            this.child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
+        })
 }
 
 /// 设备显示名（返工 P2）：无线连接（serial 为 IP:端口）时在名称/别名后追加

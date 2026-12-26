@@ -6,8 +6,8 @@
       "name": "XP 经典",
       "mode": "light",
       "is_default": false,
-      "radius": 2,
-      "radius.lg": 2,
+      "radius": 3,
+      "radius.lg": 4,
       "window.radius": 0,
       "shadow": true,
       "colors": {

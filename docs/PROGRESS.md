@@ -13,10 +13,10 @@
   scrcpy-server 不再被 codesign 当作嵌套代码、`.app` 配置改存用户目录）；
   D-060 同时完成 gpui-kit 0.13.0 → 1.1.0 升级（官方 gpui 0.3.0 后端，源码零
   改动，292/292 单测通过），待双平台 release/打包/界面回归；D-061 Windows XP
-  经典（Luna 蓝）主题 A+B 方案已编码完成（色板 + 2px 圆角 + XP 标题栏 + 标题栏
-  4 态循环 + 设置页外观主题下拉 + 三平台标题栏规范，295/295 单测通过），待用户
-  双平台 release 界面验收；D-057 Windows release 仍待复验；N4 下发平台信息默认
-  不做（待用户明确要求）**
+  经典（Luna 蓝）主题 A+B 方案已完成并做第二轮视觉精修（三段高光标题栏 + 白色
+  圆角立体窗口按钮 + XP 任务窗格侧栏 + 卡片浮雕渐变/4px 圆角 + XP 普通按钮 +
+  工具栏双线分隔，295/295 单测通过），待用户双平台 release 界面验收；D-057
+  Windows release 仍待复验；N4 下发平台信息默认不做（待用户明确要求）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -50,31 +50,46 @@
 - [x] `ui/themes/xp_luna.json`（新增）：XP Luna 暖调 `ThemeConfig`——主背景
       `#ECE9D8`、卡片/弹窗/面板 `#F6F4EA`、边框 `#ACA899`、列表/表格/输入
       `#FCFBF7`、选中 `#316AC5`+白字、侧栏 `#D6DFF7`/`#0B3385`/选中蓝白、
-      `radius=2`/`radius_lg=2`/`window_radius=0`、状态/按钮/链接/滚动条派生色。
+      第二轮精修改 `radius=3`/`radius_lg=4`/`window_radius=0`、状态/按钮/链接/
+      滚动条派生色。
 - [x] `ui/theme.rs`：`apply_theme` 统一应用（含 XP：先还原默认 light/dark 再
       浅色 + `apply_config(&xp)`；非 XP 保留 `soften_dark_mode`）；Windows 设
       Tahoma（中文系统回退），macOS/Linux 系统默认字体；内嵌 JSON 解析失败回退
-      默认浅色并记录日志；新增 JSON 色值/圆角/模式映射/循环单测。
+      默认浅色并记录日志；新增 JSON 色值/圆角/模式映射/循环单测；精修新增
+      `is_xp_active`（页面局部 XP 皮肤判断）与 `xp_button`（XP 普通按钮质感）。
 - [x] `main.rs` 启动前与窗口创建后统一走 `theme::apply_theme`。
 - [x] `root.rs` / `pages/mod.rs` / `settings.rs`：`Root::set_theme_mode` 统一入口；
       标题栏 4 态循环（浅色→深色→跟随系统→XP 经典→浅色）+ 设置页「外观主题」
       下拉（4 项、当前项勾选、持久化）；`RootSnapshot` 增加 `theme_mode`。
-- [x] `title_bar.rs`：XP 标题栏 30px、`#0997FF→#0053EE` 垂直渐变 + 顶部 1px
-      浅蓝高光、白字加粗 + 双层偏移文字投影、辅助按钮/设备选择器白图标白字 +
-      白半透明 hover；Windows/Linux 自绘 XP 立体蓝色 min/max + 砖红 `#E81123`
-      关闭（白叉，保留 `WindowControlArea`/Linux `on_click`/关闭保存）；
-      macOS 保留原生红绿灯与 80px 留白；主题按钮 XP 图标 `Palette` 与 tooltip。
+- [x] `title_bar.rs`：XP 标题栏 30px，第二轮精修为三段式高光（主体
+      `#0066EE→#0046C7` + 顶部 2px `#3D95FF` 高光条 + 底边 1px `#002D96`），
+      白字加粗 + 双层偏移文字投影、辅助按钮/设备选择器白图标白字 + 白半透明
+      hover；Windows/Linux 自绘 XP 窗口按钮 3px 圆角 + 1px 纯白描边 + 内部微
+      渐变，关闭按钮 `#F25022→#C42B1C` + 白色粗体「✕」（保留 `WindowControlArea`
+      /Linux `on_click`/关闭保存）；macOS 保留原生红绿灯与 80px 留白；主题按钮
+      XP 图标 `Palette` 与 tooltip。
 - [x] 选中行白字适配：`apps.rs` / `logcat.rs` / `file_manager.rs` /
       `network_monitor.rs` 选中行改用 `accent_foreground`（XP 白字；默认主题保持
       原对比色）。
-- [x] `sidebar.rs`：版本号弱化文字改用 `sidebar_foreground.opacity(0.72)`，适配
-      XP 淡云蓝底深蓝文字可读，默认主题保持合理对比。
+- [x] `sidebar.rs`：XP 激活时自定义任务窗格侧栏（折叠 48 / 展开 220，整体
+      `#7BA2E7→#6375D6` 天蓝渐变；「功能模块」白边 4px 圆角卡片 + 横向渐变标题条
+      `#0050D0→#2B72E8` + 白色加粗文字 + 主体 `#D6DFF7`；设置项同款卡片、品牌行
+      白字）；非 XP 保持组件库 `Sidebar` 不动。
+- [x] `pages/device_info.rs`：XP 下卡片/进程面板/监控条/亮度音量卡片改
+      `#FFFFFF→#F1EFE2` 微渐变 + `#919B9C` 暖灰描边 + 4px 圆角 + 顶部 1px 白色
+      内高光；工具栏底部双线凹凸分隔（上 1px `#ACA899` + 下 1px `#FFFFFF`）；
+      「刷新」「按内存」改用自绘 XP 按钮（`#003C74` 边框、`#FFFFFF→#E3DFCE`
+      微渐变、hover `#F8B330` 琥珀橙描边、禁用态降透明度）。
+- [x] `ui/theme.rs`：新增 `is_xp_active(cx)` 与 `xp_button(...)`；全局圆角改为
+      `radius=3`/`radius_lg=4`（同步更新 XP 配置单测断言）。
 - [x] 验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
       **295/295 通过**；`cargo clippy --offline --all-targets` 23 bin / 38 test
       与基线一致零新增；Windows/macOS/Linux release 界面回归待用户执行。
-- [ ] 待用户验收：标题栏 4 态循环与设置页下拉 + 重启持久化；XP 三平台标题栏
-      渐变/白字/辅助按钮/窗口按钮与 macOS 原生红绿灯；色板与 2px 圆角；选中行
-      蓝底白字；切回浅色/深色/跟随系统无残留；Tahoma 字体与中文回退。
+- [ ] 待用户验收：标题栏 4 态循环与设置页下拉 + 重启持久化；XP 标题栏三段高光、
+      立体窗口按钮与 macOS 原生红绿灯；XP 任务窗格侧栏（展开/折叠/模块切换/
+      设置入口）；设备信息卡片浮雕渐变与 4px 圆角、「刷新」「按内存」按钮 XP
+      质感与 hover 琥珀橙描边、工具栏双线分隔；切回浅色/深色/跟随系统无残留；
+      Tahoma 字体与中文回退。
 
 ## 第三阶段已完成任务
 

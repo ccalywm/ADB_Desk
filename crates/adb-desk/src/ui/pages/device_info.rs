@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     rgb, App, AppContext as _, Context, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
     ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
-    Window, div, list, px,
+    Window, div, linear_color_stop, linear_gradient, list, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -44,6 +44,7 @@ use crate::domain::device_info::{
 use crate::domain::file::human_size;
 use crate::services::device_info_service::{DeviceInfoService, DynamicInfo, MIN_AUTO_REFRESH_SECS};
 use crate::ui::root::Root;
+use crate::ui::theme;
 
 /// 进程行高（虚拟列表统一行高，与其他页面一致）。
 const ROW_HEIGHT: f32 = 28.0;
@@ -698,6 +699,7 @@ impl Render for DeviceInfoView {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let xp = theme::is_xp_active(cx);
 
         let weak = cx.weak_entity();
         let no_device = self.serial.is_none();
@@ -715,29 +717,80 @@ impl Render for DeviceInfoView {
         let weak_secs = weak.clone();
         let weak_sort = weak.clone();
 
+        // XP 主题下「刷新」「按内存」改用自绘 XP 按钮（深蓝灰边框 + 乳白微渐变 +
+        // hover 琥珀橙描边）；其他主题保持组件库 Button，避免影响默认外观。
+        let refresh_btn: gpui::AnyElement = if xp {
+            theme::xp_button(
+                "devinfo-refresh",
+                IconName::RefreshCw,
+                "刷新",
+                "重新采集动态信息（内存/存储/电池/网络/进程 + 亮度/音量）",
+                dynamic_loading || no_device,
+                move |_, _, cx| {
+                    let _ = weak_refresh.update(cx, |view, cx| {
+                        view.load_dynamic(false, cx);
+                        view.load_av(cx);
+                    });
+                },
+            )
+            .into_any_element()
+        } else {
+            Button::new("devinfo-refresh")
+                .ghost()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("刷新")
+                .tooltip("重新采集动态信息（内存/存储/电池/网络/进程 + 亮度/音量）")
+                .disabled(dynamic_loading || no_device)
+                .on_click(move |_, _, cx| {
+                    let _ = weak_refresh.update(cx, |view, cx| {
+                        view.load_dynamic(false, cx);
+                        view.load_av(cx);
+                    });
+                })
+                .into_any_element()
+        };
+
+        let sort_btn: gpui::AnyElement = if xp {
+            theme::xp_button(
+                "devinfo-proc-sort",
+                IconName::ArrowUpDown,
+                sort_label,
+                "进程列表排序方式（内存/名称/PID 循环切换）",
+                false,
+                move |_, _, cx| {
+                    let _ = weak_sort.update(cx, |view, cx| {
+                        view.process_sort = process_sort.next();
+                        view.sync_list_count(cx);
+                    });
+                },
+            )
+            .into_any_element()
+        } else {
+            Button::new("devinfo-proc-sort")
+                .ghost()
+                .small()
+                .icon(IconName::ArrowUpDown)
+                .label(sort_label)
+                .tooltip("进程列表排序方式（内存/名称/PID 循环切换）")
+                .on_click(move |_, _, cx| {
+                    let _ = weak_sort.update(cx, |view, cx| {
+                        view.process_sort = process_sort.next();
+                        view.sync_list_count(cx);
+                    });
+                })
+                .into_any_element()
+        };
+
         let toolbar = h_flex()
             .w_full()
             .h(px(34.))
             .px_2()
             .gap_2()
             .items_center()
-            .border_b_1()
-            .border_color(border)
-            .child(
-                Button::new("devinfo-refresh")
-                    .ghost()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label("刷新")
-                    .tooltip("重新采集动态信息（内存/存储/电池/网络/进程 + 亮度/音量）")
-                    .disabled(dynamic_loading || no_device)
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_refresh.update(cx, |view, cx| {
-                            view.load_dynamic(false, cx);
-                            view.load_av(cx);
-                        });
-                    }),
-            )
+            .when(xp, |this| this.border_b_1().border_color(rgb(0xACA899)))
+            .when(!xp, |this| this.border_b_1().border_color(border))
+            .child(refresh_btn)
             .child(
                 h_flex()
                     .gap_1()
@@ -792,20 +845,17 @@ impl Render for DeviceInfoView {
                         .text_color(muted_fg),
                 )
             })
-            .child(
-                Button::new("devinfo-proc-sort")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowUpDown)
-                    .label(sort_label)
-                    .tooltip("进程列表排序方式（内存/名称/PID 循环切换）")
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_sort.update(cx, |view, cx| {
-                            view.process_sort = process_sort.next();
-                            view.sync_list_count(cx);
-                        });
-                    }),
-            );
+            .child(sort_btn);
+
+        // XP 主题：工具栏底部双线凹凸分隔条（上 1px #ACA899 已由 toolbar 底边提供，
+        // 下接 1px #FFFFFF 高光），形成工具栏与工作区的物理层级隔离。
+        let toolbar_section = v_flex()
+            .w_full()
+            .flex_none()
+            .child(toolbar)
+            .when(xp, |this| {
+                this.child(div().w_full().h(px(1.)).bg(rgb(0xFFFFFF)))
+            });
 
         // ---------- 信息卡片区 ----------
         let cards = self.render_cards(&weak, cx);
@@ -883,10 +933,20 @@ impl Render for DeviceInfoView {
             .flex_none()
             .h_full()
             .border_1()
-            .border_color(border)
-            .rounded_lg()
+            .when(xp, |this| {
+                this.border_color(rgb(0x919B9C))
+                    .rounded(px(4.))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(0xFFFFFF), 0.0),
+                        linear_color_stop(rgb(0xF1EFE2), 1.0),
+                    ))
+            })
+            .when(!xp, |this| this.border_color(border).rounded_lg().bg(theme_bg))
             .overflow_hidden()
-            .bg(theme_bg)
+            .when(xp, |this| {
+                this.child(div().w_full().h(px(1.)).bg(rgb(0xFFFFFF)))
+            })
             // 进程标题行 + 过滤框
             .child(
                 h_flex()
@@ -978,7 +1038,7 @@ impl Render for DeviceInfoView {
         v_flex()
             .size_full()
             .bg(theme_bg)
-            .child(toolbar)
+            .child(toolbar_section)
             .when_some(error, |this, err| {
                 this.child(
                     h_flex()
@@ -1038,6 +1098,7 @@ impl DeviceInfoView {
         let warning = cx.theme().warning;
         let theme_bg = cx.theme().background;
         let success = cx.theme().success;
+        let xp = theme::is_xp_active(cx);
 
         let static_info = self.static_info.clone().unwrap_or_default();
         let dynamic = self.dynamic.clone();
@@ -1267,10 +1328,24 @@ impl DeviceInfoView {
                 .flex_1()
                 .min_w(px(300.))
                 .border_1()
-                .border_color(border)
-                .rounded_lg()
-                .bg(theme_bg)
+                .when(xp, |this| {
+                    // XP 双色浮雕边：暖灰描边 #919B9C + 顶部 1px 白色内高光 +
+                    // 极柔和垂直渐变 #FFFFFF → #F1EFE2。
+                    this.border_color(rgb(0x919B9C))
+                        .rounded(px(4.))
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgb(0xFFFFFF), 0.0),
+                            linear_color_stop(rgb(0xF1EFE2), 1.0),
+                        ))
+                })
+                .when(!xp, |this| {
+                    this.border_color(border).rounded_lg().bg(theme_bg)
+                })
                 .overflow_hidden()
+                .when(xp, |this| {
+                    this.child(div().w_full().h(px(1.)).bg(rgb(0xFFFFFF)))
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -1279,7 +1354,8 @@ impl DeviceInfoView {
                         .gap_1()
                         .items_center()
                         .border_b_1()
-                        .border_color(border)
+                        .when(xp, |this| this.border_color(rgb(0xACA899)))
+                        .when(!xp, |this| this.border_color(border))
                         .child(Icon::new(icon).small().text_color(muted_fg))
                         .child(Label::new(title).text_xs().font_semibold()),
                 )
@@ -1410,10 +1486,20 @@ impl DeviceInfoView {
             .flex_1()
             .min_w(px(300.))
             .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .bg(theme_bg)
+            .when(xp, |this| {
+                this.border_color(rgb(0x919B9C))
+                    .rounded(px(4.))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(0xFFFFFF), 0.0),
+                        linear_color_stop(rgb(0xF1EFE2), 1.0),
+                    ))
+            })
+            .when(!xp, |this| this.border_color(border).rounded_lg().bg(theme_bg))
             .overflow_hidden()
+            .when(xp, |this| {
+                this.child(div().w_full().h(px(1.)).bg(rgb(0xFFFFFF)))
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -1422,7 +1508,8 @@ impl DeviceInfoView {
                     .gap_1()
                     .items_center()
                     .border_b_1()
-                    .border_color(border)
+                    .when(xp, |this| this.border_color(rgb(0xACA899)))
+                    .when(!xp, |this| this.border_color(border))
                     .child(Icon::new(IconName::SlidersHorizontal).small().text_color(muted_fg))
                     .child(Label::new("亮度 / 音量").text_xs().font_semibold())
                     .child(div().flex_1())
@@ -1521,6 +1608,7 @@ impl DeviceInfoView {
         } else {
             rgb(0xE5E5E5).into()
         };
+        let xp = theme::is_xp_active(cx);
 
         // 内存量程上限：物理总内存
         let mem_total_text = self
@@ -1622,9 +1710,29 @@ impl DeviceInfoView {
             .h(px(130.))
             .flex_none()
             .border_1()
-            .border_color(frame)
-            .bg(theme_bg)
+            .when(xp, |this| {
+                this.relative()
+                    .border_color(rgb(0x919B9C))
+                    .rounded(px(4.))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(0xFFFFFF), 0.0),
+                        linear_color_stop(rgb(0xF1EFE2), 1.0),
+                    ))
+            })
+            .when(!xp, |this| this.border_color(frame).bg(theme_bg))
             .overflow_hidden()
+            .when(xp, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(rgb(0xFFFFFF)),
+                )
+            })
             .child(monitor_column(
                 "CPU",
                 rgb(CHART_CPU).into(),

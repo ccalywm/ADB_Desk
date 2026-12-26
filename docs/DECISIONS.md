@@ -1974,3 +1974,27 @@
     仅保留白字/白图标；hover 背景沿用 ghost 按钮的 XP accent（`#316AC5` 蓝底
     白字）。其它 XP 自绘按钮（`xp_icon_button`/`xp_window_button`）各自仅调用
     一次 `.hover`，无冲突。修复后 295/295 单测通过、clippy 基线不变。
+
+  - **视觉精修记录（2026-12-26 第二轮，立体高光/边框层次/任务窗格）：** 在
+    不替换底层组件库的前提下，按用户 4 点要求做局部 XP 皮肤增强：
+    1. **标题栏**（`title_bar.rs`）：主体改 `#0066EE → #0046C7`，顶部叠加
+       2px `#3D95FF` 绝对定位高光条，底边 1px `#002D96`；窗口按钮改
+       `rounded(3px)` + 1px 纯白描边 + 内部微渐变，关闭按钮 `#F25022 →
+       #C42B1C` + 白色粗体「✕」，保留 `WindowControlArea` 与 Linux
+       `on_click` 兜底。
+    2. **侧栏任务窗格**（`sidebar.rs`）：XP 激活时改用自绘侧栏（折叠 48px /
+       展开 220px），整栏 `#7BA2E7 → #6375D6` 天蓝垂直渐变；「功能模块」包裹在
+       4px 圆角白边卡片中，标题条 `linear_gradient(90°, #0050D0 → #2B72E8)` +
+       白色加粗文字，卡片主体 `#D6DFF7`；菜单/设置/品牌行保留原有点击与折叠
+       语义，非 XP 仍走组件库 `Sidebar`。
+    3. **卡片与按钮**（`xp_luna.json`、`theme.rs`、`device_info.rs`）：全局
+       `radius=3` / `radius_lg=4`；新增 `theme::is_xp_active` 与 `theme::xp_button`；
+       设备信息页卡片/进程面板/监控条/亮度音量卡片在 XP 下使用 `#FFFFFF →
+       #F1EFE2` 垂直渐变、暖灰描边 `#919B9C`、4px 圆角与顶部 1px 白色内高光；
+       工具栏「刷新」「按内存」改用自绘 XP 按钮（边框 `#003C74`、乳白→浅米黄
+       渐变 `#FFFFFF → #E3DFCE`、hover 琥珀橙描边 `#F8B330`、禁用态降透明度），
+       非 XP 保持组件库 `Button`。
+    4. **工具栏隔离**（`device_info.rs`）：XP 下工具栏底部改为双线凹凸分隔
+       （上 1px `#ACA899` + 下 1px `#FFFFFF`）。
+    验证：`cargo build --offline` 零 rustc 警告；`cargo test --offline` 295/295
+    通过；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。

@@ -10,13 +10,84 @@
 // 边缘缩放由组件与 gpui 内建处理。
 use std::rc::Rc;
 
-use gpui::{App, Window, hsla};
+use gpui::{
+    App, ClickEvent, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, linear_color_stop,
+    linear_gradient, px, rgb,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::config::ThemeModeChoice;
 
 /// 内嵌的 Windows XP Luna 主题配置（gpui-component ThemeSet JSON，D-061）。
 const XP_LUNA_THEME_JSON: &str = include_str!("themes/xp_luna.json");
+
+/// XP 主题名称（与 xp_luna.json 的 ThemeConfig.name 保持一致）。
+const XP_THEME_NAME: &str = "XP 经典";
+
+/// 当前生效的是否为 XP 经典主题（页面局部 XP 皮肤用，如卡片/工具栏）。
+pub fn is_xp_active(cx: &App) -> bool {
+    Theme::global(cx).light_theme.name.as_ref() == XP_THEME_NAME
+}
+
+/// XP 经典工具栏按钮（普通按钮质感，精修版 D-061）：
+/// 深蓝灰边框 `#003C74`、乳白→浅米黄微渐变 `#FFFFFF → #E3DFCE`，
+/// hover 琥珀橙高光描边 `#F8B330`；仅用于 XP 主题下需要精修的业务按钮
+/// （不改组件库 Button，避免重复 hover 样式冲突）。
+pub fn xp_button(
+    id: &'static str,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    tip: &'static str,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tip = SharedString::from(tip);
+    let label = label.into();
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(0x003C74))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(0xFFFFFF), 0.0),
+            linear_color_stop(rgb(0xE3DFCE), 1.0),
+        ))
+        .text_color(rgb(0x1A1A1A))
+        .opacity(if disabled { 0.55 } else { 1.0 })
+        .when(!disabled, |this| {
+            this.hover(|s| {
+                s.border_color(rgb(0xF8B330)).bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgb(0xFFFDF5), 0.0),
+                    linear_color_stop(rgb(0xF3EDD8), 1.0),
+                ))
+            })
+            .cursor_pointer()
+            .on_click(on_click)
+        })
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .child(
+            gpui_kit::component::h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .text_color(rgb(0x1A1A1A)),
+                )
+                .child(Label::new(label).text_xs().text_color(rgb(0x1A1A1A))),
+        )
+}
 
 /// 把配置枚举转换为组件库主题模式。
 /// System 模式跟随窗口外观；无窗口上下文（如启动阶段）时回退为浅色。
@@ -147,8 +218,8 @@ mod tests {
         let config = xp_luna_theme_config().expect("内置 XP 主题 JSON 必须可解析");
         assert_eq!(config.name.as_ref(), "XP 经典");
         assert_eq!(config.mode, ThemeMode::Light);
-        assert_eq!(config.radius, Some(2));
-        assert_eq!(config.radius_lg, Some(2));
+        assert_eq!(config.radius, Some(3));
+        assert_eq!(config.radius_lg, Some(4));
         assert_eq!(config.window_radius, Some(0));
         let c = &config.colors;
         assert_eq!(c.background.as_deref(), Some("#ECE9D8"));

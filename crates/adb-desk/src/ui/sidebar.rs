@@ -3,8 +3,9 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    App, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, div, img, px,
+    AnyElement, App, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    WeakEntity, div, img, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::label::Label;
@@ -18,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::ui::pages::ModulePage;
 use crate::ui::root::Root;
+use crate::ui::theme;
 
 /// 侧栏底部品牌区使用的应用图标（根目录 icon.jpg，编译期嵌入；只构造一次，
 /// 避免每次渲染重复拷贝/哈希图片字节）。
@@ -38,6 +40,12 @@ pub fn render(
     root: WeakEntity<Root>,
     cx: &App,
 ) -> impl IntoElement {
+    // XP 经典主题：整体改造为经典任务窗格（Task Pane，D-061 视觉精修）；
+    // 其他主题保持组件库 Sidebar 原貌，避免影响默认浅色/深色外观。
+    if theme::is_xp_active(cx) {
+        return render_xp(collapsed, active, root, cx);
+    }
+
     // 8 个模块入口组成一个分组菜单。
     let menu = SidebarMenu::new().children(
         ModulePage::nav_items().into_iter().map(|module| {
@@ -141,4 +149,202 @@ pub fn render(
                 .child(settings_item)
                 .child(brand_row),
         )
+        .into_any_element()
+}
+
+/// XP 经典主题左侧任务窗格（Task Pane）：整栏天蓝渐变底 + 白边分组卡片。
+fn render_xp(
+    collapsed: bool,
+    active: ModulePage,
+    root: WeakEntity<Root>,
+    _cx: &App,
+) -> AnyElement {
+    let width = if collapsed { px(48.) } else { px(220.) };
+    let settings_active = active == ModulePage::Settings;
+
+    // 功能模块分组卡片：白边 4px 圆角，标题条深蓝→亮蓝横向渐变，主体淡云蓝。
+    let nav_items = ModulePage::nav_items()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, module)| {
+            let item_root = root.clone();
+            let is_active = module == active;
+            div()
+                .id(("xp-nav-item", idx))
+                .w_full()
+                .rounded(px(3.))
+                .when(is_active, |this| this.bg(rgb(0x316AC5)))
+                .when(!is_active, |this| {
+                    this.hover(|s| s.bg(rgb(0xB5C9F2)))
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    let _ = item_root.update(cx, |r, cx| r.set_module(module, window, cx));
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(6.))
+                        .gap_2()
+                        .items_center()
+                        .when(collapsed, |this| this.justify_center())
+                        .child(
+                            Icon::new(module.icon())
+                                .small()
+                                .flex_none()
+                                .text_color(module.icon_color()),
+                        )
+                        .when(!collapsed, |this| {
+                            this.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .when(is_active, |d| {
+                                        d.font_medium().text_color(rgb(0xFFFFFF))
+                                    })
+                                    .when(!is_active, |d| d.text_color(rgb(0x0B3385)))
+                                    .child(module.title()),
+                            )
+                        }),
+                )
+        });
+
+    let nav_card = v_flex()
+        .w_full()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(0xFFFFFF))
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(24.))
+                .px(px(6.))
+                .items_center()
+                .when(collapsed, |this| this.justify_center())
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(rgb(0x0050D0), 0.0),
+                    linear_color_stop(rgb(0x2B72E8), 1.0),
+                ))
+                .child(
+                    Label::new(if collapsed { "模块" } else { "功能模块" })
+                        .font_semibold()
+                        .text_xs()
+                        .text_color(rgb(0xFFFFFF)),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .bg(rgb(0xD6DFF7))
+                .p(px(2.))
+                .gap(px(1.))
+                .children(nav_items),
+        );
+
+    // 底部设置项（与菜单项同款 XP 任务窗格行样式）。
+    let settings_item = div()
+        .id("sidebar-settings-item")
+        .w_full()
+        .rounded(px(3.))
+        .when(settings_active, |this| this.bg(rgb(0x316AC5)))
+        .when(!settings_active, |this| {
+            this.hover(|s| s.bg(rgb(0xB5C9F2)))
+        })
+        .cursor_pointer()
+        .on_click({
+            let settings_root = root.clone();
+            move |_, window, cx| {
+                let _ = settings_root.update(cx, |r, cx| {
+                    r.set_module(ModulePage::Settings, window, cx)
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(26.))
+                .px(px(6.))
+                .gap_2()
+                .items_center()
+                .when(collapsed, |this| this.justify_center())
+                .child(
+                    Icon::new(IconName::Settings)
+                        .small()
+                        .flex_none()
+                        .text_color(if settings_active {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(0x0B3385)
+                        }),
+                )
+                .when(!collapsed, |this| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .when(settings_active, |d| {
+                                d.font_medium().text_color(rgb(0xFFFFFF))
+                            })
+                            .when(!settings_active, |d| d.text_color(rgb(0x0B3385)))
+                            .child("设置"),
+                    )
+                }),
+        );
+
+    let bottom_card = v_flex()
+        .w_full()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(0xFFFFFF))
+        .overflow_hidden()
+        .child(
+            v_flex()
+                .w_full()
+                .bg(rgb(0xD6DFF7))
+                .p(px(2.))
+                .child(settings_item),
+        );
+
+    // 品牌行：仅展示应用图标 + 版本号，不可点击，白色文字配蓝色底。
+    let brand_row = h_flex()
+        .w_full()
+        .gap_x_2()
+        .px(px(6.))
+        .py_1()
+        .when(!collapsed, |this| this.h_7())
+        .when(collapsed, |this| this.justify_center())
+        .child(
+            img(app_icon_image().clone())
+                .size(px(20.))
+                .flex_none()
+                .object_fit(ObjectFit::Contain),
+        )
+        .when(!collapsed, |this| {
+            this.child(
+                Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
+                    .text_xs()
+                    .text_color(rgb(0xEAF2FF)),
+            )
+        });
+
+    v_flex()
+        .id("main-sidebar")
+        .flex_none()
+        .h_full()
+        .w(width)
+        .p(px(4.))
+        .gap(px(6.))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(0x7BA2E7), 0.0),
+            linear_color_stop(rgb(0x6375D6), 1.0),
+        ))
+        .child(nav_card)
+        .child(div().flex_1())
+        .child(bottom_card)
+        .child(brand_row)
+        .into_any_element()
 }
