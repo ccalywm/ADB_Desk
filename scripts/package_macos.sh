@@ -24,40 +24,51 @@ cargo build --release
 
 DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# 先在临时目录组装并在全部步骤成功后再替换正式 .app，避免中途失败留下
+# 缺 Info.plist / 未签名的残缺包（之前 iconutil 失败导致旧包被删只剩半成品）。
+STAGE="$DIST/.$APP_NAME.staging.app"
+ICONSET="$DIST/.AppIcon.iconset"
+mkdir -p "$DIST"
+# 同时移除旧 .app，避免本次失败时残留上一次的残缺/旧包误导排查
+rm -rf "$STAGE" "$ICONSET" "$APP"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 
 # 真实可执行文件直接作为 CFBundleExecutable
-cp "$ROOT/target/release/$BIN_NAME" "$APP/Contents/MacOS/$BIN_NAME"
-chmod +x "$APP/Contents/MacOS/$BIN_NAME"
+cp "$ROOT/target/release/$BIN_NAME" "$STAGE/Contents/MacOS/$BIN_NAME"
+chmod +x "$STAGE/Contents/MacOS/$BIN_NAME"
 
 # 自带工具（build.rs 解压到 target/release/tools）
 if [ -d "$ROOT/target/release/tools" ]; then
-  cp -R "$ROOT/target/release/tools" "$APP/Contents/MacOS/tools"
+  cp -R "$ROOT/target/release/tools" "$STAGE/Contents/MacOS/tools"
 fi
 
 # 由 icon.jpg 生成 AppIcon.icns
 ICON_SRC="$ROOT/icon.jpg"
 if [ -f "$ICON_SRC" ]; then
-  ICONSET="$DIST/AppIcon.iconset"
-  rm -rf "$ICONSET"
   mkdir -p "$ICONSET"
   for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    # 源图为 jpg：必须显式 `-s format png` 转成真正 PNG，否则 sips 只改扩展名
+    # 内容仍是 JPEG，iconutil 会报 Failed to generate ICNS。
+    sips -s format png -z "$size" "$size" "$ICON_SRC" \
+      --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
     double=$((size * 2))
-    sips -z "$double" "$double" "$ICON_SRC" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+    sips -s format png -z "$double" "$double" "$ICON_SRC" \
+      --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
   done
-  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+  if ! iconutil -c icns "$ICONSET" -o "$STAGE/Contents/Resources/AppIcon.icns"; then
+    echo "错误：生成 AppIcon.icns 失败（请检查 icon.jpg 与 sips/iconutil 输出）。"
+    exit 1
+  fi
   rm -rf "$ICONSET"
 else
   echo "警告：未找到 $ICON_SRC，跳过 AppIcon.icns 生成"
 fi
 
 # 标准 APPL 应用包标记文件
-printf 'APPL????' > "$APP/Contents/PkgInfo"
+printf 'APPL????' > "$STAGE/Contents/PkgInfo"
 
 # 标准 APPL 应用包 Info.plist（不设置 LSUIElement，保留 Dock 与菜单栏）
-cat > "$APP/Contents/Info.plist" <<PLIST
+cat > "$STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -92,36 +103,40 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# ---- 代码签名（修复「文件已损坏」） ----
+# ---- 代码签名 ----
 # 先清除扩展属性（quarantine 等）再签名，避免签完后再改文件属性。
-xattr -cr "$APP" 2>/dev/null || true
+xattr -cr "$STAGE" 2>/dev/null || true
 
 # 1) 逐个 ad-hoc 签名内置 tools 中所有 Mach-O（adb / scrcpy 等）：
 #    `codesign --deep` 对 Contents/MacOS/tools 这类非标准嵌套目录可能漏签，
-#    导致整包校验失败，macOS 提示「文件已损坏」。
-if [ -d "$APP/Contents/MacOS/tools" ]; then
+#    导致整包校验失败，macOS 提示「已损坏或不完整」。
+if [ -d "$STAGE/Contents/MacOS/tools" ]; then
   while IFS= read -r -d '' f; do
     if file "$f" 2>/dev/null | grep -q "Mach-O"; then
       codesign --force --sign - --timestamp=none "$f" >/dev/null
     fi
-  done < <(find "$APP/Contents/MacOS/tools" -type f -print0)
+  done < <(find "$STAGE/Contents/MacOS/tools" -type f -print0)
 fi
 
 # 2) 主程序与整个 bundle 签名；不再静默吞掉失败
-codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/$BIN_NAME"
-if ! codesign --force --deep --sign - --timestamp=none "$APP"; then
+codesign --force --sign - --timestamp=none "$STAGE/Contents/MacOS/$BIN_NAME"
+if ! codesign --force --deep --sign - --timestamp=none "$STAGE"; then
   echo "警告：codesign --deep 失败，尝试对主包单独重签..."
-  codesign --force --sign - --timestamp=none "$APP"
+  codesign --force --sign - --timestamp=none "$STAGE"
 fi
 
 # 3) 严格校验签名；失败立即报错退出（不产出看似正常但会被判损坏的包）
-if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
+if ! codesign --verify --deep --strict --verbose=2 "$STAGE"; then
   echo "错误：代码签名校验失败，请把以上 codesign 报错内容反馈给开发者。"
   exit 1
 fi
 
 # 4) 再次清除 quarantine（只清隔离属性，不动签名相关扩展属性）
-xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
+
+# 5) 全部成功后再替换正式 .app
+rm -rf "$APP"
+mv "$STAGE" "$APP"
 
 echo "已生成：$APP"
 echo "请用 Finder 双击 .app 或执行：open \"$APP\"（不要直接运行 Contents/MacOS/$BIN_NAME）"

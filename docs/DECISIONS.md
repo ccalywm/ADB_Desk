@@ -1858,3 +1858,17 @@
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   290/290；clippy 23/38 与基线一致。macOS 打包脚本需用户在 Mac 上重新执行
   验证（若仍失败请把脚本中 codesign 报错输出发回）；提示换行由用户界面复验。
+- **2026-12-25 用户 Mac 实测补充根因（「已损坏或不完整」）：**
+  - `sips -z W H icon.jpg --out icon_16x16.png` 未指定 `-s format png`，`sips`
+    输出 10 条 `Warning: Output file suffix should be jpg`，实际写出的是 JPEG
+    内容却以 `.png` 命名，`iconutil -c icns` 因此报 `Failed to generate ICNS.`
+    退出；脚本 `set -e` 中断，但此前已删除旧 `.app` 并创建了只含二进制/tools
+    的残缺 `dist/ADB Desk.app`（无 Info.plist、未签名），Finder 打开即报
+    「你不能打开应用程序“ADB Desk”，因为它可能已损坏或不完整」。
+  - 修复：`sips` 增加 `-s format png`；iconutil 失败给出明确中文错误并退出；
+    组装先写到 `dist/.ADB Desk.staging.app`，签名校验全部成功后才
+    `rm -rf` 替换正式 `dist/ADB Desk.app`，且开始组装时先移除旧 `.app`，
+    不再残留残缺包。
+  - 同时把 `embed-resource` 从 `[build-dependencies]` 移到
+    `[target.'cfg(target_os = "windows")'.build-dependencies]`，消除 macOS
+    构建时 `warning: unused dependency embed-resource`。

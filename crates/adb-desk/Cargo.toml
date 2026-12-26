@@ -62,8 +62,11 @@ flate2 = "1"
 encoding_rs = "0.8"
 
 [build-dependencies]
-# Windows exe 图标/版本资源嵌入（仅构建期调用 rc.exe，不进产品二进制，D-058）
-embed-resource = "3.0.12"
 flate2 = "1"
 tar = "0.4.47"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+# Windows exe 图标/版本资源嵌入（仅构建期调用 rc.exe，不进产品二进制，D-058）；
+# 仅 Windows 目标需要，避免 macOS/Linux 构建报 unused_dependencies 警告。
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0.12"

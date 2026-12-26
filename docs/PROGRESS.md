@@ -3239,6 +3239,12 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   换行，不再横向溢出。
 - **验证**：`cargo build --offline` 零 rustc 警告；`cargo test --offline`
   290/290；clippy 23/38 零新增。macOS 脚本与界面换行待用户复验。
+- **Mac 实测追加（2026-12-25）**：真正导致「已损坏或不完整」的是
+  `sips -z ... icon.jpg --out *.png` 缺少 `-s format png`，导出内容实为
+  JPEG，`iconutil` 失败退出，留下无 Info.plist/未签名的残缺 `.app`。
+  已补 `-s format png`、iconutil 失败明确报错、改用暂存目录全部成功后再
+  替换正式 `.app`（并先清旧包）；另将 `embed-resource` 改为 Windows 目标
+  专属 build-dependencies 消除 mac 构建 `unused dependency` 警告。
 
 ## 侧栏品牌行非交互样式修正（2026-12-25，D-058 追加）
 
