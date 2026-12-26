@@ -60,6 +60,9 @@ flate2 = "1"
 # 响应体按 UTF-8 有损转换即乱码。encoding_rs 已在依赖树中由
 # rust-i18n-support→serde-saphyr 传递引入，显式声明零新增编译量。
 encoding_rs = "0.8"
+# 获取原生窗口句柄以设置 Windows 11 DWM 窗口圆角（D-067；raw-window-handle
+# 已在依赖树中由 gpui 传递引入，显式声明零新增编译量，同 D-017 先例）。
+raw-window-handle = "0.6"
 
 [build-dependencies]
 flate2 = "1"
