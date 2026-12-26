@@ -21,9 +21,9 @@ use crate::ui::pages::ModulePage;
 use crate::ui::root::Root;
 use crate::ui::theme;
 
-/// 侧栏底部品牌区使用的应用图标（根目录 icon.jpg，编译期嵌入；只构造一次，
-/// 避免每次渲染重复拷贝/哈希图片字节）。
-fn app_icon_image() -> &'static Arc<Image> {
+/// 侧栏「关于」入口与关于页共用的应用图标（根目录 icon.jpg，编译期嵌入；
+/// 只构造一次，避免每次渲染重复拷贝/哈希图片字节）。
+pub fn app_icon_image() -> &'static Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {
         Arc::new(Image::from_bytes(
@@ -76,9 +76,11 @@ pub fn render(
     let active_fg = theme.sidebar_accent_foreground;
     let radius = theme.radius;
     let settings_active = active == ModulePage::Settings;
+    let about_active = active == ModulePage::About;
+    let version_badge = format!("v{}", env!("CARGO_PKG_VERSION"));
 
-    // 底部：设置入口 + 应用图标/版本号（用户反馈：原顶部「图标 + ADB Desk」
-    // 移到底部设置下方，图标改为 app 图标、文本改为当前版本「V1.0.0」）。
+    // 底部：设置入口 + 关于入口（原静态 V1.0.0 标签改为可点击「关于」菜单项，
+    // 右侧保留小字号版本号徽标）。
     let settings_item = div()
         .id("sidebar-settings-item")
         .w_full()
@@ -110,32 +112,64 @@ pub fn render(
                 .when(!collapsed, |this| this.child(div().truncate().child("设置"))),
         );
 
-    // 品牌行：仅展示应用图标 + 版本号，不绑定任何交互（无 hover/点击效果），
-    // 与上方可点击的「设置」项保持明显间距（用户 2026-12-25 反馈：原放在
-    // SidebarFooter 里继承了整块 hover 背景，看起来像第二个可点击 item）。
-    let brand_row = h_flex()
+    let about_item = div()
+        .id("sidebar-about-item")
         .w_full()
-        .gap_x_2()
-        .px_2()
-        .py_1()
-        .when(!collapsed, |this| this.h_7())
-        .when(collapsed, |this| this.justify_center())
+        .rounded(radius)
+        .text_sm()
+        .when(about_active, |this| {
+            this.font_medium().bg(active_bg).text_color(active_fg)
+        })
+        .when(!about_active, |this| {
+            this.hover(move |this| this.bg(hover_bg).text_color(hover_fg))
+        })
+        .on_click({
+            let about_root = footer_root.clone();
+            move |_, window, cx| {
+                let _ = about_root.update(cx, |r, cx| {
+                    r.set_module(ModulePage::About, window, cx)
+                });
+            }
+        })
         .child(
-            img(app_icon_image().clone())
-                .size(px(20.))
-                .flex_none()
-                .object_fit(ObjectFit::Contain),
-        )
-        .when(!collapsed, |this| {
-            this.child(
-                Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
-                    .text_xs()
-                    .text_color(theme.sidebar_foreground.opacity(0.72)),
-            )
-        });
+            h_flex()
+                .w_full()
+                .gap_x_2()
+                .p_2()
+                .items_center()
+                .when(!collapsed, |this| this.h_7())
+                .when(collapsed, |this| this.justify_center())
+                .child(
+                    img(app_icon_image().clone())
+                        .size(px(18.))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .when(!collapsed, |this| {
+                    this.child(div().truncate().child("关于")).child(div().flex_1()).child(
+                        div()
+                            .rounded(px(3.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .bg(if about_active {
+                                theme.sidebar_accent_foreground.opacity(0.22)
+                            } else {
+                                theme.sidebar_accent.opacity(0.18)
+                            })
+                            .child(
+                                Label::new(version_badge.clone())
+                                    .text_size(px(10.))
+                                    .text_color(if about_active {
+                                        theme.sidebar_accent_foreground
+                                    } else {
+                                        theme.sidebar_foreground.opacity(0.72)
+                                    }),
+                            ),
+                    )
+                }),
+        );
 
-    // 不使用 SidebarFooter：其自身带 hover 高亮与圆角内边距，会把不可点击的
-    // 版本号品牌行也渲染成可点击项；改为普通纵向容器 + 顶部间距实现分隔。
+    // 不使用 SidebarFooter：其自身带 hover 高亮与圆角内边距；改为普通纵向容器。
     Sidebar::new("main-sidebar")
         .collapsible(SidebarCollapsible::Icon)
         .collapsed(collapsed)
@@ -147,7 +181,7 @@ pub fn render(
                 .gap_2()
                 .pt_1()
                 .child(settings_item)
-                .child(brand_row),
+                .child(about_item),
         )
         .into_any_element()
 }
@@ -161,6 +195,8 @@ fn render_xp(
 ) -> AnyElement {
     let width = if collapsed { px(48.) } else { px(220.) };
     let settings_active = active == ModulePage::Settings;
+    let about_active = active == ModulePage::About;
+    let version_badge = format!("v{}", env!("CARGO_PKG_VERSION"));
 
     // 功能模块分组卡片：白边 4px 圆角，标题条深蓝→亮蓝横向渐变，主体淡云蓝。
     let nav_items = ModulePage::nav_items()
@@ -294,6 +330,75 @@ fn render_xp(
                 }),
         );
 
+    // 底部「关于」入口：原静态版本号品牌行改造为可点击菜单项，左侧应用图标 +
+    // 「关于」，右侧小字号版本号徽标；折叠态仅显示应用图标。
+    let about_item = div()
+        .id("sidebar-about-item")
+        .w_full()
+        .rounded(px(3.))
+        .when(about_active, |this| this.bg(rgb(0x316AC5)))
+        .when(!about_active, |this| {
+            this.hover(|s| s.bg(rgb(0xB5C9F2)))
+        })
+        .cursor_pointer()
+        .on_click({
+            let about_root = root.clone();
+            move |_, window, cx| {
+                let _ = about_root.update(cx, |r, cx| {
+                    r.set_module(ModulePage::About, window, cx)
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(30.))
+                .px(px(8.))
+                .gap_2()
+                .items_center()
+                .when(collapsed, |this| this.justify_center())
+                .child(
+                    img(app_icon_image().clone())
+                        .size(px(18.))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .when(!collapsed, |this| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .when(about_active, |d| {
+                                d.font_medium().text_color(rgb(0xFFFFFF))
+                            })
+                            .when(!about_active, |d| d.text_color(rgb(0x0B3385)))
+                            .child("关于"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .rounded(px(3.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .border_1()
+                            .border_color(if about_active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(0x8FA8DD)
+                            })
+                            .child(
+                                Label::new(version_badge.clone())
+                                    .text_size(px(10.))
+                                    .text_color(if about_active {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        rgb(0x0B3385)
+                                    }),
+                            ),
+                    )
+                }),
+        );
+
     let bottom_card = v_flex()
         .w_full()
         .rounded(px(4.))
@@ -305,30 +410,10 @@ fn render_xp(
                 .w_full()
                 .bg(rgb(0xD6DFF7))
                 .p(px(4.))
-                .child(settings_item),
+                .gap(px(4.))
+                .child(settings_item)
+                .child(about_item),
         );
-
-    // 品牌行：仅展示应用图标 + 版本号，不可点击，白色文字配蓝色底。
-    let brand_row = h_flex()
-        .w_full()
-        .gap_x_2()
-        .px(px(6.))
-        .py_1()
-        .when(!collapsed, |this| this.h_7())
-        .when(collapsed, |this| this.justify_center())
-        .child(
-            img(app_icon_image().clone())
-                .size(px(20.))
-                .flex_none()
-                .object_fit(ObjectFit::Contain),
-        )
-        .when(!collapsed, |this| {
-            this.child(
-                Label::new(format!("V{}", env!("CARGO_PKG_VERSION")))
-                    .text_xs()
-                    .text_color(rgb(0xEAF2FF)),
-            )
-        });
 
     v_flex()
         .id("main-sidebar")
@@ -345,6 +430,5 @@ fn render_xp(
         .child(nav_card)
         .child(div().flex_1())
         .child(bottom_card)
-        .child(brand_row)
         .into_any_element()
 }

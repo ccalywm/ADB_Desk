@@ -11,6 +11,7 @@ use gpui_kit::component::input::InputState;
 use crate::services::device_service::DeviceService;
 use crate::ui::root::{AdbInfo, Root};
 
+pub mod about;
 pub mod apps;
 pub mod api_debug;
 pub mod device_discovery;
@@ -89,6 +90,8 @@ pub enum ModulePage {
     DeviceDiscovery,
     /// 设置页（主题切换 / ADB 路径管理 / 后台任务演示）
     Settings,
+    /// 关于页（环境信息复制 / 开源组件与致谢；由侧栏底部「关于」入口进入）
+    About,
 }
 
 impl ModulePage {
@@ -107,6 +110,7 @@ impl ModulePage {
             Self::QuickActions => "快捷操作",
             Self::DeviceDiscovery => "设备发现",
             Self::Settings => "设置",
+            Self::About => "关于",
         }
     }
 
@@ -125,6 +129,7 @@ impl ModulePage {
             Self::QuickActions => IconName::Zap,
             Self::DeviceDiscovery => IconName::Radar,
             Self::Settings => IconName::Settings,
+            Self::About => IconName::Info,
         }
     }
 
@@ -157,6 +162,8 @@ impl ModulePage {
             Self::DeviceDiscovery => hsla(0.88, 0.62, 0.58, 1.0),
             // 灰：设置
             Self::Settings => hsla(0.6, 0.05, 0.55, 1.0),
+            // 灰蓝：关于
+            Self::About => hsla(0.58, 0.22, 0.56, 1.0),
         }
     }
 
@@ -249,5 +256,6 @@ pub fn render(
             &["设备发现页加载中……"],
         ),
         ModulePage::Settings => settings::render(ctx, window, cx),
+        ModulePage::About => about::render(ctx, window, cx),
     }
 }

@@ -2021,3 +2021,24 @@
     5. **底部一体化 Tab**（`bottom_panel.rs`）：XP 下自绘标签条，激活项与
        内容区同浅底 `#ECE9D8` + 顶部 2px 琥珀橙 `#F8B330` 高亮条 + 深蓝加粗
        文字，未激活项暗米色 `#D9D0B8`；非 XP 保持组件库 TabBar。
+
+---
+
+## D-062 「关于」页面与侧栏入口（2026-12-26）
+
+- **背景：** 侧栏左下角原静态 `V1.0.0` 品牌行不可点击，用户希望改为可点击
+  菜单项「关于」，提供一键复制环境信息与核心开源组件致谢，便于反馈 Issue。
+- **实现：**
+  - `pages/mod.rs`：新增 `ModulePage::About`（不进入 `nav_items`，仅由侧栏
+    底部入口进入），补齐 `title` / `icon` / `icon_color` 与页面分发。
+  - `sidebar.rs`：`app_icon_image()` 改为公开供关于页复用；非 XP 与 XP 两套
+    侧栏均移除静态品牌行，改为「关于」整行可点击菜单项（应用图标 + 关于 +
+    右侧小字号 `v1.0.0` 徽标，折叠态仅图标，选中态与设置项一致）。
+  - `pages/about.rs`（新增）：应用信息卡、环境信息卡（版本/操作系统/CPU 架构
+    与构建配置，`复制环境信息` 按钮写入系统剪贴板并弹成功通知）、核心开源
+    组件与致谢卡（GPUI / gpui-component / gpui-kit、Rust、scrcpy、Android
+    Platform-Tools、serde/toml、ureq/rustls/rcgen、Lucide Icons）。
+  - 未新增依赖；使用 gpui 原生 `ClipboardItem::new_string` + `cx.write_to_clipboard`。
+- **验证：** `cargo build --offline` 零警告；`cargo test --offline` 296/296
+  （新增环境信息单测 1 项）；`cargo clippy --offline --all-targets` 23 bin /
+  38 test 与基线一致。
