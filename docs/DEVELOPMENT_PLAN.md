@@ -13,8 +13,8 @@
 
 在制定计划前已完成对 GUI 技术栈的实际核查：
 
-1. **gpui-kit `0.13.0`**（2026-12-07 发布）是聚合 crate，作为唯一 GUI 依赖引入：
-   - 默认 feature 含 `gpui-pre`（Zed 官方 gpui 的 crates.io 快照，版本 `=0.3.16`）和 `component`（gpui-component 0.13.0 组件库）。
+1. **gpui-kit `1.1.0`**（2026-12-26 由 `0.13.0` 升级，D-060）是聚合 crate，作为唯一 GUI 依赖引入：
+   - 默认 feature 含 `gpui-pre`（现选择官方 `gpui 0.3.0` 独立发布 crates，原 0.13 时代为 `=0.3.16` 快照）和 `component`（gpui-component 1.1.0 组件库）；`gpui-base`/`gpui-kit-assets` 同步 1.1.0。
    - **不再使用 git 依赖**，避免了旧版 gpui-component 必须锁 git rev 的问题。
 2. 应用入口模式（来自官方 examples/hello_world，已核实）：
    ```rust
@@ -39,7 +39,7 @@
 
 | 风险 | 影响 | 对策 |
 |---|---|---|
-| gpui-kit API 迭代快，网上旧教程（gpui-component git 依赖写法）已过时 | 编译失败、返工 | 以本地 `Cargo.lock` 锁定的 0.13.0 为准；编码前查仓库 examples/ 与 docs.rs |
+| gpui-kit API 迭代快，网上旧教程（gpui-component git 依赖写法）已过时 | 编译失败、返工 | 以本地 `Cargo.lock` 锁定的 1.1.0 为准；编码前查仓库 examples/ 与 docs.rs；1.x 起 Kit API 遵循 SemVer，GPUI API 变化仅在 minor 版本并列入发布说明 |
 | Windows 上 gpui 首次编译时间长、需要 VS Build Tools（C++ 工具链） | 阻塞编译 | 提前确认 rustup + MSVC 工具链安装；首次编译预留时间 |
 | 组件库缺少的控件（如专业日志虚拟列表） | 功能实现难度 | 优先用 `VirtualList`/`List` 类组件；不满足时基于 div + 滚动偏移自绘，记录决策 |
 | ADB 长驻进程在 Windows 上的异步管道读取 | Logcat 流稳定性 | 用 async-process 或 std 线程桥接到 gpui 执行器；阶段四专项验证 |

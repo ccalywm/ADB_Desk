@@ -7,11 +7,13 @@
 - **当前阶段：第十三阶段（设备发现与 UDP 救援，模块 M）——N1/N2、D-049 多端口、
   D-050 分组/过滤/非 Android 排底、D-051 Tab 顺序命名、N3 改 IP（D-052 +
   D-053 跨段网关放宽）、N3 重启设备、D-054 三项体验修复、D-055 网络监控列宽拖拽
-  修复与 D-056 三项体验增强均已通过用户真机验证（2026-12-25）；D-057 macOS
-  闪退修复验收通过（Windows release 待复验）；D-058 设置候选点击选择验收通过，
-  侧栏品牌行已改为非交互弱化样式，应用图标与打包脚本待验证；D-059 已修复
-  macOS 打包「文件已损坏」（签名流程/校验与 quarantine 提示）与设备发现提示
-  首行不换行，待用户复验；N4 下发平台信息默认不做（待用户明确要求）**
+  修复、D-056 三项体验增强、D-057 macOS 闪退修复、D-058 设置候选点击均已通过
+  用户真机验证（2026-12-25）；D-059 设备发现提示换行已验收通过，macOS 打包
+  「文件已损坏」问题已按用户 Mac 日志继续修复（D-060：tools 移至 Resources、
+  scrcpy-server 不再被 codesign 当作嵌套代码、`.app` 配置改存用户目录）；
+  D-060 同时完成 gpui-kit 0.13.0 → 1.1.0 升级（官方 gpui 0.3.0 后端，源码零
+  改动，292/292 单测通过），待双平台 release/打包/界面回归；D-057 Windows
+  release 仍待复验；N4 下发平台信息默认不做（待用户明确要求）**
 - 第一阶段：已验收通过（2026-12-14，git b3f24a5）
 - 第二阶段：已验收通过（2026-12-15，git d7df447 / 66f3464 / 33b30b2）
 - 第三阶段：已验收通过（2026-12-16，git d6570f9）
@@ -3225,6 +3227,36 @@ N2 范围落地 **OPEN_ADB（单个 + 批量）+ 收到回执后自动 `adb conn
   `cargo build --offline` 通过且 rustc 零警告；`cargo clippy --offline
   --all-targets` 23 bin / 38 test 与基线一致零新增。**用户 2026-12-25 验证
   通过：投屏无闪烁、投屏设备地址展示、设置页提示换行均通过**。
+
+## gpui-kit 升级 1.1.0 与 macOS 打包修复（2026-12-26，D-060）
+
+- **依赖升级（用户批准并已试运行确认无界面问题）：**
+  - `crates/adb-desk/Cargo.toml`：`gpui-kit = "0.13.0"` → `"1.1.0"`，更新
+    `Cargo.lock`；默认后端由 `gpui-pre 0.3.16` 快照切换为官方 `gpui 0.3.0`
+    家族，`gpui-base`/`gpui-component`/`gpui-kit-assets` 同步 1.1.0。
+  - 项目仅依赖 gpui-kit 一处且 `extern crate gpui_kit as gpui;`，1.0 列出的
+    源码破坏项均未命中，**零源码适配**编译通过；Windows 图标/版本资源复核正常。
+  - 试运行基线：`cargo build --offline` 通过（首次切后端全量重编约 10m40s）、
+    `cargo test --offline` 290/290；本轮新增单测后 292/292。
+- **macOS 打包 codesign 报错修复（用户 Mac 日志）：**
+  - 报错：`Contents/MacOS/adb-desk: code object is not signed at all;
+    In subcomponent: .../Contents/MacOS/tools/scrcpy/scrcpy-server`。
+  - 根因：`scrcpy-server` 是 JAR/ZIP 数据文件，位于 `Contents/MacOS/tools`
+    时被 codesign 当作主程序的嵌套代码对象；旧脚本只签 Mach-O 导致整包签名失败。
+  - 修复：
+    1. `scripts/package_macos.sh` 将 tools 复制到 `Contents/Resources/tools/`，
+       仅为其中 Mach-O（adb/scrcpy）单独 ad-hoc 签名；
+    2. `adb/locator.rs::scrcpy_dir_beside` 在 `.app` 结构下增加
+       `Contents/Resources/tools/scrcpy` 回退查找（新增单测 `macOS应用包从Resources目录查找自带tools`）；
+    3. `config.rs`：macOS `.app` 包内运行（`Contents/MacOS/<exe>` 且存在
+       `Contents/Info.plist`）时配置目录改用 `~/Library/Application Support/adb-desk`，
+       避免写签名包内部破坏签名或只读位置无法保存；普通 exe/便携目录保持
+       `exe旁/config/`（新增单测 `macOS应用包配置目录使用用户应用支持目录`）。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  292/292；`cargo clippy --offline --all-targets` 23 bin / 38 test 与升级前基线
+  一致零新增；macOS 重新打包、安装启动与双平台界面回归待用户实测。
+- **验收补充：** 用户确认设备发现黄色提示换行问题已解决；mac 打包问题转入本轮
+  D-060 修复；D-056 三项、D-057 macOS、D-058 设置候选均已通过。
 
 ## macOS 打包签名修复与设备发现提示换行（2026-12-25，D-059）
 

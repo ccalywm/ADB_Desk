@@ -322,15 +322,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 配置文件完整路径：程序运行根目录（exe 所在目录）下的 config/config.toml
-    /// （返工 R5，D-038：便携化——配置随应用目录走，不再放用户目录；
-    /// 后续自带 adb/scrcpy 同样放运行目录下）。
-    /// 无法确定 exe 路径时回退用户目录（理论上不发生）。
+    /// 配置目录：
+    /// - 普通可执行/开发态/便携目录：exe 旁 `config/`（返工 R5，D-038 便携化）；
+    /// - macOS `.app` 应用包内（`Contents/MacOS/<exe>` 且存在 `Contents/Info.plist`）：
+    ///   改用用户目录（`~/Library/Application Support/adb-desk`），避免把配置/CA/
+    ///   API 调试历史写进已签名的应用包内部（会破坏代码签名，且安装到只读位置时无法保存）。
+    pub fn config_dir() -> Option<PathBuf> {
+        match std::env::current_exe() {
+            Ok(exe) => config_dir_for_exe(&exe),
+            Err(_) => legacy_config_dir(),
+        }
+    }
+
+    /// 配置文件完整路径（`config_dir()/config.toml`）。
     pub fn config_path() -> Option<PathBuf> {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("config").join("config.toml")))
-            .or_else(legacy_config_path)
+        Self::config_dir().map(|dir| dir.join("config.toml"))
     }
 
     /// 加载配置。文件不存在或解析失败时返回默认值，解析失败会输出中文警告，
@@ -382,9 +388,30 @@ fn legacy_config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "adb-desk").map(|dirs| dirs.config_dir().to_path_buf())
 }
 
-/// 旧位置的 config.toml 路径（current_exe 失败时的兜底，保持旧行为可运行）。
-fn legacy_config_path() -> Option<PathBuf> {
-    legacy_config_dir().map(|dir| dir.join("config.toml"))
+/// 判断 exe 是否位于 macOS `.app` 应用包内。
+fn is_macos_app_bundle_exe(exe: &std::path::Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents) = macos_dir.parent() else {
+        return false;
+    };
+    contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        && contents.join("Info.plist").is_file()
+}
+
+/// 按 exe 位置推导配置目录（纯函数便于单测）：
+/// macOS `.app` 包内走用户目录，其余走 exe 旁 `config/`。
+fn config_dir_for_exe(exe: &std::path::Path) -> Option<PathBuf> {
+    if is_macos_app_bundle_exe(exe) {
+        return legacy_config_dir();
+    }
+    exe.parent()
+        .map(|dir| dir.join("config"))
+        .or_else(legacy_config_dir)
 }
 
 /// 一次性迁移（R5，D-038）：新位置（程序目录 config/）无 config.toml 且旧
@@ -447,9 +474,36 @@ mod tests {
         let exe_dir = std::env::current_exe().unwrap();
         let expected = exe_dir.parent().unwrap().join("config").join("config.toml");
         assert_eq!(path, expected);
-        // 不再指向用户目录
-        let legacy = legacy_config_path().unwrap();
+        // 普通可执行（测试二进制不在 .app 包内）：仍保持便携目录，不指向用户目录
+        let legacy = legacy_config_dir().unwrap().join("config.toml");
         assert_ne!(path, legacy);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn macOS应用包配置目录使用用户应用支持目录() {
+        let root = std::env::temp_dir().join(format!(
+            "adbdesk_mac_cfg_bundle_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("ADB Desk.app");
+        let macos = app.join("Contents").join("MacOS");
+        let contents = app.join("Contents");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(contents.join("Info.plist"), "<plist/>").unwrap();
+        let exe = macos.join("adb-desk");
+        assert!(is_macos_app_bundle_exe(&exe));
+        assert_eq!(config_dir_for_exe(&exe), legacy_config_dir());
+        // 普通目录仍保持便携：exe 旁 config/
+        let plain_dir = root.join("portable");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let plain_exe = plain_dir.join("adb-desk");
+        assert_eq!(
+            config_dir_for_exe(&plain_exe),
+            Some(plain_dir.join("config"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

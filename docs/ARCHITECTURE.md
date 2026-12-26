@@ -285,7 +285,7 @@ adb -s <serial> logcat -v threadtime（长驻，spawn_streaming，不加 -T：
   代际号（generation）防旧消费任务竞态写入；页面离开自动 stop（约束 3.4-9）；
   服务 Drop 即 kill（应用退出零残留，WM_CLOSE 路径实测验证）。
 - 自动滚动：ListState 原生 FollowMode::Tail——跟随尾部、用户上滚自动暂停
-  跟随、滚回底部自动恢复（gpui-pre 0.3.16 内建，无需手写滚动状态机）。
+  跟随、滚回底部自动恢复（gpui-kit 1.1.0 / 官方 gpui 0.3.0 的 ListState 内建，无需手写滚动状态机）。
 - 列显示自定义（返工）：时间列宽随 LogcatTimeFormat（完整/仅时间/无毫秒/最短）
   自适应，PID/TID/级别/Tag 列可开关，设置持久化到 config [logcat_view]；
   续行缩进按可见列宽动态计算保持消息列对齐；格式只截取显示，导出/复制仍为

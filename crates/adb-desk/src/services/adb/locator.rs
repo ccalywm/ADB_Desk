@@ -104,9 +104,26 @@ pub fn bundled_scrcpy_dir() -> Option<PathBuf> {
 
 /// 给定可执行文件路径，返回同级 tools/scrcpy/ 目录（存在才返回）。
 /// 抽成纯函数便于单测（不依赖 current_exe）。
+///
+/// macOS `.app` 应用包内为 `Contents/MacOS/adb-desk`，打包时 tools 放在
+/// `Contents/Resources/tools/`（避免 JAR 等非 Mach-O 文件处于可执行目录导致
+/// codesign 报 "In subcomponent ... code object is not signed at all"）。
+/// 故先查 exe 同级 tools/（Windows/Linux 与开发态），再查 `../Resources/tools/`。
 fn scrcpy_dir_beside(exe: &Path) -> Option<PathBuf> {
-    let dir = exe.parent()?.join("tools").join("scrcpy");
-    dir.is_dir().then_some(dir)
+    let base = exe.parent()?;
+    let direct = base.join("tools").join("scrcpy");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    if base.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+        if let Some(contents) = base.parent() {
+            let resources = contents.join("Resources").join("tools").join("scrcpy");
+            if resources.is_dir() {
+                return Some(resources);
+            }
+        }
+    }
+    None
 }
 
 /// 目录下拼接 adb 可执行文件名。
@@ -268,6 +285,29 @@ mod tests {
         assert_eq!(adb.file_name().and_then(|n| n.to_str()), Some(expected));
         // 目录不存在时返回 None
         assert!(scrcpy_dir_beside(&root.join("missing").join("adb-desk")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn macOS应用包从Resources目录查找自带tools() {
+        let root = std::env::temp_dir().join(format!(
+            "adbdesk_mac_bundle_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("ADB Desk.app");
+        let macos = app.join("Contents").join("MacOS");
+        let scrcpy_dir = app
+            .join("Contents")
+            .join("Resources")
+            .join("tools")
+            .join("scrcpy");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&scrcpy_dir).unwrap();
+        let exe = macos.join("adb-desk");
+        let found = scrcpy_dir_beside(&exe).expect("应回退到 Contents/Resources/tools/scrcpy");
+        assert_eq!(normalize_key(&found), normalize_key(&scrcpy_dir));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

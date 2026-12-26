@@ -37,9 +37,14 @@ mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$ROOT/target/release/$BIN_NAME" "$STAGE/Contents/MacOS/$BIN_NAME"
 chmod +x "$STAGE/Contents/MacOS/$BIN_NAME"
 
-# 自带工具（build.rs 解压到 target/release/tools）
+# 自带工具（build.rs 解压到 target/release/tools）。
+# 必须放 Contents/Resources/tools 而不是 Contents/MacOS/tools：
+# scrcpy 包内 scrcpy-server 是 JAR(ZIP) 数据文件，放在 Contents/MacOS 下时
+# codesign 会把它当作主可执行文件的 nested subcomponent 并要求单独签名，
+# 报 "code object is not signed at all / In subcomponent .../scrcpy-server"。
+# 运行期 locator 已增加 Contents/Resources/tools/scrcpy 回退查找。
 if [ -d "$ROOT/target/release/tools" ]; then
-  cp -R "$ROOT/target/release/tools" "$STAGE/Contents/MacOS/tools"
+  cp -R "$ROOT/target/release/tools" "$STAGE/Contents/Resources/tools"
 fi
 
 # 由 icon.jpg 生成 AppIcon.icns
@@ -107,15 +112,14 @@ PLIST
 # 先清除扩展属性（quarantine 等）再签名，避免签完后再改文件属性。
 xattr -cr "$STAGE" 2>/dev/null || true
 
-# 1) 逐个 ad-hoc 签名内置 tools 中所有 Mach-O（adb / scrcpy 等）：
-#    `codesign --deep` 对 Contents/MacOS/tools 这类非标准嵌套目录可能漏签，
-#    导致整包校验失败，macOS 提示「已损坏或不完整」。
-if [ -d "$STAGE/Contents/MacOS/tools" ]; then
+# 1) 逐个 ad-hoc 签名内置 tools 中所有 Mach-O（adb / scrcpy 等）；
+#    scrcpy-server / png / man 等数据文件留在 Resources 作为资源封存，不签代码。
+if [ -d "$STAGE/Contents/Resources/tools" ]; then
   while IFS= read -r -d '' f; do
     if file "$f" 2>/dev/null | grep -q "Mach-O"; then
       codesign --force --sign - --timestamp=none "$f" >/dev/null
     fi
-  done < <(find "$STAGE/Contents/MacOS/tools" -type f -print0)
+  done < <(find "$STAGE/Contents/Resources/tools" -type f -print0)
 fi
 
 # 2) 主程序与整个 bundle 签名；不再静默吞掉失败

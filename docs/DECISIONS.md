@@ -3,7 +3,7 @@
 > 任何重要架构、依赖、技术方案或接口调整都必须记录在此。
 > 不得在没有说明的情况下改变已确定的技术方案。
 
-## D-001 GUI 技术栈：使用 gpui-kit 0.13.0 聚合 crate
+## D-001 GUI 技术栈：使用 gpui-kit 聚合 crate（2026-12-26 升级至 1.1.0）
 
 - **日期：** 2026-12-14
 - **问题：** GPUI 官方未发布 crates.io 正式版，社区教程普遍使用
@@ -23,6 +23,11 @@
 - **影响：** 代码中通过 `extern crate gpui_kit as gpui;` 使用 gpui 命名空间；
   组件通过 `gpui_kit::component::*` 引入；图标依赖 `with_assets(gpui_kit::assets::Assets)`
   否则渲染为空白。
+- **2026-12-26 版本升级（用户批准，D-060）：** `gpui-kit` 从 `0.13.0` 升级到
+  `1.1.0`（最新稳定版，2026-12-21 发布）；默认后端由 `gpui-pre =0.3.16` 快照
+  切换为官方 `gpui 0.3.0` 家族，`gpui-component`/`gpui-base`/`gpui-kit-assets`
+  同步为 `1.1.0`；依赖声明只在 `crates/adb-desk/Cargo.toml` 一处，源码零改动
+  编译通过（详见 D-060）。
 
 ## D-002 应用入口与窗口创建方式
 
@@ -1872,3 +1877,46 @@
   - 同时把 `embed-resource` 从 `[build-dependencies]` 移到
     `[target.'cfg(target_os = "windows")'.build-dependencies]`，消除 macOS
     构建时 `warning: unused dependency embed-resource`。
+
+## D-060 升级 gpui-kit 1.1.0（官方 gpui 0.3.0 后端）与 macOS 打包修正
+
+- **日期：** 2026-12-26
+- **背景：** `gpui-kit` 0.13.0 为 2026-12-07 版本；0.13 时代闭源快照 `gpui-pre`
+  已由官方独立发布 `gpui 0.3.0`（2026-12-09）。gpui-kit 1.0.0（稳定 API 承诺）
+  起默认后端切换为官方 gpui 0.3.0，1.1.0（2026-12-21）无 1.0 代码破坏性变更。
+- **决定：** `crates/adb-desk/Cargo.toml` 将 `gpui-kit` 从 `"0.13.0"` 升级为
+  `"1.1.0"`，同步更新 `Cargo.lock`。
+- **影响评估与试运行结果：**
+  - 项目仅依赖 `gpui-kit` 一行，无直接 `gpui-pre` 依赖；`main.rs` 通过
+    `extern crate gpui_kit as gpui;` 使用，全部 `gpui::` 路径走 gpui-kit 再导出。
+  - 1.0 破坏项（`gpui-pre` 直连切换、`IconName` 非穷举匹配、`Colorize::mix`、
+    `Sheet::title`、`SidebarMenu::children` 语义、assets bundled feature）经源码
+    扫描与编译均未命中；**源码零改动**即可编译。
+  - 首次需联网下载并全量重编（本机约 10 分 40 秒），后续增量正常；
+    `cargo build --offline`、`cargo test --offline`（292/292）通过；
+    Windows 产物图标/版本资源仍正确嵌入（官方 gpui 的 `windows-manifest`
+    与项目 `app.rc` 无链接冲突）。
+  - 风险转移到运行期回归：官方 gpui 0.3.0 的平台窗口/图集/滚动条行为与
+    历史 KI 依据的 gpui-pre 0.3.16 可能不同，仍需双平台 release 与界面验证。
+- **同批 macOS 打包修正（用户 Mac 实测报错）：**
+  - 现象：`codesign --force --sign - .../Contents/MacOS/adb-desk` 报
+    `code object is not signed at all; In subcomponent: .../Contents/MacOS/tools/scrcpy/scrcpy-server`。
+  - 根因：scrcpy 包内 `scrcpy-server` 是 JAR(ZIP) 数据文件，但旧脚本把整个
+    `tools/` 放在 `Contents/MacOS/` 下；codesign 会把主可执行文件同目录下的
+    子项视作嵌套代码对象，要求每个都能作为代码对象签名，JAR 无法满足。
+  - 修复：
+    1. 打包脚本将自带工具放到 `Contents/Resources/tools/`；签名循环只对其中
+       `file` 判定为 Mach-O 的 `adb`/`scrcpy` 逐个 ad-hoc 签名，`scrcpy-server`
+       等数据文件作为资源封存；
+    2. 运行期 `scrcpy_dir_beside` 在 exe 旁 `tools/scrcpy` 不存在时回退
+       `../Resources/tools/scrcpy`（限 macOS `.app` 结构，普通目录/Windows/Linux
+       行为不变），adb/scrcpy 定位共用该函数；
+    3. macOS `.app` 内运行时，`AppConfig::config_dir()` 改用用户目录
+       `~/Library/Application Support/adb-desk`（原 R5 便携目录逻辑仅对普通
+       可执行保留）；避免首次运行把 config/CA/api_debug 写入已签名 `.app` 内部
+       导致代码签名失效、安装到只读位置无法保存配置。CA 证书与 API 调试历史
+       均经 `AppConfig::config_path()` 推导，自动跟随。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  292/292 通过（新增 macOS `.app` 配置目录与 Resources 工具定位单测）；
+  `cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致零新增；
+  Windows 图标/版本资源复核正常；macOS 脚本重新打包与双平台界面回归待用户实测。
