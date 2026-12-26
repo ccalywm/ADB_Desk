@@ -400,27 +400,18 @@ pub fn render(
         .rounded_tr(corner_radii.top_right)
         .overflow_hidden();
     if is_xp {
-        // XP Luna 标题栏（精修版）：顶部 2px 亮天蓝高光 → 主体亮蓝 → 底部深宝蓝
-        // → 最底边 1px 深蓝边线；GPUI 渐变仅两段，高光条用绝对定位子层叠加。
+        // XP Luna 标题栏（纯净两段平滑渐变，D-061 第 4 轮）：移除顶部 2px 高光层
+        // 与多段细条纹，避免 Windows DPI 缩放下出现色阶断层/颗粒噪点；
+        // 仅保留最底边 1px 深蓝边线 #002D96。
         bar = bar
-            .relative()
             .h(px(30.))
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgb(0x0066EE), 0.0),
-                linear_color_stop(rgb(0x0046C7), 1.0),
+                linear_color_stop(rgb(0x0997FF), 0.0),
+                linear_color_stop(rgb(0x0053EE), 1.0),
             ))
             .border_b_1()
-            .border_color(rgb(0x002D96))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .bg(rgb(0x3D95FF)),
-            );
+            .border_color(rgb(0x002D96));
     } else {
         bar = bar
             .h(px(38.))
@@ -483,24 +474,21 @@ pub fn render(
             // XP 主题：自绘经典立体窗口按钮（蓝色最小化/最大化 + 砖红关闭按钮），
             // 仍保留 WindowControlArea（Windows NC 命中）与 Linux on_click 兜底。
             bar = bar
-                .child(div().mr_1())
+                .child(div().mr(px(3.)))
                 .child(xp_window_button(
                     "win-minimize",
-                    IconName::WindowMinimize,
                     WindowControlArea::Min,
                     false,
                     winbtn_root.clone(),
                 ))
                 .child(xp_window_button(
                     "win-maximize",
-                    IconName::WindowMaximize,
                     WindowControlArea::Max,
                     false,
                     winbtn_root.clone(),
                 ))
                 .child(xp_window_button(
                     "win-close",
-                    IconName::WindowClose,
                     WindowControlArea::Close,
                     true,
                     winbtn_root.clone(),
@@ -563,24 +551,25 @@ fn xp_icon_button(
         .child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
 }
 
-/// XP 风格窗口控制按钮（仅 Windows/Linux；macOS 保留原生红绿灯）。
-/// 精修版：1px 纯白圆角描边（3px）+ 内部微渐变；关闭按钮亮红 `#F25022`
-/// → 深砖红 `#C42B1C` 渐变 + 白色粗体叉号；交互兼容与 `window_button` 一致
-/// （WindowControlArea + Linux on_click 兜底）。
+/// XP 经典立体圆角方块窗口控制按钮（仅 Windows/Linux；macOS 保留原生红绿灯）。
+/// 尺寸 21×21、圆角 3px、按钮间距 3px；1px 半透明白描边（rgba 255,255,255,0.75）；
+/// 最小化/最大化亮天蓝 `#3D95FF → #0053EE`，关闭按钮砖红 `#F25022 → #C42B1C`
+/// （hover 珊瑚红 `#FF6A45`）；图标/叉号均为加粗纯白自绘形状，不再使用细线图标。
 fn xp_window_button(
     id: &'static str,
-    icon: IconName,
     area: WindowControlArea,
     danger: bool,
     root: WeakEntity<Root>,
 ) -> impl IntoElement {
+    // 白色半透明描边（rgba(255,255,255,0.75)）
+    let outline = hsla(0.0, 0.0, 1.0, 0.75);
     div()
         .id(id)
-        .w(px(22.))
-        .h(px(20.))
+        .size(px(21.))
+        .mr(px(3.))
         .rounded(px(3.))
         .border_1()
-        .border_color(rgb(0xFFFFFF))
+        .border_color(outline)
         .flex()
         .items_center()
         .justify_center()
@@ -595,22 +584,24 @@ fn xp_window_button(
         .when(!danger, |this| {
             this.bg(linear_gradient(
                 180.0,
-                linear_color_stop(rgb(0x7DB5FF), 0.0),
-                linear_color_stop(rgb(0x1E62D8), 1.0),
+                linear_color_stop(rgb(0x3D95FF), 0.0),
+                linear_color_stop(rgb(0x0053EE), 1.0),
             ))
         })
         .hover(move |s| {
             if danger {
+                // 悬停：更亮的珊瑚红
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0xFF7A52), 0.0),
-                    linear_color_stop(rgb(0xD93B2A), 1.0),
+                    linear_color_stop(rgb(0xFF8A66), 0.0),
+                    linear_color_stop(rgb(0xFF6A45), 1.0),
                 ))
             } else {
+                // 悬停：内部提亮
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0xA6CCFF), 0.0),
-                    linear_color_stop(rgb(0x3278EE), 1.0),
+                    linear_color_stop(rgb(0x6FB6FF), 0.0),
+                    linear_color_stop(rgb(0x2F7BFF), 1.0),
                 ))
             }
         })
@@ -624,8 +615,8 @@ fn xp_window_button(
             } else {
                 s.bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgb(0x4F8DEB), 0.0),
-                    linear_color_stop(rgb(0x124AB5), 1.0),
+                    linear_color_stop(rgb(0x2E7AEE), 0.0),
+                    linear_color_stop(rgb(0x0040C0), 1.0),
                 ))
             }
         })
@@ -639,15 +630,30 @@ fn xp_window_button(
             }
             _ => {}
         })
-        .when(danger, |this| {
-            this.child(
-                Label::new("✕")
-                    .font_bold()
-                    .text_color(rgb(0xFFFFFF)),
-            )
-        })
-        .when(!danger, |this| {
-            this.child(Icon::new(icon).small().text_color(rgb(0xFFFFFF)))
+        .child(if danger {
+            // 关闭：纯白加粗「×」（U+00D7，Tahoma 字形稳定，不使用细线图标）
+            Label::new("×")
+                .font_bold()
+                .text_size(px(19.))
+                .text_color(rgb(0xFFFFFF))
+                .into_any_element()
+        } else if area == WindowControlArea::Min {
+            // 最小化：加粗纯白横条（贴近基线，XP 经典位置）
+            div()
+                .w(px(9.))
+                .h(px(2.))
+                .mt(px(6.))
+                .rounded(px(1.))
+                .bg(rgb(0xFFFFFF))
+                .into_any_element()
+        } else {
+            // 最大化：加粗纯白方框（2px 描边）
+            div()
+                .w(px(10.))
+                .h(px(9.))
+                .border_2()
+                .border_color(rgb(0xFFFFFF))
+                .into_any_element()
         })
 }
 

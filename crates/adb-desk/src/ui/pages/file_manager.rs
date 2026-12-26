@@ -20,7 +20,7 @@ use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Subscription, Styled as _, WeakEntity, Window,
-    div, img, list, px,
+    div, img, list, px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -42,6 +42,7 @@ use crate::domain::file::{
 };
 use crate::services::file_service::{self, FileManagerService};
 use crate::services::transfer::{TransferCenter, TransferDirection, TransferEvent};
+use crate::ui::theme;
 
 /// 设备端预设快捷路径。
 const DEVICE_SHORTCUTS: [&str; 4] = [
@@ -2108,8 +2109,15 @@ impl Render for FileBrowser {
         let mono_font = cx.theme().mono_font_family.clone();
         let muted_bg = cx.theme().muted;
         let overlay_bg = cx.theme().overlay;
-        // 文件类型图标彩色（返工 G3：目录蓝、文本绿、图片粉、压缩包橙、APK 绿、其他灰）
-        let dir_icon_color = crate::ui::icon_colors::FOLDER;
+        let xp = theme::is_xp_active(cx);
+        // XP 主题统一图标色：文件夹暖金黄 #D99B26，普通文件石板蓝灰 #4A6B82，
+        // 消除左右两栏粉/紫/蓝/荧光绿混杂；非 XP 保持原彩色扩展名图标（返工 G3）。
+        let dir_icon_color: gpui::Hsla = if xp {
+            rgb(0xD99B26).into()
+        } else {
+            crate::ui::icon_colors::FOLDER
+        };
+        let xp_file_icon_color: gpui::Hsla = rgb(0x4A6B82).into();
         let warn_bg = gpui::hsla(0.09, 0.85, 0.5, 0.15);
 
         let device_entries = self.visible_device_entries(cx);
@@ -2232,6 +2240,8 @@ impl Render for FileBrowser {
                         let is_dir = entry.kind == FileKind::Dir;
                         let icon_color = if is_dir {
                             dir_icon_color
+                        } else if xp {
+                            xp_file_icon_color
                         } else {
                             // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
                             std::path::Path::new(&name)
@@ -2330,6 +2340,8 @@ impl Render for FileBrowser {
                     let modified = entry.modified.clone();
                     let icon_color = if is_dir {
                         dir_icon_color
+                    } else if xp {
+                        xp_file_icon_color
                     } else {
                         // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
                         std::path::Path::new(&name)
@@ -2751,6 +2763,8 @@ impl Render for FileBrowser {
                         let is_dir = entry.kind == FileKind::Dir;
                         let icon_color = if is_dir {
                             dir_icon_color
+                        } else if xp {
+                            xp_file_icon_color
                         } else {
                             std::path::Path::new(&name)
                                 .extension()
@@ -2845,6 +2859,8 @@ impl Render for FileBrowser {
                     let modified = format_unix_time(entry.modified_unix);
                     let icon_color = if is_dir {
                         dir_icon_color
+                    } else if xp {
+                        xp_file_icon_color
                     } else {
                         // 按扩展名彩色（返工 G3）；未知扩展回退中性灰
                         std::path::Path::new(&name)
@@ -3224,7 +3240,7 @@ impl Render for FileBrowser {
             let weak_download = weak.clone();
             let weak_toggle_local = weak.clone();
             let weak_toggle_view = weak.clone();
-            h_flex()
+            let bar_inner = h_flex()
                 .w_full()
                 .gap_2()
                 .items_center()
@@ -3298,7 +3314,23 @@ impl Render for FileBrowser {
                         .on_click(move |_, _, cx| {
                             let _ = weak_sort.update(cx, |b, cx| b.cycle_sort(cx));
                         }),
-                )
+                );
+            // XP 主题：顶部操作工具栏统一包裹在浅象牙色容器中，底部 1px 暖灰
+            // 分隔线，避免按钮直接裸露在米黄页面底色上与下方双栏面板衔接生硬。
+            if xp {
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(0xACA899))
+                    .bg(rgb(0xF5F3E6))
+                    .child(bar_inner)
+                    .into_any_element()
+            } else {
+                bar_inner.into_any_element()
+            }
         };
 
         // ---------- 预览浮层 ----------

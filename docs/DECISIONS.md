@@ -2069,3 +2069,24 @@
    圆角内裁切。
 - **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
   296/296；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。
+
+---
+
+## D-064 XP 标题栏纯净渐变、窗口按钮重绘与文件管理视觉统一（2026-12-26）
+
+1. **标题栏去噪**（`title_bar.rs`）：移除顶部 2px 高光层与多段渐变，改为
+   纯净两段垂直渐变 `#0997FF → #0053EE`，仅保留底部 1px `#002D96` 边线，
+   消除 Windows DPI 缩放下左侧色阶断层/颗粒感。
+2. **XP 窗口按钮重绘**（`title_bar.rs`）：21×21 圆角 3px、间距 3px、
+   `1px rgba(255,255,255,0.75)` 白描边；最小化/最大化亮蓝渐变
+   `#3D95FF → #0053EE`，关闭砖红渐变 `#F25022 → #C42B1C`（hover 珊瑚红
+   `#FF6A45`）；图标改为自绘加粗纯白横条/方框/`×`（U+00D7 加粗），不再
+   使用细线图标；保留 WindowControlArea 与 Linux on_click/关闭保存语义。
+3. **文件管理图标统一**（`file_manager.rs`）：XP 下左右两栏目录图标统一
+   暖金黄 `#D99B26`，普通文件图标统一石板蓝灰 `#4A6B82`（列表/宫格均生效）；
+   非 XP 保持原扩展名彩色图标。
+4. **文件管理顶部工具栏包裹**（`file_manager.rs`）：XP 下顶部标题/操作按钮
+   放入统一浅象牙色容器 `#F5F3E6`、1px `#ACA899` 圆角 4px 边框，与下方双栏
+   面板形成清晰层级；非 XP 保持原布局。
+- **验证：** `cargo build --offline` 零 rustc 警告；`cargo test --offline`
+  296/296；`cargo clippy --offline --all-targets` 23 bin / 38 test 与基线一致。
